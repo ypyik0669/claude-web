@@ -2,7 +2,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FilesService, appleScriptEscape, isUncPath, uncAllowed, workspaceRoots } from './service.js';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { FilesService, TRASH_JXA, appleScriptEscape, isUncPath, uncAllowed, workspaceRoots } from './service.js';
 
 // stage B task 1: a network path makes Windows connect to that machine over SMB and hand it the user's NTLM
 // credentials — a path from the page (a link the model wrote, a file tab) must never reach `fs`
@@ -213,5 +215,37 @@ describe('FilesService.dirs', () => {
     const spy = vi.spyOn(fs, 'readdir');
     await expect(svc.dirs('//host/share')).rejects.toThrow();
     expect(spy).not.toHaveBeenCalled();
+  });
+});
+
+// macOS: the Trash through NSFileManager (osascript's JavaScript bridge), not Finder's Apple Events. A path that is not
+// there stops it without moving anything; a real file is only moved on CI (here it would land in the developer's Trash).
+describe.skipIf(process.platform !== 'darwin')('the macOS Trash without Finder', () => {
+  const run = (...paths: string[]) => execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', TRASH_JXA, ...paths], { encoding: 'utf8' }).trim();
+
+  it('stops at the first path it cannot move and says which', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'cw-trash-'));
+    try {
+      const kept = path.join(dir, 'kept 二.txt');
+      writeFileSync(kept, 'x');
+      expect(run(path.join(dir, 'missing'), kept)).toBe('fail 0');
+      expect(existsSync(kept)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(!!process.env.CI)('moves files and folders, names with spaces and Chinese included', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'cw-trash-'));
+    try {
+      const file = path.join(dir, `cw ci ${Date.now()} 文件.txt`);
+      const folder = path.join(dir, `cw ci ${Date.now()} 文件夹`);
+      writeFileSync(file, 'x');
+      await fs.mkdir(folder);
+      await new FilesService().trash([file, folder]);
+      expect(existsSync(file) || existsSync(folder)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

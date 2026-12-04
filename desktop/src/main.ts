@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { ServerHost } from './server-host';
 import { KeepAwake } from './keep-awake';
 import { autoUpdater } from 'electron-updater';
-import { CHECK_EVERY_MS, FIRST_CHECK_MS, firstLine, isRequired, macBundle, macSelfUpdateBlocker, macZip, manualDownloadUrl, notesText, releaseFileUrl, releasePage, updateMode, type MacBlocker, type ReleaseFile, type UpdateMode } from './update-policy';
+import { CHECK_EVERY_MS, FIRST_CHECK_MS, firstLine, isRequired, linuxPackage, macBundle, macPayload, macSelfUpdateBlocker, manualDownloadUrl, notesText, releaseFileUrl, releasePage, updateMode, type LinuxPackage, type MacBlocker, type ReleaseFile, type UpdateMode } from './update-policy';
 import { MacSelfUpdate } from './mac-update';
 import { execFileSync } from 'node:child_process';
 import { captureGuest, drawGuest, hostedGuest } from './browser-capture';
@@ -93,6 +93,11 @@ function canWrite(bundle: string | null): boolean {
   try { fs.accessSync(path.dirname(bundle), fs.constants.W_OK); fs.accessSync(bundle, fs.constants.W_OK); return true; } catch { return false; }
 }
 let updateState: UpdateState = { status: 'idle', mode: updateMode(process.platform, process.env, isMac && !macBlock) };
+/** Linux: the AppImage or the deb this build runs from — the file its update prompt offers (update-policy.ts linuxPackage). */
+const linuxPkg: LinuxPackage | undefined = process.platform === 'linux' ? linuxPackage(process.env, readText(path.join(process.resourcesPath, 'package-type'))) : undefined;
+function readText(file: string): string | null {
+  try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+}
 let macUpdate: MacSelfUpdate | null = null;
 const host = new ServerHost();
 /** What a file:// page may load in the built-in browser (file-guard.ts): only the tab the app opened on it, nothing it asks for. */
@@ -573,7 +578,8 @@ function buildMenu() {
         cmd(tr('搜索文件'), 'CmdOrCtrl+Shift+F', 'files.search'),
         { type: 'separator' },
         cmd(tr('中断当前轮'), 'CmdOrCtrl+Shift+C', 'interrupt'),
-        cmd(tr('结束当前对话的进程'), 'CmdOrCtrl+Shift+Q', 'close'),
+        // ⇧⌘Q is macOS's own Log Out (the Apple menu takes it before any app): Control there
+        cmd(tr('结束当前对话的进程'), isMac ? 'Ctrl+Shift+Q' : 'CmdOrCtrl+Shift+Q', 'close'),
         ...(isMac ? [] : [{ type: 'separator' }, { label: tr('退出'), accelerator: 'CmdOrCtrl+Q', click: () => void requestQuit() }] as Electron.MenuItemConstructorOptions[]),
       ],
     },
@@ -665,9 +671,22 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+/**
+ * macOS: the menu bar wants a template image (black strokes on clear; the system tints it for a light or dark menu bar,
+ * and picks @2x on a Retina screen) — the coloured app icon squeezed to 18 px was a black blob there.
+ */
+function macTrayImage(): Electron.NativeImage | null {
+  const p = app.isPackaged ? path.join(process.resourcesPath, 'trayTemplate.png') : path.resolve(__dirname, '../build/trayTemplate.png');
+  if (!fs.existsSync(p)) return null;
+  const img = nativeImage.createFromPath(p);
+  if (img.isEmpty()) return null;
+  img.setTemplateImage(true);
+  return img;
+}
+
 function buildTray() {
   const ip = iconPath();
-  const img = ip ? nativeImage.createFromPath(ip).resize({ width: isMac ? 18 : 16, height: isMac ? 18 : 16 }) : badgeImage(0);
+  const img = (isMac && macTrayImage()) || (ip ? nativeImage.createFromPath(ip).resize({ width: isMac ? 18 : 16, height: isMac ? 18 : 16 }) : badgeImage(0));
   tray = new Tray(img);
   tray.setToolTip(APP_NAME);
   tray.setContextMenu(Menu.buildFromTemplate([
@@ -783,21 +802,21 @@ function setupUpdater() {
       notes,
       required: isRequired(notes),
       page: releasePage(UPDATE_REPO, i.version),
-      url: manualDownloadUrl({ repo: UPDATE_REPO, version: i.version, platform: process.platform, arch: process.arch, arm64Translated: app.runningUnderARM64Translation, portable: !!process.env.PORTABLE_EXECUTABLE_FILE, feed }),
+      url: manualDownloadUrl({ repo: UPDATE_REPO, version: i.version, platform: process.platform, arch: process.arch, arm64Translated: app.runningUnderARM64Translation, linux: linuxPkg, feed }),
     };
     if (!macUpdate) { setUpdate(found); return; }
-    const zip = macFailed?.version === i.version ? null : macZip(i.files, process.arch, app.runningUnderARM64Translation);
-    if (!zip) {
+    const payload = macFailed?.version === i.version ? null : macPayload(i.files, process.arch, app.runningUnderARM64Translation);
+    if (!payload) {
       // this version only: a later one tries to install itself again
       const why = macFailed?.version === i.version
         ? tr('上次自动安装 v{version} 没有成功（{error}）。如果 macOS 提示阻止了修改 App，到「系统设置 → 隐私与安全性 → App 管理」里允许 Claude Web；这一版请手动下载。', { version: i.version, error: macFailed.error })
         : tr('这一版没有给这台 Mac 的更新包，请手动下载。');
-      mainLog(`[update] ${i.version}: ${macFailed?.version === i.version ? 'the last install failed' : 'no zip for this Mac in latest-mac.yml'}; offering the download`);
+      mainLog(`[update] ${i.version}: ${macFailed?.version === i.version ? 'the last install failed' : 'nothing for this Mac in latest-mac.yml'}; offering the download`);
       setUpdate({ ...found, mode: 'manual', why });
       return;
     }
     setUpdate({ ...found, mode: 'auto', why: undefined });
-    void macDownload(i.version, zip);
+    void macDownload(i.version, payload);
   });
   autoUpdater.on('update-not-available', () => setUpdate({ status: 'none' }));
   autoUpdater.on('download-progress', (p) => setUpdate({ status: 'downloading', percent: p.percent }));

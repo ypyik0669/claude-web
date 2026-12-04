@@ -96,11 +96,13 @@
 
 | 系统 | 文件 |
 | --- | --- |
-| Windows 10 / 11（x64） | `ClaudeWeb-<版本>-win-x64.exe`（安装版）或 `ClaudeWeb-<版本>-portable.exe`（免安装） |
+| Windows 10 / 11（x64） | `ClaudeWeb-<版本>-win-x64.exe` |
 | macOS，Apple Silicon（M1 及以后） | `ClaudeWeb-<版本>-mac-arm64.dmg` |
 | macOS，Intel | `ClaudeWeb-<版本>-mac-x64.dmg` |
+| Linux（x64），大多数发行版 | `ClaudeWeb-<版本>-linux-x86_64.AppImage` |
+| Linux（x64），Debian / Ubuntu | `ClaudeWeb-<版本>-linux-amd64.deb` |
 
-`.zip`、`.yml`、`.blockmap` 是自动更新用的，不用下载。第一次打开的提示见下面「安装包的提示」。每个版本改了什么见 [更新日志](CHANGELOG.zh-CN.md)。
+`.yml`、`.blockmap` 是装好的应用自己更新时读的，不用下载。第一次打开的提示见下面「安装包的提示」。每个版本改了什么见 [更新日志](CHANGELOG.zh-CN.md)。
 
 ### 网页版（从源码）
 
@@ -120,19 +122,16 @@ npm start
 
 ```bash
 npm install
-npm run build:desktop        # Windows：dist-desktop/ClaudeWeb-<版本>-win-x64.exe（安装版）和 -portable.exe（免安装）
+npm run build:desktop        # Windows：dist-desktop/ClaudeWeb-<版本>-win-x64.exe
 npm run build:desktop:mac    # macOS：只能在 Mac 上打，arm64 / x64 各在对应芯片的机器上打
-npm run build:desktop:linux  # Linux
+npm run build:desktop:linux  # Linux：AppImage 和 deb
 ```
 
 ### 安装包的提示
 
 - **Windows**：安装包没有代码签名，SmartScreen 提示「已保护你的电脑」时点 **更多信息 → 仍要运行**。
-- **macOS**：按芯片选包，Apple Silicon（M1 及以后）是 `mac-arm64.dmg`，Intel 是 `mac-x64.dmg`（左上角  → 关于本机，看「芯片」一栏）。打开 dmg，把 **Claude Web** 拖进「应用程序」。安装包没有 Apple 签名，**第一次打开**需要在「应用程序」里对它 **右键 → 打开 → 打开**；如果提示「已损坏，无法打开」，在终端执行一次：
-
-  ```bash
-  xattr -cr "/Applications/Claude Web.app"
-  ```
+- **macOS**：按芯片选包，Apple Silicon（M1 及以后）是 `mac-arm64.dmg`，Intel 是 `mac-x64.dmg`（左上角  → 关于本机，看「芯片」一栏）。打开 dmg，把 **Claude Web** 拖进「应用程序」。应用签了名，但不是 Apple 开发者证书，所以**第一次打开**时 macOS 会说无法验证它：点 **完成**，打开 **系统设置 → 隐私与安全性**，往下拉到「已阻止 Claude Web」，点 **仍要打开**（macOS 14 及更早也可以在「应用程序」里对它 **右键 → 打开 → 打开**）。之后就正常打开，它自己装的更新也不会再问。不用开终端（0.5.18 及更早会说「已损坏」，要 `xattr -cr`）。
+- **Linux**：AppImage 在大多数发行版上都能跑：`chmod +x ClaudeWeb-*.AppImage` 后打开。Debian / Ubuntu 用 deb，装进应用菜单，命令行里也有 `claude-web`：`sudo apt install ./ClaudeWeb-<版本>-linux-amd64.deb`。都是 x64。
 
 ## 上手教程
 
@@ -546,8 +545,8 @@ worktree 放在仓库外面的 `~/.claude-web/worktrees/<仓库名>-<hash>/`（�
 
 ## 常见问题
 
-**macOS 提示「已损坏，无法打开」**
-没有 Apple 签名导致的，执行 `xattr -cr "/Applications/Claude Web.app"` 后再打开。
+**macOS 说无法验证 Claude Web / 提示「已损坏，无法打开」**
+0.5.19 起：**系统设置 → 隐私与安全性 → 仍要打开**（一次就好）。0.5.18 及更早的版本完全没签名，会说「已损坏」：执行一次 `xattr -cr "/Applications/Claude Web.app"`，或者装最新版。
 
 **提示未登录 / 发消息没反应**
 首页的提示里点 **用 Claude 账号登录**（或按 <kbd>Ctrl</kbd>+<kbd>`</kbd> 打开终端，输入 `/login`）；**设置 → 账号与登录** 能看到登录状态，「更多选项」里是运行内核的版本和 doctor，看具体报错。
@@ -565,7 +564,7 @@ worktree 放在仓库外面的 `~/.claude-web/worktrees/<仓库名>-<hash>/`（�
 显卡驱动问题。**设置 → 通知与窗口 → 更多选项 → 软件渲染（桌面版）** 打开后重启；连续崩溃两次时应用也会自动切换。
 
 **自动更新**
-桌面版启动后和每 4 小时会到本仓库的 GitHub Releases 检查一次新版本（在 **设置 → 诊断与更新** 里可以手动检查，也可以关掉自动检查）。Windows 安装版和 macOS 版会在后台下载好，然后弹窗问你要不要重启更新；选「稍后」就在下次退出时自动装好。macOS 版要放在「应用程序」里、从那里打开才能自己更新（直接从 dmg 或「下载」里打开的不行）；做不到的时候和 Windows 免安装版一样，有新版本时弹窗给出下载链接：macOS 下载新的 dmg 把应用拖进「应用程序」替换，免安装版换成新的 exe。标成「必须更新」的版本不能跳过。自己从源码打的包，`git pull` 之后重新 `npm install && npm run build:desktop` 覆盖安装即可。数据都不会丢。每个版本的变化见 [更新日志](CHANGELOG.zh-CN.md)。
+桌面版启动后和每 4 小时会到本仓库的 GitHub Releases 检查一次新版本（在 **设置 → 诊断与更新** 里可以手动检查，也可以关掉自动检查）。Windows 安装版和 macOS 版会在后台下载好，然后弹窗问你要不要重启更新；选「稍后」就在下次退出时自动装好。macOS 版要放在「应用程序」里、从那里打开才能自己更新（直接从 dmg 或「下载」里打开的不行）；做不到的时候、以及在 Linux 上，有新版本时弹窗给出下载链接：macOS 下载新的 dmg 把应用拖进「应用程序」替换；Linux 下载新的 AppImage 或 deb（你装的是哪种就给哪种）。标成「必须更新」的版本不能跳过。自己从源码打的包，`git pull` 之后重新 `npm install && npm run build:desktop` 覆盖安装即可。数据都不会丢。每个版本的变化见 [更新日志](CHANGELOG.zh-CN.md)。
 
 ## 工作原理
 
@@ -606,7 +605,7 @@ npm run build:desktop    # 打 Windows 安装包（在 Windows 上）
 npm run build:desktop:mac  # 打 macOS 安装包（只能在 macOS 上）
 ```
 
-每次推送，GitHub Actions 会在 Windows、macOS、Linux 上跑类型检查、单元测试、构建和端到端检查。推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）会构建 Windows、macOS arm64 与 x64 安装包，**真实启动一次安装包做冒烟测试**，然后发布到 Releases。
+每次推送，GitHub Actions 会在 Windows、macOS、Linux 上跑类型检查、单元测试、构建和端到端检查。推送 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）会构建 Windows、macOS arm64 与 x64、Linux（AppImage 和 deb）安装包，**每个都真实启动一次做冒烟测试**，然后放进 Releases 的草稿。
 
 还有一个界面冒烟测试：`npm run build:all && node scripts/ui-smoke.cjs`。它用 Electron 在临时目录里把几乎所有入口点一遍，任何 console 错误都算失败。内置浏览器另有一个：`node scripts/browser-smoke.cjs`（真的 `<webview>` + 本机一个小网站，把 Agent 的每种网页操作走一遍）。
 

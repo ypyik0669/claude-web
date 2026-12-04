@@ -9,8 +9,10 @@ export interface ReleaseInfo {
   /** YYYY-MM-DD */
   date: string;
   url: string;
-  win: { installer: Asset | null; portable: Asset | null };
+  win: { installer: Asset | null };
   mac: { arm64: Asset | null; x64: Asset | null };
+  /** 0.5.19 on: x64 AppImage and deb */
+  linux: { appimage: Asset | null; deb: Asset | null };
 }
 export interface SiteData { release: ReleaseInfo | null; stars: number | null; releases: number | null; fetchedAt: string }
 
@@ -24,14 +26,18 @@ function pick(r: GhRelease, re: RegExp): Asset | null {
   return a ? { name: a.name, url: a.browser_download_url, size: a.size } : null;
 }
 
-/** electron-builder.yml's artifact names: ClaudeWeb-<v>-win-x64.exe, -portable.exe, -mac-<arch>.dmg. */
+/**
+ * electron-builder.yml's artifact names: ClaudeWeb-<v>-win-x64.exe, -mac-<arch>.dmg, -linux-x86_64.AppImage,
+ * -linux-amd64.deb (no portable exe since 0.5.19).
+ */
 export function releaseInfo(r: GhRelease): ReleaseInfo {
   return {
     version: r.tag_name.slice(1),
     date: (r.published_at ?? '').slice(0, 10),
     url: r.html_url,
-    win: { installer: pick(r, /-win-x64\.exe$/), portable: pick(r, /-portable\.exe$/) },
+    win: { installer: pick(r, /-win-x64\.exe$/) },
     mac: { arm64: pick(r, /-mac-arm64\.dmg$/), x64: pick(r, /-mac-x64\.dmg$/) },
+    linux: { appimage: pick(r, /-linux-x86_64\.AppImage$/), deb: pick(r, /-linux-amd64\.deb$/) },
   };
 }
 

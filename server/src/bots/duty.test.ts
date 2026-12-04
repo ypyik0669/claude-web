@@ -139,7 +139,9 @@ describe('dutyPlan', () => {
   });
 });
 
-describe('dutyOn: a failed file write', () => {
+// The Windows plan's paths are win32-joined: on macOS / Linux a temp dir becomes `\var\folders\…\duty.cmd`, a file of
+// that name in the working directory (server/), left behind in the checkout. These write the real files, so Windows only.
+describe.runIf(process.platform === 'win32')('dutyOn: a failed file write', () => {
   const setup = () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-duty-'));
     const plan = dutyPlan({ ...win, dataDir: dir });
@@ -192,7 +194,7 @@ describe('restartDutyAfterApp: the app quitting hands the dir back to the duty s
   });
 });
 
-describe('refreshDutyFilesFor: service files of an older version are brought up to date', () => {
+describe.runIf(process.platform === 'win32')('refreshDutyFilesFor: service files of an older version are brought up to date', () => {
   it('windows: duty.cmd / duty.vbs that differ are rewritten (UTF-16 read back), missing ones are not created', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-duty-'));
     try {

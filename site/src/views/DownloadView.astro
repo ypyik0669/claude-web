@@ -11,15 +11,19 @@ interface Props { locale: Locale }
 const { locale } = Astro.props;
 const c = copy(locale);
 const r = (data as SiteData).release;
-interface Row { label: string; asset: Asset | null; keyOs?: 'win' | 'mac' }
-const blocks: { id: string; os: 'win' | 'mac'; name: string; rows: Row[] }[] = [
+type Os = 'win' | 'mac' | 'linux';
+interface Row { label: string; asset: Asset | null; keyOs?: Os }
+const blocks: { id: string; os: Os; name: string; rows: Row[] }[] = [
   { id: 'windows', os: 'win', name: 'Windows', rows: [
     { label: c.download.installer, asset: r?.win.installer ?? null, keyOs: 'win' },
-    { label: c.download.portable, asset: r?.win.portable ?? null },
   ] },
   { id: 'macos', os: 'mac', name: 'macOS', rows: [
     { label: c.download.arm64, asset: r?.mac.arm64 ?? null, keyOs: 'mac' },
     { label: c.download.x64, asset: r?.mac.x64 ?? null },
+  ] },
+  { id: 'linux', os: 'linux', name: 'Linux', rows: [
+    { label: c.download.appimage, asset: r?.linux?.appimage ?? null, keyOs: 'linux' },
+    { label: c.download.deb, asset: r?.linux?.deb ?? null },
   ] },
 ];
 ---
@@ -43,6 +47,7 @@ const blocks: { id: string; os: 'win' | 'mac'; name: string; rows: Row[] }[] = [
             ))}
           </ul>
           {b.os === 'mac' && <p class="note">{c.download.macNote} <a href={readmeLink(locale, 'About the installer')}>{c.download.warnings}</a></p>}
+          {b.os === 'linux' && <p class="note">{c.download.linuxNote}</p>}
         </section>
       ))}
       <section id="source" aria-labelledby="h-source">

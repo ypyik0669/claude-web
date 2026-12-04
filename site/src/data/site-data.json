@@ -8,11 +8,6 @@
         "name": "ClaudeWeb-0.3.1-win-x64.exe",
         "url": "https://github.com/ypyik0669/claude-web/releases/download/v0.3.1/ClaudeWeb-0.3.1-win-x64.exe",
         "size": 231908768
-      },
-      "portable": {
-        "name": "ClaudeWeb-0.3.1-portable.exe",
-        "url": "https://github.com/ypyik0669/claude-web/releases/download/v0.3.1/ClaudeWeb-0.3.1-portable.exe",
-        "size": 231679920
       }
     },
     "mac": {
@@ -26,6 +21,10 @@
         "url": "https://github.com/ypyik0669/claude-web/releases/download/v0.3.1/ClaudeWeb-0.3.1-mac-x64.dmg",
         "size": 279472082
       }
+    },
+    "linux": {
+      "appimage": null,
+      "deb": null
     }
   },
   "stars": 36,

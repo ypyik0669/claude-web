@@ -3,10 +3,12 @@
 //
 // Before v0.1.3 nothing ever looked for a new version by itself — only 设置 → 高级 → 更新 did, so nobody updated.
 // Now: the Windows installer build downloads a new release in the background and asks to restart into it, and so does
-// macOS — not through Squirrel.Mac (it refuses an update without an Apple signature, and the build is unsigned) but by
-// replacing its own .app (mac-update.ts) when it can. Builds that cannot install one themselves get the same prompt
-// with a download button instead — the portable exe (electron-updater does not update it), a Mac app that cannot
-// replace itself (macSelfUpdateBlocker), Linux. A release whose notes carry REQUIRED_MARK cannot be put off.
+// macOS — not through Squirrel.Mac (it refuses an update without an Apple Developer ID signature, which the build does
+// not have) but by replacing its own .app (mac-update.ts) when it can. Builds that cannot install one themselves get the
+// same prompt with a download button instead — the portable exe of 0.5.18 and before (electron-updater does not update
+// it; releases carry no portable exe since 0.5.19, so it is offered the installer), a Mac app that cannot replace
+// itself (macSelfUpdateBlocker), Linux (its own AppImage or deb). A release whose notes carry REQUIRED_MARK cannot be
+// put off.
 
 export type UpdateMode = 'auto' | 'manual';
 
@@ -37,10 +39,15 @@ export function macSelfUpdateBlocker(o: { packaged: boolean; bundle: string | nu
 
 /** An entry of latest-mac.yml's `files`. */
 export interface ReleaseFile { url: string; sha512?: string; size?: number }
-/** The zip a Mac app replaces itself from: this machine's architecture (an Intel build under Rosetta takes arm64). */
-export function macZip(files: ReleaseFile[] | undefined, arch: string, arm64Translated = false): ReleaseFile | null {
-  const want = `-mac-${arch === 'arm64' || arm64Translated ? 'arm64' : 'x64'}.zip`;
-  return files?.find((f) => typeof f.url === 'string' && f.url.endsWith(want) && !!f.sha512) ?? null;
+/**
+ * What a Mac app replaces itself from: this machine's architecture (an Intel build under Rosetta takes arm64) — the dmg
+ * people download anyway (0.5.19 on; releases stop carrying a zip after 0.5.19), else a zip (0.5.18 and before), and
+ * only with a checksum to hold it to.
+ */
+export function macPayload(files: ReleaseFile[] | undefined, arch: string, arm64Translated = false): ReleaseFile | null {
+  const a = arch === 'arm64' || arm64Translated ? 'arm64' : 'x64';
+  const of = (ext: string) => files?.find((f) => typeof f.url === 'string' && f.url.endsWith(`-mac-${a}.${ext}`) && !!f.sha512);
+  return of('dmg') ?? of('zip') ?? null;
 }
 
 /** Where a file of a release is downloaded from (a name in latest*.yml, or already a full URL). */
@@ -75,7 +82,7 @@ if ! mv "$new" "$app" 2>"$err"; then
   mv "$old" "$app"
   say "fail $version $why"; reopen; exit 1
 fi
-xattr -cr "$app" 2>/dev/null
+xattr -dr com.apple.quarantine "$app" 2>/dev/null
 rm -rf "$old" "$err"
 say "ok $version"
 reopen
@@ -132,6 +139,8 @@ export function notesText(n: unknown): string | undefined {
   return s || undefined;
 }
 
+export type LinuxPackage = 'appimage' | 'deb';
+
 export interface ManualTarget {
   /** owner/repo on GitHub */
   repo: string;
@@ -140,18 +149,34 @@ export interface ManualTarget {
   arch: string;
   /** an x64 build running on Apple Silicon (Rosetta): offer the arm64 one */
   arm64Translated?: boolean;
-  portable?: boolean;
+  /** how this Linux build was installed (linuxPackage) */
+  linux?: LinuxPackage;
   /** a generic feed (end-to-end checks): files sit next to latest.yml */
   feed?: string;
 }
 
-/** The file a build that cannot update itself should download: its own kind, for this machine. */
+/**
+ * The file a build that cannot update itself should download: its own kind, for this machine. Windows: the installer
+ * (the portable exe of 0.5.18 and before has no newer self to fetch). Linux: the AppImage or the deb it runs from (x64
+ * only); anything else, the release page.
+ */
 export function manualDownloadUrl(t: ManualTarget): string {
   const v = t.version;
   const file = (name: string) => releaseFileUrl(t.repo, v, name, t.feed);
   if (t.platform === 'darwin') return file(`ClaudeWeb-${v}-mac-${t.arch === 'arm64' || t.arm64Translated ? 'arm64' : 'x64'}.dmg`);
-  if (t.platform === 'win32') return file(`ClaudeWeb-${v}-${t.portable ? 'portable' : 'win-x64'}.exe`);
-  return t.feed ? file('') : releasePage(t.repo, v); // Linux builds are not published: the release page says what there is
+  if (t.platform === 'win32') return file(`ClaudeWeb-${v}-win-x64.exe`);
+  if (t.platform === 'linux' && t.arch === 'x64' && t.linux) return file(t.linux === 'deb' ? `ClaudeWeb-${v}-linux-amd64.deb` : `ClaudeWeb-${v}-linux-x86_64.AppImage`);
+  return t.feed ? file('') : releasePage(t.repo, v);
+}
+
+/**
+ * How a Linux build was installed: an AppImage sets APPIMAGE for the app it runs; electron-builder's deb leaves
+ * `resources/package-type` saying so (electron-updater reads the same file). Undefined: run unpacked / from source.
+ */
+export function linuxPackage(env: Record<string, string | undefined>, packageType: string | null): LinuxPackage | undefined {
+  if (env.APPIMAGE) return 'appimage';
+  if (packageType?.trim() === 'deb') return 'deb';
+  return undefined;
 }
 
 export const releasePage = (repo: string, version: string) => `https://github.com/${repo}/releases/tag/v${version}`;

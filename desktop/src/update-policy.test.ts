@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { MAC_SWAP_SCRIPT, REQUIRED_MARK, firstLine, isRequired, macBundle, macSelfUpdateBlocker, macZip, manualDownloadUrl, notesText, releaseFileUrl, releasePage, swapResult, updateMode } from './update-policy';
+import { MAC_SWAP_SCRIPT, REQUIRED_MARK, firstLine, isRequired, linuxPackage, macBundle, macPayload, macSelfUpdateBlocker, manualDownloadUrl, notesText, releaseFileUrl, releasePage, swapResult, updateMode } from './update-policy';
 
 describe('which builds update themselves', () => {
   it('the Windows installer and a Mac app that can replace itself; portable, a Mac app that cannot, and Linux get a download link', () => {
@@ -30,20 +30,24 @@ describe('which builds update themselves', () => {
     expect(macSelfUpdateBlocker({ packaged: true, bundle: '/Volumes/Claude Web 0.3.0/Claude Web.app', writable: false })).toBe('read-only');
   });
 
-  it("the zip for this Mac in latest-mac.yml: its architecture, Rosetta takes arm64, none without a checksum", () => {
+  it("what this Mac replaces itself from in latest-mac.yml: its architecture's dmg (a zip from a release of 0.5.18 or before), Rosetta takes arm64, none without a checksum", () => {
     const files = [
-      { url: 'ClaudeWeb-0.3.0-mac-x64.zip', sha512: 'a', size: 1 },
-      { url: 'ClaudeWeb-0.3.0-mac-x64.dmg', sha512: 'b', size: 1 },
-      { url: 'ClaudeWeb-0.3.0-mac-arm64.zip', sha512: 'c', size: 1 },
-      { url: 'ClaudeWeb-0.3.0-mac-arm64.dmg', sha512: 'd', size: 1 },
+      { url: 'ClaudeWeb-0.5.19-mac-x64.zip', sha512: 'a', size: 1 },
+      { url: 'ClaudeWeb-0.5.19-mac-x64.dmg', sha512: 'b', size: 1 },
+      { url: 'ClaudeWeb-0.5.19-mac-arm64.zip', sha512: 'c', size: 1 },
+      { url: 'ClaudeWeb-0.5.19-mac-arm64.dmg', sha512: 'd', size: 1 },
     ];
-    expect(macZip(files, 'arm64')?.sha512).toBe('c');
-    expect(macZip(files, 'x64')?.sha512).toBe('a');
-    expect(macZip(files, 'x64', true)?.sha512).toBe('c');
+    expect(macPayload(files, 'arm64')?.sha512).toBe('d');
+    expect(macPayload(files, 'x64')?.sha512).toBe('b');
+    expect(macPayload(files, 'x64', true)?.sha512).toBe('d');
+    // releases after 0.5.19 carry no zip; those of 0.5.18 and before (and a dmg without a checksum) still work from the zip
+    expect(macPayload(files.filter((f) => f.url.endsWith('.dmg')), 'arm64')?.url).toBe('ClaudeWeb-0.5.19-mac-arm64.dmg');
+    expect(macPayload(files.filter((f) => f.url.endsWith('.zip')), 'arm64')?.url).toBe('ClaudeWeb-0.5.19-mac-arm64.zip');
+    expect(macPayload([{ url: 'ClaudeWeb-0.5.19-mac-arm64.dmg' }, files[2]], 'arm64')?.url).toBe('ClaudeWeb-0.5.19-mac-arm64.zip');
     // latest-mac.yml overwritten by the other mac job (macos-ci 发版收尾): only one architecture left
-    expect(macZip(files.slice(2), 'x64')).toBeNull();
-    expect(macZip([{ url: 'ClaudeWeb-0.3.0-mac-arm64.zip' }], 'arm64')).toBeNull();
-    expect(macZip(undefined, 'arm64')).toBeNull();
+    expect(macPayload(files.slice(2), 'x64')).toBeNull();
+    expect(macPayload([{ url: 'ClaudeWeb-0.5.19-mac-arm64.dmg' }], 'arm64')).toBeNull();
+    expect(macPayload(undefined, 'arm64')).toBeNull();
   });
 
   it('release files: GitHub by tag, a generic feed next to its yml, full URLs as they are', () => {
@@ -147,10 +151,22 @@ describe('where a build that cannot update itself downloads from', () => {
     expect(manualDownloadUrl({ repo, version: '0.1.3', platform: 'darwin', arch: 'x64' })).toBe('https://github.com/ypyik0669/claude-web/releases/download/v0.1.3/ClaudeWeb-0.1.3-mac-x64.dmg');
     // the Intel build running under Rosetta on Apple Silicon: offer the native one
     expect(manualDownloadUrl({ repo, version: '0.1.3', platform: 'darwin', arch: 'x64', arm64Translated: true })).toMatch(/mac-arm64\.dmg$/);
-    expect(manualDownloadUrl({ repo, version: '0.1.3', platform: 'win32', arch: 'x64', portable: true })).toMatch(/\/ClaudeWeb-0\.1\.3-portable\.exe$/);
-    expect(manualDownloadUrl({ repo, version: '0.1.3', platform: 'win32', arch: 'x64' })).toMatch(/\/ClaudeWeb-0\.1\.3-win-x64\.exe$/);
-    expect(manualDownloadUrl({ repo, version: '0.1.3', platform: 'linux', arch: 'x64' })).toBe(releasePage(repo, '0.1.3'));
+    // Windows: the installer, also for a portable exe of 0.5.18 and before (releases carry none since 0.5.19)
+    expect(manualDownloadUrl({ repo, version: '0.5.19', platform: 'win32', arch: 'x64' })).toMatch(/\/ClaudeWeb-0\.5\.19-win-x64\.exe$/);
+    // Linux: the kind it was installed as; unpacked, or not x64 (nothing published for it): the release page
+    expect(manualDownloadUrl({ repo, version: '0.5.19', platform: 'linux', arch: 'x64', linux: 'appimage' })).toBe('https://github.com/ypyik0669/claude-web/releases/download/v0.5.19/ClaudeWeb-0.5.19-linux-x86_64.AppImage');
+    expect(manualDownloadUrl({ repo, version: '0.5.19', platform: 'linux', arch: 'x64', linux: 'deb' })).toBe('https://github.com/ypyik0669/claude-web/releases/download/v0.5.19/ClaudeWeb-0.5.19-linux-amd64.deb');
+    expect(manualDownloadUrl({ repo, version: '0.5.19', platform: 'linux', arch: 'x64' })).toBe(releasePage(repo, '0.5.19'));
+    expect(manualDownloadUrl({ repo, version: '0.5.19', platform: 'linux', arch: 'arm64', linux: 'deb' })).toBe(releasePage(repo, '0.5.19'));
     expect(manualDownloadUrl({ repo, version: '9.9.9', platform: 'darwin', arch: 'arm64', feed: 'http://127.0.0.1:5000/feed' })).toBe('http://127.0.0.1:5000/feed/ClaudeWeb-9.9.9-mac-arm64.dmg');
+  });
+
+  it('how a Linux build was installed: APPIMAGE for an AppImage, resources/package-type for the deb', () => {
+    expect(linuxPackage({ APPIMAGE: '/home/me/Apps/ClaudeWeb-0.5.19-linux-x86_64.AppImage' }, null)).toBe('appimage');
+    expect(linuxPackage({ APPIMAGE: '/x.AppImage' }, 'deb')).toBe('appimage');
+    expect(linuxPackage({}, 'deb\n')).toBe('deb');
+    expect(linuxPackage({}, 'rpm')).toBeUndefined();
+    expect(linuxPackage({}, null)).toBeUndefined();
   });
 });
 

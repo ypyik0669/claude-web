@@ -18,7 +18,10 @@ const LIST: GhRelease[] = [
       asset('ClaudeWeb-0.3.1-portable.exe', 231679920),
       asset('ClaudeWeb-0.3.1-mac-arm64.dmg', 270214749),
       asset('ClaudeWeb-0.3.1-mac-arm64.zip'),
+      asset('ClaudeWeb-0.3.1-linux-x86_64.AppImage', 280000000),
+      asset('ClaudeWeb-0.3.1-linux-amd64.deb', 190000000),
       asset('latest.yml'),
+      asset('latest-linux.yml'),
     ],
   }),
 ];
@@ -35,9 +38,11 @@ describe('siteData', () => {
   it('maps each installer, and a missing one to null', () => {
     const r = siteData(LIST, null, 'x').release!;
     expect(r.win.installer).toEqual({ name: 'ClaudeWeb-0.3.1-win-x64.exe', url: 'https://example.test/ClaudeWeb-0.3.1-win-x64.exe', size: 231908768 });
-    expect(r.win.portable?.name).toBe('ClaudeWeb-0.3.1-portable.exe');
+    expect(r.win).toEqual({ installer: expect.anything() }); // no portable exe on the page (none is built since 0.5.19)
     expect(r.mac.arm64?.name).toBe('ClaudeWeb-0.3.1-mac-arm64.dmg');
     expect(r.mac.x64).toBeNull();
+    expect(r.linux.appimage?.name).toBe('ClaudeWeb-0.3.1-linux-x86_64.AppImage');
+    expect(r.linux.deb?.name).toBe('ClaudeWeb-0.3.1-linux-amd64.deb');
   });
   it('has no release when there is no app release', () => {
     expect(siteData([LIST[0], LIST[1]], null, 'x')).toEqual({ release: null, stars: null, releases: 0, fetchedAt: 'x' });

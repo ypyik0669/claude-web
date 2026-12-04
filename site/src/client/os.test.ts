@@ -16,11 +16,16 @@ describe('detectOs', () => {
     expect(detectOs({ userAgent: LINUX, platform: 'Linux x86_64', userAgentData: { platform: 'Windows' } })).toBe('win');
     expect(detectOs({ userAgent: WIN_CHROME, userAgentData: { platform: 'macOS' } })).toBe('mac');
   });
-  it('phones, tablets and Linux get both buttons', () => {
+  it('Linux on x64 desktops (0.5.19 on: AppImage and deb)', () => {
+    expect(detectOs({ userAgent: LINUX, platform: 'Linux x86_64' })).toBe('linux');
+    expect(detectOs({ userAgent: LINUX, platform: 'Linux x86_64', userAgentData: { platform: 'Linux' } })).toBe('linux');
+  });
+  it('phones, tablets, ChromeOS and ARM Linux get the Windows and macOS buttons', () => {
     expect(detectOs({ userAgent: IPHONE, platform: 'iPhone' })).toBe('other');
     expect(detectOs({ userAgent: ANDROID, platform: 'Linux armv8l' })).toBe('other');
     expect(detectOs({ userAgent: MAC_SAFARI, platform: 'MacIntel', maxTouchPoints: 5 })).toBe('other');
-    expect(detectOs({ userAgent: LINUX, platform: 'Linux x86_64' })).toBe('other');
+    expect(detectOs({ userAgent: 'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36', platform: 'Linux x86_64' })).toBe('other');
+    expect(detectOs({ userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36', platform: 'Linux aarch64', userAgentData: { platform: 'Linux' } })).toBe('other');
     expect(detectOs({ userAgent: '' })).toBe('other');
   });
 });

@@ -96,11 +96,13 @@ Download from [Releases](https://github.com/ypyik0669/claude-web/releases/latest
 
 | System | File |
 | --- | --- |
-| Windows 10 / 11 (x64) | `ClaudeWeb-<version>-win-x64.exe` (installer) or `ClaudeWeb-<version>-portable.exe` (no install needed) |
+| Windows 10 / 11 (x64) | `ClaudeWeb-<version>-win-x64.exe` |
 | macOS, Apple Silicon (M1 and later) | `ClaudeWeb-<version>-mac-arm64.dmg` |
 | macOS, Intel | `ClaudeWeb-<version>-mac-x64.dmg` |
+| Linux (x64), most distributions | `ClaudeWeb-<version>-linux-x86_64.AppImage` |
+| Linux (x64), Debian / Ubuntu | `ClaudeWeb-<version>-linux-amd64.deb` |
 
-The `.zip`, `.yml` and `.blockmap` files are used by auto-update; you don't need to download them. For what to expect the first time you open it, see "About the installer warnings" below. For what changed in each version, see the [changelog](CHANGELOG.md).
+The `.yml` and `.blockmap` files are what the installed app reads to update itself; you don't need to download them. For what to expect the first time you open it, see "About the installer warnings" below. For what changed in each version, see the [changelog](CHANGELOG.md).
 
 ### Web version (from source)
 
@@ -120,19 +122,16 @@ Then open <http://127.0.0.1:3090> in your browser. On Windows you can also just 
 
 ```bash
 npm install
-npm run build:desktop        # Windows: dist-desktop/ClaudeWeb-<version>-win-x64.exe (installer) and -portable.exe (no install needed)
+npm run build:desktop        # Windows: dist-desktop/ClaudeWeb-<version>-win-x64.exe
 npm run build:desktop:mac    # macOS: can only be built on a Mac; build arm64 and x64 on a machine with the matching chip
-npm run build:desktop:linux  # Linux
+npm run build:desktop:linux  # Linux: the AppImage and the deb
 ```
 
 ### About the installer warnings
 
 - **Windows**: the installer is not code-signed. When SmartScreen says "Windows protected your PC", click **More info → Run anyway**.
-- **macOS**: pick the package for your chip: `mac-arm64.dmg` for Apple Silicon (M1 and later), `mac-x64.dmg` for Intel (Apple menu in the top left → About This Mac, and look at the "Chip" line). Open the dmg and drag **Claude Web** into "Applications". The installer is not signed by Apple, so the **first time you open it** you need to **right-click → Open → Open** it in "Applications"; if you get "is damaged and can't be opened", run this once in a terminal:
-
-  ```bash
-  xattr -cr "/Applications/Claude Web.app"
-  ```
+- **macOS**: pick the package for your chip: `mac-arm64.dmg` for Apple Silicon (M1 and later), `mac-x64.dmg` for Intel (Apple menu in the top left → About This Mac, and look at the "Chip" line). Open the dmg and drag **Claude Web** into "Applications". The app is signed, but not with an Apple Developer ID, so the **first time you open it** macOS says it can't verify it: click **Done**, open **System Settings → Privacy & Security**, scroll down to "Claude Web was blocked" and click **Open Anyway** (on macOS 14 and earlier, right-click the app → **Open** → **Open** also works). After that it opens normally, and the updates it installs by itself don't ask again. No terminal needed (0.5.18 and earlier said "is damaged" and needed `xattr -cr`).
+- **Linux**: the AppImage runs on most distributions: `chmod +x ClaudeWeb-*.AppImage`, then open it. On Debian / Ubuntu the deb installs it to the applications menu and puts `claude-web` on the PATH: `sudo apt install ./ClaudeWeb-<version>-linux-amd64.deb`. Both are x64.
 
 ## Walkthrough
 
@@ -546,8 +545,8 @@ On the desktop app, <kbd>Ctrl</kbd> is <kbd>⌘</kbd> on macOS. Press <kbd>Ctrl<
 
 ## FAQ
 
-**macOS says "is damaged and can't be opened"**
-This is caused by the missing Apple signature. Run `xattr -cr "/Applications/Claude Web.app"` and then open it again.
+**macOS says it can't verify Claude Web / "is damaged and can't be opened"**
+Since 0.5.19: **System Settings → Privacy & Security → Open Anyway** (once). Versions 0.5.18 and earlier were not signed at all and say "is damaged": run `xattr -cr "/Applications/Claude Web.app"` once, or install the latest version.
 
 **It says you're not signed in / sending a message does nothing**
 In the notice on the start page, click **Sign in with Claude account** (or press <kbd>Ctrl</kbd>+<kbd>`</kbd> to open a terminal and type `/login`); **Settings → Account and login** shows the sign-in state, and "More options" there has the runtime's version and doctor, so you can see the exact error.
@@ -565,7 +564,7 @@ Under **Settings → Appearance → Language**, pick "中文" or English (the de
 That's a graphics driver issue. Turn on **Settings → Notifications and window → More options → Software rendering (desktop version)** and restart; after two crashes in a row the app also switches by itself.
 
 **Auto-update**
-The desktop app checks this repository's GitHub Releases for a new version after it starts and every 4 hours (under **Settings → Diagnostics and updates** you can check manually, or turn off the automatic check). The Windows installer version and the macOS app download in the background and then pop up a window asking whether to restart and update; choose "Later" and it installs by itself the next time you quit. The macOS app updates itself only when it's in "Applications" and opened from there (not straight from the dmg or Downloads); when it can't, and for the Windows portable version, a window gives you a download link when there's a new version: on macOS, download the new dmg and drag the app into "Applications" to replace it, and for the portable version, swap in the new exe. A version marked "must update" can't be skipped. If you built the package yourself from source, after `git pull` just run `npm install && npm run build:desktop` again and install over it. None of your data is lost. See the [changelog](CHANGELOG.md) for what changed in each version.
+The desktop app checks this repository's GitHub Releases for a new version after it starts and every 4 hours (under **Settings → Diagnostics and updates** you can check manually, or turn off the automatic check). The Windows installer version and the macOS app download in the background and then pop up a window asking whether to restart and update; choose "Later" and it installs by itself the next time you quit. The macOS app updates itself only when it's in "Applications" and opened from there (not straight from the dmg or Downloads); when it can't, and on Linux, a window gives you a download link when there's a new version: on macOS, download the new dmg and drag the app into "Applications" to replace it; on Linux, the new AppImage or deb (whichever you installed). A version marked "must update" can't be skipped. If you built the package yourself from source, after `git pull` just run `npm install && npm run build:desktop` again and install over it. None of your data is lost. See the [changelog](CHANGELOG.md) for what changed in each version.
 
 ## How it works
 
@@ -606,7 +605,7 @@ npm run build:desktop    # build the Windows installer (on Windows)
 npm run build:desktop:mac  # build the macOS installer (on macOS only)
 ```
 
-On every push, GitHub Actions runs type checks, unit tests, builds and end-to-end checks on Windows, macOS and Linux. Pushing a `v*` tag (such as `git tag v0.2.0 && git push origin v0.2.0`) builds the Windows, macOS arm64 and x64 installers, **really launches the installer once as a smoke test**, and then publishes them to Releases.
+On every push, GitHub Actions runs type checks, unit tests, builds and end-to-end checks on Windows, macOS and Linux. Pushing a `v*` tag (such as `git tag v0.2.0 && git push origin v0.2.0`) builds the Windows, macOS arm64 and x64, and Linux (AppImage and deb) installers, **really launches each one as a smoke test**, and then puts them on a draft release.
 
 There's also a UI smoke test: `npm run build:all && node scripts/ui-smoke.cjs`. It uses Electron in a temp folder to click through almost every entry point, and any console error counts as a failure. The built-in browser has its own: `node scripts/browser-smoke.cjs` (a real `<webview>` plus a small local website, running through every kind of web action the agent can do).
 

@@ -13,7 +13,9 @@ img { max-width: 100%; }
 .skip:focus { top: 12px; }
 
 /* only the visitor's own download button (both when it is neither, and before main.ts runs) */
-:root[data-os='win'] [data-os='mac'], :root[data-os='mac'] [data-os='win'] { display: none; }
+:root[data-os='win'] [data-os='mac'], :root[data-os='mac'] [data-os='win'],
+:root[data-os='linux'] [data-os='win'], :root[data-os='linux'] [data-os='mac'],
+:root:not([data-os='linux']) [data-os='linux'] { display: none; }
 
 .site-header { position: fixed; inset: 0 0 auto; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 14px clamp(16px, 4vw, 40px); background: linear-gradient(var(--bg-1), transparent); }
 .brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 650; text-decoration: none; }
@@ -112,7 +114,7 @@ img { max-width: 100%; }
 .page h1 { margin: 0 0 8px; font-size: clamp(32px, 4vw, 44px); }
 .meta { margin: 0 0 40px; color: var(--fg-2); }
 .os-blocks { display: flex; flex-direction: column; gap: 32px; }
-:root[data-os='win'] [data-os-block='win'], :root[data-os='mac'] [data-os-block='mac'] { order: -1; }
+:root[data-os='win'] [data-os-block='win'], :root[data-os='mac'] [data-os-block='mac'], :root[data-os='linux'] [data-os-block='linux'] { order: -1; }
 .files { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .files li { display: flex; justify-content: space-between; gap: 16px; padding: 12px 16px; border: 1px solid var(--line-1); border-radius: var(--r-md); background: var(--bg); }
 .files .size { font-family: var(--mono); font-size: var(--fs-sm); color: var(--fg-2); }

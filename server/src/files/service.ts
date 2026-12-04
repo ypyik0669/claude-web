@@ -202,7 +202,10 @@ export class FilesService extends EventEmitter {
     await fs.cp(from, to, { recursive: true });
   }
 
-  /** Move to the OS recycle bin (Windows: PowerShell + VisualBasic FileIO; macOS: Finder; Linux: gio). Falls back to rm. */
+  /**
+   * Move to the OS recycle bin (Windows: PowerShell + VisualBasic FileIO; macOS: NSFileManager, else Finder; Linux: gio,
+   * else rm).
+   */
   async trash(paths: string[]) {
     if (!paths.length) return;
     this.local(...paths);
@@ -218,7 +221,15 @@ export class FilesService extends EventEmitter {
       return;
     }
     if (process.platform === 'darwin') {
-      const list = paths.map((p) => `POSIX file "${appleScriptEscape(p)}"`).join(', ');
+      // NSFileManager through osascript's JavaScript bridge, in its own process: no Apple Events to Finder, so no
+      // 「自动化」 permission to ask for (the app did not declare why it wanted one, and an app signed per build would be
+      // asked again after every update). Finder takes whatever it could not move (a volume without a Trash, say).
+      const done = await execFileAsync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', TRASH_JXA, ...paths], { windowsHide: true })
+        .then((r) => (String(r.stdout).trim() === 'ok' ? paths.length : Number(/^fail (\d+)$/.exec(String(r.stdout).trim())?.[1] ?? 0)))
+        .catch(() => 0);
+      const rest = paths.slice(done);
+      if (!rest.length) return;
+      const list = rest.map((p) => `POSIX file "${appleScriptEscape(p)}"`).join(', ');
       await execFileAsync('osascript', ['-e', `tell application "Finder" to delete {${list}}`], { windowsHide: true });
       return;
     }
@@ -354,6 +365,13 @@ export class FilesService extends EventEmitter {
 }
 
 /** Escape for an AppleScript double-quoted string literal: backslashes first, then quotes. */
+/**
+ * `osascript -l JavaScript -e TRASH_JXA <path>…`: each path into the Trash (NSFileManager trashItemAtURL — Finder's Put
+ * Back works), in order; prints `ok`, or `fail <i>` at the first it could not move (the ones before it are moved).
+ * No out-parameters: reading an NSError back through the bridge crashed osascript (macOS 27).
+ */
+export const TRASH_JXA = 'ObjC.import("Foundation"); function run(argv) { const fm = $.NSFileManager.defaultManager; for (let i = 0; i < argv.length; i++) { if (!fm.trashItemAtURLResultingItemURLError($.NSURL.fileURLWithPath(argv[i]), null, null)) return "fail " + i; } return "ok"; }';
+
 export function appleScriptEscape(s: string): string {
   return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }

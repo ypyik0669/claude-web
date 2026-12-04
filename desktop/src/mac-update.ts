@@ -1,7 +1,8 @@
-// A Mac app updating itself without Squirrel.Mac (which refuses an update without an Apple signature; the build is
-// unsigned): electron-updater still looks (latest-mac.yml), this downloads this machine's zip, checks its sha512,
-// unpacks it with ditto and checks the app inside; on 立即重启更新 / on quit, a detached shell script (MAC_SWAP_SCRIPT)
-// waits for the app to exit, swaps the .app and opens it again. Everything lives in <userData>/update.
+// A Mac app updating itself without Squirrel.Mac (which refuses an update without an Apple Developer ID signature, which
+// the build does not have): electron-updater still looks (latest-mac.yml), this downloads this machine's dmg (a zip from
+// a release of 0.5.18 or before), checks its sha512, copies the app out of it (hdiutil + ditto; a zip: ditto -x -k) and
+// checks the app; on 立即重启更新 / on quit, a detached shell script (MAC_SWAP_SCRIPT) waits for the app to exit, swaps
+// the .app and opens it again. Everything lives in <userData>/update.
 import { net } from 'electron';
 import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -68,26 +69,28 @@ export class MacSelfUpdate {
   private async stage(version: string, url: string, file: ReleaseFile, onProgress: (percent: number) => void): Promise<Staged> {
     this.staged = null;
     fs.mkdirSync(this.dir, { recursive: true });
-    const zip = path.join(this.dir, path.basename(new URL(url).pathname));
+    const pkg = path.join(this.dir, path.basename(new URL(url).pathname));
     const out = path.join(this.dir, 'new');
-    // anything else here is an older download, the app a swap put aside, the script
+    // anything else here is an older download, the app a swap put aside, the script, a mount point left by a crash
     for (const f of fs.readdirSync(this.dir)) {
       const p = path.join(this.dir, f);
-      if (p !== zip && p !== out) fs.rmSync(p, { recursive: true, force: true });
+      if (p !== pkg && p !== out) await removeLeftover(p);
     }
     // unpacked before the app was restarted without installing it
     const kept = await checkedApp(out, version).catch(() => null);
     if (kept) { onProgress(100); return { version, app: kept }; }
 
-    if (!(fs.existsSync(zip) && (await sha512Of(zip)) === file.sha512)) await download(url, zip, file, onProgress);
+    if (!(fs.existsSync(pkg) && (await sha512Of(pkg)) === file.sha512)) await download(url, pkg, file, onProgress);
     onProgress(100);
     fs.rmSync(out, { recursive: true, force: true });
     fs.mkdirSync(out);
-    await run('/usr/bin/ditto', ['-x', '-k', zip, out]);
+    if (/\.dmg$/i.test(pkg)) await copyFromDmg(pkg, path.join(this.dir, 'mnt'), out);
+    else await run('/usr/bin/ditto', ['-x', '-k', pkg, out]);
     const app = await checkedApp(out, version);
-    // not downloaded by a browser, so not quarantined — but a quarantined app would be translocated on its first start
-    await run('/usr/bin/xattr', ['-cr', app]).catch(() => {});
-    fs.rmSync(zip, { force: true }); // the unpacked app is what is kept; ~200 MB less
+    // not downloaded by a browser, so not quarantined — but a quarantined app would be translocated on its first start.
+    // Only that attribute: the rest belong to the app's signature
+    await run('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', app]).catch(() => {});
+    fs.rmSync(pkg, { force: true }); // the unpacked app is what is kept; ~370 MB less
     return { version, app };
   }
 
@@ -106,6 +109,43 @@ export class MacSelfUpdate {
     child.unref();
     return true;
   }
+}
+
+/**
+ * The app in a dmg, copied into `out`: attached read-only and out of sight (no Finder window, no checksum pass — the
+ * download's sha512 was checked), copied with ditto (keeps the signature, symlinks and modes), detached again. hdiutil
+ * attach is what every macOS from 12 on has (newer ones call it deprecated in favour of `diskutil image attach`, tried
+ * when hdiutil fails).
+ */
+async function copyFromDmg(dmg: string, mnt: string, out: string): Promise<void> {
+  await removeLeftover(mnt);
+  fs.mkdirSync(mnt, { recursive: true });
+  try {
+    await run('/usr/bin/hdiutil', ['attach', '-nobrowse', '-noautoopen', '-readonly', '-noverify', '-mountpoint', mnt, dmg])
+      .catch(() => run('/usr/sbin/diskutil', ['image', 'attach', '--mountOptions', 'nobrowse', '--readOnly', '--mountPoint', mnt, dmg]));
+    const apps = fs.readdirSync(mnt).filter((f) => f.endsWith('.app'));
+    if (apps.length !== 1) throw new Error(`the dmg holds ${apps.length} apps`);
+    await run('/usr/bin/ditto', [path.join(mnt, apps[0]), path.join(out, apps[0])]);
+  } finally {
+    await detach(mnt);
+  }
+}
+
+async function detach(mnt: string): Promise<void> {
+  await run('/usr/bin/hdiutil', ['detach', mnt, '-quiet'])
+    .catch(() => run('/usr/bin/hdiutil', ['detach', mnt, '-force', '-quiet']))
+    .catch(() => {});
+  // the empty mount point only — never into a volume that would not let go (the next stage tries again)
+  try { if (fs.readdirSync(mnt).length === 0) fs.rmdirSync(mnt); } catch { /* gone already */ }
+}
+
+/** Something in the update folder from before: a mount point still attached (a crash mid-copy) is detached first. */
+async function removeLeftover(p: string): Promise<void> {
+  if (path.basename(p) === 'mnt' && fs.existsSync(p) && fs.readdirSync(p).length > 0) {
+    await run('/usr/bin/hdiutil', ['detach', p, '-force', '-quiet']).catch(() => {});
+    if (fs.existsSync(p) && fs.readdirSync(p).length > 0) return; // still attached: leave it rather than delete into it
+  }
+  fs.rmSync(p, { recursive: true, force: true });
 }
 
 /** The one .app in `dir`, if it is this app at `version` with its executable in place. */

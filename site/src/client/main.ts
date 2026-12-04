@@ -6,7 +6,7 @@ const os = detectOs(navigator as unknown as NavLike);
 document.documentElement.dataset.os = os;
 
 function target(action: string): HTMLElement | null {
-  // no installer for Linux / ChromeOS / phones: D opens the download page instead of the first (Windows) button
+  // no installer for ChromeOS / phones / ARM Linux: D opens the download page instead of the first (Windows) button
   if (action === 'download' && os === 'other') return document.querySelector<HTMLElement>('[data-key-action="download-page"]');
   return document.querySelector<HTMLElement>(`[data-key-action="${action}"][data-key-os="${os}"]`)
     ?? document.querySelector<HTMLElement>(`[data-key-action="${action}"]`);

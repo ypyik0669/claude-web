@@ -75,10 +75,12 @@ extraResources:
   # before the server is up (desktop/src/opening-pack.ts), the server serves them to the app (server/src/openings)
   - from: desktop/openings
     to: openings
+# Releases carry one installer per system (0.5.19 on; the portable exe is gone): dmg / exe / AppImage + deb, plus what
+# the installed apps fetch by themselves — latest*.yml, and the exe's .blockmap (a Windows update downloads ~3–4 % of
+# the installer with it, 8–13 MB instead of 318 MB, measured 0.5.16→0.5.18). release.yml uploads exactly those.
 win:
   target:
     - nsis
-    - portable
   icon: desktop/build/icon.png
   artifactName: ClaudeWeb-${version}-${os}-${arch}.${ext}
 nsis:
@@ -87,31 +89,78 @@ nsis:
   perMachine: false
   createDesktopShortcut: true
   shortcutName: Claude Web
-portable:
-  artifactName: ClaudeWeb-${version}-portable.${ext}
 mac:
   target:
     - target: dmg
+    # the zip only for the ≤0.5.18 apps' last self-update (they replace themselves from it; 0.5.19 on uses the dmg —
+    # desktop/src/mac-update.ts): drop it after 0.5.19
     - target: zip
   category: public.app-category.developer-tools
-  icon: desktop/build/icon.png
+  # Apple's grid (an 824 squircle in 1024, scripts/mac/make-art.mjs): icon.png fills its square and stood a size bigger
+  # than every other icon in the Dock
+  icon: desktop/build/icon-mac.png
   artifactName: ClaudeWeb-${version}-mac-${arch}.${ext}
-  # unsigned build (no Apple Developer ID): first launch needs right-click → Open, or `xattr -cr "/Applications/Claude Web.app"`
-  identity: null
+  # signed whole, inside out (scripts/mac/sign.cjs): ad-hoc, or the self-signed certificate release.yml imports. No
+  # Apple Developer ID, so a downloaded copy still asks once (Open Anyway) — but it is no longer "damaged" (0.5.18 and
+  # before were not signed at all and only `xattr -cr` opened them)
+  identity: "-"
+  sign: scripts/mac/sign.cjs
   hardenedRuntime: false
   gatekeeperAssess: false
   darkModeSupport: true
   # macOS 12 too: the mac jobs package Electron 43 (.github/workflows/release.yml), the last one that runs there
   minimumSystemVersion: "12.0"
+  extraResources:
+    # the menu bar icon: a template image macOS tints for a light or dark menu bar (desktop/src/main.ts buildTray)
+    - from: desktop/build/trayTemplate.png
+      to: trayTemplate.png
+    - from: desktop/build/trayTemplate@2x.png
+      to: trayTemplate@2x.png
 dmg:
   artifactName: ClaudeWeb-${version}-mac-${arch}.${ext}
+  # drag to Applications, and what to do when macOS will not open it the first time (scripts/mac/make-art.mjs)
+  background: desktop/build/dmg-background.tiff
+  window:
+    width: 620
+    height: 420
+  iconSize: 96
+  contents:
+    - x: 170
+      y: 180
+    - x: 450
+      y: 180
+      type: link
+      path: /Applications
+# Linux (0.5.19 on): an AppImage (runs anywhere, `chmod +x` and open) and a deb (Debian / Ubuntu: installs to
+# /opt/Claude Web, sets up chrome-sandbox and Ubuntu 24's AppArmor profile, `claude-web` on the PATH). x64; updates are
+# a download link (desktop/src/update-policy.ts)
 linux:
   target:
     - AppImage
+    - deb
+  executableName: claude-web
   category: Development
   icon: desktop/build/icon.png
+  synopsis: Claude Code in a window — conversations, files, terminal and the browser side by side
+  description: A desktop app for Claude Code (community project, not affiliated with Anthropic). It runs Claude Code on your computer and puts conversations, changed files, a terminal and a built-in browser in one window.
+  maintainer: ypyik0669 <112962935+ypyik0669@users.noreply.github.com>
   artifactName: ClaudeWeb-${version}-linux-${arch}.${ext}
+deb:
+  # electron-builder's list plus the two Chromium cannot start without on a minimal install (Ubuntu 24's t64 packages
+  # provide the old names)
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0
+    - libasound2
+    - libgbm1
 # npm drops the executable bit on some bundled binaries (node-pty spawn-helper, the SDK's claude, ripgrep)
 afterPack: scripts/after-pack.cjs
-# node-pty ships N-API prebuilds (win32 / darwin); no toolchain needed
+# node-pty ships N-API prebuilds (win32 / darwin) and is built from source by npm ci on Linux (N-API too); no rebuild
 npmRebuild: false
