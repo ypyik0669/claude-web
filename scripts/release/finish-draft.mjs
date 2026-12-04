@@ -3,6 +3,7 @@
 // a Mac whose architecture is missing falls back to a manual download), and the release notes = the English CHANGELOG
 // section of the version.
 //   node scripts/release/finish-draft.mjs <artifactsDir> <version>   → ./latest-mac.yml, ./notes.md
+//   node scripts/release/finish-draft.mjs --label <file name>         → the label the release page shows for it
 // A Mac app of 0.5.19 on replaces itself from its dmg; 0.5.18 and before take the zip, so a release that still has
 // zips lists them too (0.5.19 only: the transition).
 // Before 2026-11-17 this was done on the author's machine: three drafts (one per job) whose installers had to be
@@ -30,6 +31,21 @@ export function mergedMacYml(ymls, version, date = new Date().toISOString()) {
   return `version: ${version}\nfiles:\n${keep.map((f) => `  - url: ${f.url}\n    sha512: ${f.sha512}\n    size: ${f.size}\n`).join('')}path: ${keep[0].url}\nsha512: ${keep[0].sha512}\nreleaseDate: '${date}'\n`;
 }
 
+const NO_DOWNLOAD = 'no need to download（自动更新用，不用下载）';
+
+/**
+ * The name the release page shows for a file only the installed apps fetch (GitHub's asset label: it stands in for the
+ * file name on the page; the download URL, which the apps use, keeps the name). Undefined: an installer, shown as is.
+ */
+export function assetLabel(name) {
+  if (name === 'latest.yml') return `Auto-update file · Windows — ${NO_DOWNLOAD}`;
+  if (name === 'latest-mac.yml') return `Auto-update file · macOS — ${NO_DOWNLOAD}`;
+  if (name === 'latest-linux.yml') return `Auto-update file · Linux — ${NO_DOWNLOAD}`;
+  if (/-win-x64\.exe\.blockmap$/.test(name)) return `Auto-update file · Windows, smaller updates — ${NO_DOWNLOAD}`;
+  if (/-mac-(arm64|x64)\.zip$/.test(name)) return `Auto-update package · macOS — ${NO_DOWNLOAD}`;
+  return undefined;
+}
+
 /** The English section of `version` in CHANGELOG.md. */
 export function releaseNotes(log, version) {
   const at = log.indexOf(`## [${version}]`);
@@ -39,7 +55,11 @@ export function releaseNotes(log, version) {
   return `${rest.slice(0, end < 0 ? undefined : end).join('\n').trim()}\n`;
 }
 
-if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('finish-draft.mjs')) {
+if ((import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('finish-draft.mjs')) && process.argv[2] === '--label') {
+  // node finish-draft.mjs --label <file name>   → its label, or nothing for an installer
+  const l = assetLabel(process.argv[3] ?? '');
+  if (l) process.stdout.write(l);
+} else if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith('finish-draft.mjs')) {
   const [dir, version] = process.argv.slice(2);
   if (!dir || !version) { console.error('usage: finish-draft.mjs <artifactsDir> <version>'); process.exit(2); }
   const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : e.name === 'latest-mac.yml' ? [path.join(d, e.name)] : []));

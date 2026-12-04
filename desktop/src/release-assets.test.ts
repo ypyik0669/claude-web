@@ -17,6 +17,7 @@ const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/release.yml'
 const finish: {
   mergedMacYml: (ymls: string[], version: string, date?: string) => string;
   releaseNotes: (log: string, version: string) => string;
+  assetLabel: (name: string) => string | undefined;
 } = await import(pathToFileURL(path.join(ROOT, 'scripts/release/finish-draft.mjs')).href);
 
 const targets = (t: unknown[]) => t.map((x) => (typeof x === 'string' ? x : (x as { target: string }).target));
@@ -62,6 +63,16 @@ describe('what a release carries', () => {
     // published from the upload step only (never electron-builder's own publishing, which sent every file it made)
     expect(workflow).toContain('--publish never');
     expect(workflow).not.toMatch(/--publish (always|\$\{\{)/);
+  });
+
+  it('on the release page the files only the apps fetch say so (a label in place of the name); installers show their names', () => {
+    const want = /want="([^"]+)"/.exec(workflow)![1].replaceAll('$V', v).split(' ');
+    const support = want.filter((n) => /\.(yml|blockmap)$/.test(n));
+    expect(support).toHaveLength(4);
+    for (const n of support) expect(finish.assetLabel(n)).toMatch(/^Auto-update .+ no need to download（自动更新用，不用下载）$/);
+    for (const n of want.filter((x) => !support.includes(x))) expect(finish.assetLabel(n)).toBeUndefined();
+    // the finish job labels whatever the draft holds, through this one function
+    expect(workflow).toContain('finish-draft.mjs --label "$name"');
   });
 
   it('the Mac app is signed whole (scripts/mac/sign.cjs), never left unsigned again', () => {

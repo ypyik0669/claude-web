@@ -224,6 +224,12 @@ jobs:
           if [ -n "$old" ]; then gh api -X DELETE "repos/$REPO/releases/assets/$old"; fi
           gh api -X POST -H "Content-Type: text/yaml" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=latest-mac.yml" --input latest-mac.yml --jq .name
           gh api -X PATCH "repos/$REPO/releases/$id" -F body=@notes.md --jq .html_url
+          # the files only the installed apps fetch get a name on the release page that says so (finish-draft.mjs
+          # assetLabel; the download URL keeps the file name, which is what the apps use)
+          gh api "repos/$REPO/releases/$id/assets?per_page=100" --jq '.[] | "\(.id) \(.name)"' | while read -r aid name; do
+            label="$(node scripts/release/finish-draft.mjs --label "$name")"
+            if [ -n "$label" ]; then gh api -X PATCH "repos/$REPO/releases/assets/$aid" -f label="$label" --jq '"\(.name): \(.label)"'; fi
+          done
           have=$(gh api "repos/$REPO/releases/$id/assets?per_page=100" --jq '.[] | "\(.name) \(.size)"')
           echo "$have"
           want="ClaudeWeb-$V-mac-arm64.dmg ClaudeWeb-$V-mac-x64.dmg ClaudeWeb-$V-win-x64.exe ClaudeWeb-$V-win-x64.exe.blockmap ClaudeWeb-$V-linux-x86_64.AppImage ClaudeWeb-$V-linux-amd64.deb latest.yml latest-mac.yml latest-linux.yml"
