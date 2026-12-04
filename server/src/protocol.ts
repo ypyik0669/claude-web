@@ -547,6 +547,13 @@ export interface SessionInfoSnapshot {
   supportsUltracode?: boolean;
   /** Claude: the model subagents run on (absent = the same as the main model) */
   subagentModel?: string;
+  /**
+   * Claude, the own login through a relay that names its own models (models/relay-setup.ts, magpie): `subagentModel` is
+   * a model of Claude's catalog the relay does not offer — not applied, the relay's own setting holds (as for the CLI)
+   */
+  subagentForeign?: boolean;
+  /** …and what the relay's settings give subagents (`CLAUDE_CODE_SUBAGENT_MODEL`) while no pick of ours goes over it */
+  relaySubagent?: string;
   claudeCodeVersion?: string;
   /** Claude: fast mode as the CLI last reported it (absent: it never said — an engine without it) */
   fastMode?: 'off' | 'cooldown' | 'on';

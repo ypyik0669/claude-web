@@ -1459,6 +1459,105 @@ describe('SessionRunner: the account through a relay of the user’s own (settin
   });
 });
 
+// 2026-12-04 (community user StickerWu, magpie in front of a OneApi relay): the 子代理 chip's Sonnet 5.5 — Claude's
+// catalog, the default for new conversations — was forced over the subagent model magpie set in settings.json; magpie
+// routed the bare claude-sonnet-5-5 down its Sonnet tier (no cache) while the CLI asked for magpie's subagent model
+describe('SessionRunner: the own login through a relay that names its own models (magpie)', () => {
+  const MAGPIE = {
+    modelPicker: { options: [{ model: 'group/opus5-5[1m]', label: 'opus5-5 · routing group' }, { model: 'oneapi/claude-opus-5-5[1m]', label: 'Claude Opus 5.5 · OneApi' }, { model: 'oneapi/deepseek-v4.1-flash[1m]', label: 'DeepSeek V4.1 Flash · OneApi' }] },
+    model: 'oneapi/claude-opus-5-5[1m]',
+    env: { CLAUDE_CODE_SUBAGENT_MODEL: 'oneapi/claude-opus-5-5[1m]', ANTHROPIC_DEFAULT_SONNET_MODEL: 'group/opus5-5[1m]', ANTHROPIC_DEFAULT_OPUS_MODEL: 'oneapi/claude-opus-5-5[1m]', ANTHROPIC_AUTH_TOKEN: 'magpie', ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425' },
+  };
+  const withSettings = async (doc: Record<string, unknown>, fn: () => Promise<void>) => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-magpie-'));
+    const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_WEB_DIR', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL'] as const;
+    const was = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    for (const k of keys) delete process.env[k];
+    process.env.CLAUDE_CONFIG_DIR = path.join(dir, 'cfg');
+    process.env.CLAUDE_WEB_DIR = path.join(dir, 'data');
+    fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, 'settings.json'), JSON.stringify(doc));
+    try {
+      queries.length = 0;
+      await fn();
+    } finally {
+      for (const k of keys) if (was[k] === undefined) delete process.env[k]; else process.env[k] = was[k];
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const flagEnv = async (file: string | undefined) => (file ? JSON.parse((await import('node:fs')).readFileSync(file, 'utf8')).env : undefined);
+
+  it('a subagent model from Claude’s catalog is not forced over the relay’s own: the relay’s setting holds, and the info says so', async () => {
+    await withSettings(MAGPIE, async () => {
+      const r = new SessionRunner({ sessionId: 'mg1', cwd: '/x', subagentModel: 'cw-x:claude:claude-sonnet-5-5' } as any);
+      await tick();
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined();
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL_FORCE).toBeUndefined();
+      expect((await flagEnv(queries[0].options.settings))?.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined();
+      expect(r.info.subagentModel).toBe('cw-x:claude:claude-sonnet-5-5');
+      expect(r.info.subagentForeign).toBe(true);
+      expect(r.info.relaySubagent).toBe('oneapi/claude-opus-5-5[1m]');
+      await r.close();
+    });
+  });
+
+  it('one of the relay’s own models (or an alias it maps) is forced as before, over its settings.json through --settings', async () => {
+    await withSettings(MAGPIE, async () => {
+      const r = new SessionRunner({ sessionId: 'mg2', cwd: '/x', subagentModel: 'cw-x:claude:oneapi/deepseek-v4.1-flash[1m]' } as any);
+      await tick();
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBe('oneapi/deepseek-v4.1-flash[1m]');
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL_FORCE).toBe('1');
+      expect((await flagEnv(queries[0].options.settings))?.CLAUDE_CODE_SUBAGENT_MODEL).toBe('oneapi/deepseek-v4.1-flash[1m]');
+      expect(r.info.subagentForeign).toBeUndefined();
+      expect(r.info.relaySubagent).toBeUndefined();
+      // a pick changed to a catalog one: the next process leaves the relay's own again
+      await r.setSubagentModel('cw-x:claude:claude-haiku-5-5');
+      await tick();
+      expect(queries).toHaveLength(2);
+      expect(queries[1].options.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined();
+      expect(r.info.subagentForeign).toBe(true);
+      await r.close();
+      queries.length = 0;
+      const a = new SessionRunner({ sessionId: 'mg3', cwd: '/x', subagentModel: 'cw-x:claude:haiku' } as any);
+      await tick();
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBe('haiku');
+      await a.close();
+    });
+  });
+
+  it('no pick: nothing of ours, the relay’s subagent model is named on the info; a relay of Claude ids only keeps every pick', async () => {
+    await withSettings(MAGPIE, async () => {
+      const r = new SessionRunner({ sessionId: 'mg4', cwd: '/x' } as any);
+      await tick();
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBeUndefined();
+      expect(r.info.relaySubagent).toBe('oneapi/claude-opus-5-5[1m]');
+      expect(r.info.subagentForeign).toBeUndefined();
+      await r.close();
+    });
+    await withSettings({ env: { ANTHROPIC_BASE_URL: 'https://relay.invalid', ANTHROPIC_AUTH_TOKEN: 'x', CLAUDE_CODE_SUBAGENT_MODEL: 'claude-haiku-4-5' } }, async () => {
+      const r = new SessionRunner({ sessionId: 'mg5', cwd: '/x', subagentModel: 'cw-x:claude:claude-sonnet-5-5' } as any);
+      await tick();
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL).toBe('claude-sonnet-5-5');
+      expect(r.info.subagentForeign).toBeUndefined();
+      expect(r.info.relaySubagent).toBeUndefined();
+      await r.close();
+    });
+  });
+
+  it('claude.ai itself (no relay): a catalog pick goes as it always did', async () => {
+    await withSettings({}, async () => {
+      const r = new SessionRunner({ sessionId: 'mg6', cwd: '/x', subagentModel: 'cw-x:claude:claude-sonnet-5-5' } as any);
+      await tick();
+      expect(queries[0].options.env?.CLAUDE_CODE_SUBAGENT_MODEL).toMatch(/^claude-sonnet-5-5/);
+      expect(r.info.subagentForeign).toBeUndefined();
+      await r.close();
+    });
+  });
+});
+
 // 2026-10-24 review I3: the web divides the ring's context by min(window, this cap), as the engine's own count does
 describe('SessionRunner: the autocompact cap goes on the session info', () => {
   it('from the user\'s settings.json env; absent when nothing sets it', async () => {

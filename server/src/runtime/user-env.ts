@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { CompactSource } from '../protocol.js';
+import { relaySetupOf, type RelaySetup } from '../models/relay-setup.js';
 
 const KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'] as const;
 
@@ -45,6 +46,16 @@ export function settingsDocs(cwd?: string, home?: string): Record<string, unknow
     } catch { /* none, or not JSON: the CLI ignores it too */ }
   }
   return out;
+}
+
+/**
+ * What the own login's relay set up in the settings files for a conversation in `cwd` — the models it names, what
+ * Claude Code starts on and what subagents run on there (models/relay-setup.ts; magpie writes all of it). Null: the
+ * own login is claude.ai itself.
+ */
+export function ownRelaySetup(cwd?: string): RelaySetup | null {
+  if (!userAnthropicEnv().relay) return null;
+  return relaySetupOf(settingsDocs(cwd), process.env);
 }
 
 /** The `env` of each of those files. */

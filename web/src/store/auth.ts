@@ -1,4 +1,5 @@
 import { tr } from '@/i18n';
+import type { RelaySetup } from '../../../server/src/models/relay-setup';
 
 /**
  * `config.auth` (`claude auth status`), as far as the sidebar's account row reads it. `relay`: the server found a relay
@@ -6,6 +7,8 @@ import { tr } from '@/i18n';
  */
 export interface AccountAuth {
   loggedIn?: boolean; email?: string; orgName?: string; subscriptionType?: string; authMethod?: string; relay?: string;
+  /** with `relay`: the models it set up in the settings files (models/relay-setup.ts; magpie writes its whole list there) */
+  relaySetup?: RelaySetup;
   /** signed in on paper, but a conversation on it just failed to authenticate (revoked / could not refresh) */
   expired?: boolean; expiredMessage?: string; expiredAt?: number;
 }

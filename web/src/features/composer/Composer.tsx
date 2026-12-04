@@ -47,6 +47,7 @@ import { mergeResume, resumeView } from '@/store/reopen';
 import { routePick, switchedNote } from '@/features/models/route';
 import { claudeEffortView, modelChipText } from '@/features/models/intelligence';
 import { useAccountDefault } from '@/features/models/account-default';
+import { effectiveSubagent, relayDefaultName, relayFollow, relayMenuList, withRelayModels } from '@/features/models/relay';
 import { providersLoaded, useGatewayStatus } from '@/features/models/data';
 import { needsModel, welcomeProvider } from './welcome-provider';
 import { usableProviderIds, withUsableModel } from './new-conversation';
@@ -156,6 +157,9 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   // a bot's conversation: the box speaks to the bot by name, not to 「Claude」
   const botName = useBots((s) => (bot && active ? s.bots.find((b) => b.threadId === active.sessionId)?.name : undefined));
   const ownName = useStore((s) => ownClaudeName(s.auth));
+  // this machine's own login through a relay of the user's: the models it set up in settings.json (magpie) — what the
+  // menus of its conversations list before one reports the engine's own list, and what its subagents run on
+  const relaySetup = useStore((s) => s.auth?.relaySetup);
   const send = useStore((s) => s.send);
   const interrupt = useStore((s) => s.interrupt);
   const setDraft = useStore((s) => s.setDraft);
@@ -1202,15 +1206,19 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   // 深度编排 on: the placeholder says what to ask for (user report: the switch looked clear, but not how to use it)
   let ultraOn = false;
   if (welcome) {
-    const t = modelChipText({ agent: wKind, agentName: agent?.name, providers, providerId: provider?.id, model: wModel, builtin: wBuiltin, agentDefault: agent?.model || undefined, efforts: wEfforts, effort: wEffortOk, defaultEffort: wView.defaultLevel, ultracode: wUltracode && wUltra, accountDefault });
+    // a new conversation on this machine's own login (not another agent's, a provider, a peer or a WSL distro)
+    const wRelay = !foreign && !provider && !wPeer && !wWsl ? relaySetup : undefined;
+    const wList = wBuiltin ?? relayMenuList(wRelay);
+    const t = modelChipText({ agent: wKind, agentName: agent?.name, providers, providerId: provider?.id, model: wModel, builtin: wList, agentDefault: agent?.model || undefined, efforts: wEfforts, effort: wEffortOk, defaultEffort: wView.defaultLevel, ultracode: wUltracode && wUltra, accountDefault: relayDefaultName(wRelay) ?? accountDefault });
     model = (
       <ModelChip
         agent={wKind}
         current={{ providerId: provider ? provider.id : 'claude', model: wModel }}
         label={t.main}
         title={tr("{main}{v}\n用哪个模型：Agent、供应商、模型都在这里", { main: t.main, v: t.isDefault ? tr('（默认）') : '' })}
-        builtin={wBuiltin}
+        builtin={wList}
         builtinTitle={agent ? tr('{name} 账号', { name: agent.name }) : ownName}
+        ownRelay={wRelay}
         agentDefault={agent?.model || undefined}
         otherAgents={otherAgents}
         onPick={pickWelcome}
@@ -1218,7 +1226,10 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     );
     // WSL: the distro's own Claude login — the model chip is locked to Claude
     if (wWsl) model = <button type="button" className="cchip" disabled title={tr('WSL 里的对话用发行版自己的 Claude 登录')}><span className="cchip-l">Claude</span></button>;
-    if (!foreign && !wWsl) subagent = <SubagentChip providerId={wProviderId} value={wSubModel} onPick={(m) => setWSub({ providerId: wProviderId, model: m })} />;
+    if (!foreign && !wWsl) {
+      const own = wProviderId === OWN_PROVIDER;
+      subagent = <SubagentChip providerId={wProviderId} value={effectiveSubagent(wSubModel, wProviderId, wRelay)} builtin={own ? relayMenuList(wRelay) : undefined} builtinTitle={own ? ownName : undefined} ownRelay={wRelay} follow={own ? relayFollow(wRelay) : undefined} onPick={(m) => setWSub({ providerId: wProviderId, model: m })} />;
+    }
     ultraOn = wUltracode && wUltra;
     effort = (
       <EffortChip
@@ -1230,9 +1241,13 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     permission = <PermissionChip mode={wMode} onPick={(m) => { modeTouched.current = true; setWMode(m); }} />;
   } else if (liveOk) {
     const ultraOk = info.supportsUltracode !== false && !!CATALOG[liveAgent]?.supportsUltracode;
+    // a Claude conversation on this machine's own login (not a WSL distro's): the engine's list, with the relay's own
+    // models it leaves out (the one it starts on, by name)
+    const liveRelay = !remote && liveAgent === 'claude' && liveProvider === 'claude' && !info.wsl ? relaySetup : undefined;
+    const liveModels = liveRelay ? withRelayModels(info.models, liveRelay) : info.models;
     const liveView = claudeEffortView({ agent: liveAgent, providers, providerId: remote ? 'claude' : liveProvider, model: info.model, runtime: info.runtime });
     const defaultEffort = liveView.defaultLevel;
-    const t = modelChipText({ agent: liveAgent, agentName: info.agentName, providers, providerId: remote ? 'claude' : liveProvider, providerName: info.providerName, model: info.model, builtin: (!remote && liveProvider === 'claude' && reportedFor(liveAgent)) || (liveProvider === 'claude' && info.models?.length ? info.models : undefined), agentDefault: liveAgentDefault, efforts: liveEfforts, effort: info.effort, defaultEffort, ultracode: ultraOk && !!info.ultracode, accountDefault });
+    const t = modelChipText({ agent: liveAgent, agentName: info.agentName, providers, providerId: remote ? 'claude' : liveProvider, providerName: info.providerName, model: info.model, builtin: (!remote && liveProvider === 'claude' && reportedFor(liveAgent)) || (liveProvider === 'claude' && liveModels?.length ? liveModels : undefined), agentDefault: liveAgentDefault, efforts: liveEfforts, effort: info.effort, defaultEffort, ultracode: ultraOk && !!info.ultracode, accountDefault });
     const remoteLabel = `${info.providerName ? `${info.providerName} / ` : ''}${info.models?.find((m) => m.value === info.model)?.displayName ?? (shortModel(info.model) || tr('模型'))}`;
     // 智能路由: 「自动 → 实际：<model>」 — the real model is never hidden behind the strategy (spec §7.2)
     const pol = info.model ? policyOfModel(info.model) : undefined;
@@ -1243,8 +1258,9 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
         current={{ providerId: remote ? 'claude' : liveProvider, model: info.model }}
         label={routedNote ? routedNote.label : remote ? remoteLabel : t.main}
         title={(remote ? tr('模型（其它机器上的对话：换供应商请在那台机器上操作）') : tr("{main}{v}\n同一供应商直接换模型；换供应商会无感重启对话；选其它 Agent 的模型 = 交给它继续", { main: t.main, v: t.isDefault ? tr('（默认）') : '' })) + (routedNote ? '\n' + routedNote.title : '')}
-        builtin={(!remote && liveProvider === 'claude' && reportedFor(liveAgent)) || ((remote || liveProvider === 'claude') && info.models?.length ? info.models : undefined)}
+        builtin={(!remote && liveProvider === 'claude' && reportedFor(liveAgent)) || ((remote || liveProvider === 'claude') && liveModels?.length ? liveModels : undefined)}
         builtinTitle={remote ? info.providerName ?? info.agentName ?? tr('模型') : liveAgent === 'claude' ? ownName : tr('{agentName} 账号', { agentName: info.agentName ?? liveAgent })}
+        ownRelay={liveRelay}
         agentDefault={liveAgentDefault}
         lockProvider={remote ? 'claude' : undefined}
         lockNote={tr('其它机器上的对话：只能换模型，换供应商请在那台机器上操作')}
@@ -1255,8 +1271,10 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
       />
     );
     if (liveAgent === 'claude' && !remote) {
-      const builtin = liveProvider === 'claude' && info.models?.length ? info.models : undefined;
-      subagent = <SubagentChip providerId={liveProvider} value={info.subagentModel ?? ''} builtin={builtin} disabled={swapping} onPick={(m) => void pickSubagent(m, liveProvider, builtin, true)} />;
+      const own = liveProvider === 'claude';
+      const builtin = own && liveModels?.length ? liveModels : undefined;
+      // a pick the relay does not offer is not applied there (the runner says so): the chip shows what is
+      subagent = <SubagentChip providerId={liveProvider} value={info.subagentForeign ? '' : info.subagentModel ?? ''} builtin={builtin} builtinTitle={own ? ownName : undefined} ownRelay={liveRelay} follow={own ? relayFollow(liveRelay, info.relaySubagent) : undefined} disabled={swapping} onPick={(m) => void pickSubagent(m, liveProvider, builtin, true)} />;
     }
     ultraOn = ultraOk && !!info.ultracode;
     effort = (
@@ -1279,9 +1297,11 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     const rView = claudeEffortView({ agent: rAgent, providers, providerId: rProvider, model: v.model, runtime: rP ? effectiveRuntime(rP, engine) : undefined });
     const rEfforts = rView.levels;
     const rUltraOk = !remote && rView.ultracode;
-    // this machine's account list: not for a conversation of another machine (rProvider reads 'claude' there too)
-    const rBuiltin = !remote && rProvider === 'claude' ? reportedFor(rAgent) : undefined;
-    const t = modelChipText({ agent: rAgent, agentName: agents.find((a) => a.kind === rAgent)?.name, providers, providerId: rProvider, model: v.model, builtin: rBuiltin, agentDefault: resumeAgentDefault, efforts: rEfforts, effort: v.effort, defaultEffort: rView.defaultLevel, ultracode: rUltraOk && v.ultracode, accountDefault });
+    // this machine's account list: not for a conversation of another machine (rProvider reads 'claude' there too) — on
+    // a relay with models of its own (magpie), the relay's, as the engine will list them once it runs
+    const rRelay = !remote && rAgent === 'claude' && rProvider === 'claude' && sessionMeta[active.sessionId]?.env?.kind !== 'wsl' ? relaySetup : undefined;
+    const rBuiltin = !remote && rProvider === 'claude' ? reportedFor(rAgent) ?? relayMenuList(rRelay) : undefined;
+    const t = modelChipText({ agent: rAgent, agentName: agents.find((a) => a.kind === rAgent)?.name, providers, providerId: rProvider, model: v.model, builtin: rBuiltin, agentDefault: resumeAgentDefault, efforts: rEfforts, effort: v.effort, defaultEffort: rView.defaultLevel, ultracode: rUltraOk && v.ultracode, accountDefault: relayDefaultName(rRelay) ?? accountDefault });
     const sid = active.sessionId;
     // nothing picked: the chip names the default the resume will really get; the transcript's last model is a hint
     const lastHint = !v.model && v.lastModel ? tr("\n上次回答用的是 {displayName}", { displayName: modelsFor(rAgent, [{ id: v.lastModel }])[0]?.displayName ?? v.lastModel }) : '';
@@ -1293,6 +1313,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
         title={tr("{main}{v}{lastHint}\n对话没在运行：发送后用这里选的模型继续{v2}", { main: t.main, v: t.isDefault ? tr('（默认）') : '', lastHint, v2: remote ? '' : tr('；选其它 Agent 的模型 = 交给它继续') })}
         builtin={rBuiltin}
         builtinTitle={rAgent === 'claude' ? ownName : tr('{name} 账号', { name: agents.find((a) => a.kind === rAgent)?.name ?? rAgent })}
+        ownRelay={rRelay}
         agentDefault={resumeAgentDefault}
         lockProvider={remote ? 'claude' : undefined}
         lockNote={tr('其它机器上的对话：只能换模型，换供应商请在那台机器上操作')}
@@ -1302,7 +1323,11 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
         onPick={(it) => pickResume(it, v)}
       />
     );
-    if (rAgent === 'claude' && !remote) subagent = <SubagentChip providerId={rProvider} value={subagentModelFor({ recorded: sessionMeta[sid]?.subagent, settings, providerId: rProvider })} disabled={swapping} onPick={(m) => void pickSubagent(m, rProvider, undefined, false)} />;
+    if (rAgent === 'claude' && !remote) {
+      const own = rProvider === 'claude';
+      const rSub = subagentModelFor({ recorded: sessionMeta[sid]?.subagent, settings, providerId: rProvider });
+      subagent = <SubagentChip providerId={rProvider} value={effectiveSubagent(rSub, rProvider, rRelay)} builtin={own ? relayMenuList(rRelay) : undefined} builtinTitle={own ? ownName : undefined} ownRelay={rRelay} follow={own ? relayFollow(rRelay) : undefined} disabled={swapping} onPick={(m) => void pickSubagent(m, rProvider, undefined, false)} />;
+    }
     ultraOn = rUltraOk && !!v.ultracode;
     effort = (
       <EffortChip
@@ -1328,9 +1353,10 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   }
   if (!welcome && active) meter = <ContextMeter sessionId={active.sessionId} />;
   // the model menu's last row opens the 子代理 menu (the chip is right there, but people look in the model menu)
-  if (isValidElement<{ providerId: string; value: string; builtin?: { value: string; displayName: string }[] }>(subagent) && isValidElement(model)) {
+  if (isValidElement<{ providerId: string; value: string; builtin?: { value: string; displayName: string }[]; follow?: string }>(subagent) && isValidElement(model)) {
     const sp = subagent.props;
-    model = cloneElement(model as React.ReactElement<{ subagentRow?: { label: string; onOpen: () => void } }>, { subagentRow: { label: sp.value ? subagentLabel({ providers, providerId: sp.providerId, model: sp.value, builtin: sp.builtin }) : tr('跟主模型一样'), onOpen: () => setSubOpen((n) => n + 1) } });
+    const same = sp.follow ? tr('跟随中转的设置（{name}）', { name: sp.follow }) : tr('跟主模型一样');
+    model = cloneElement(model as React.ReactElement<{ subagentRow?: { label: string; onOpen: () => void } }>, { subagentRow: { label: sp.value ? subagentLabel({ providers, providerId: sp.providerId, model: sp.value, builtin: sp.builtin }) : same, onOpen: () => setSubOpen((n) => n + 1) } });
     subagent = cloneElement(subagent as React.ReactElement<{ openSignal?: number }>, { openSignal: subOpen });
   }
   // and 强度 › / 快速模式 (phase 6 §4), as the official model menu has them

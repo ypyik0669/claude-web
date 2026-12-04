@@ -10,8 +10,9 @@ import { rewriteMcpForWsl, type StdioServer } from '../wsl/launch.js';
 import { toWslPath } from '../wsl/paths.js';
 import { wslService } from '../wsl/service.js';
 import { addTranscriptRoot, dropEmptyBlocks, findClaudeTranscript, hasClaudeTranscript, hasEntry, lastCostState, lastHumanPrompt, repairLeaf } from './transcript-file.js';
-import { autoCompactSetting, compactCap, compactVarSet, ownAnthropicBase, ownOverride, settingsOverride, userAnthropicEnv } from './user-env.js';
+import { autoCompactSetting, compactCap, compactVarSet, ownAnthropicBase, ownOverride, ownRelaySetup, settingsOverride, userAnthropicEnv } from './user-env.js';
 import { providerKey, splitSupport, subAlias, subagentTarget, unalias, type SplitKind, type SubagentPick } from '../models/subagent.js';
+import { relayOffers } from '../models/relay-setup.js';
 import { splitEndpoint, splitTarget, type SplitSub } from '../gateway/split.js';
 import { forkAnchor } from '../sessions/fork-anchor.js';
 import { localPluginDirs } from './plugin-dirs.js';
@@ -612,7 +613,20 @@ export class SessionRunner extends EventEmitter {
     // the subagents' model: one of this conversation's own provider goes to the engine as it is; one of another goes
     // through the gateway's split route (subagentSplit), the engine asking for it by an alias
     const target = subagentTarget(this.subagent, this.provider?.id ?? this.account?.id);
-    const sameSub = target?.kind === 'same' ? target.model : undefined;
+    let sameSub = target?.kind === 'same' ? target.model : undefined;
+    // the own login through a relay that names its own models (models/relay-setup.ts: magpie's 「接入」): a model picked
+    // from Claude's catalog is not one of them — forced over the relay's own subagent model it went out as a bare
+    // claude-sonnet-5-5 that magpie routed by its own rules (2026-12-04, community user StickerWu: down the Sonnet tier,
+    // a routing group whose upstream reported no cache, while the CLI on the same settings asked for the subagent model
+    // set there and was cached). Not applied: the relay's setting holds, as for the CLI; the 子代理 chip says so
+    const relaySetup = !this.provider && !this.account && !this.wsl ? ownRelaySetup(this.cwd) : null;
+    const foreignSub = !!sameSub && !!relaySetup && !relayOffers(relaySetup, sameSub);
+    if (foreignSub) {
+      console.warn(`[session ${this.sessionId.slice(0, 8)}] subagents follow the relay's own setting: ${sameSub} is not one of its models`);
+      sameSub = undefined;
+    }
+    if (foreignSub) this.info.subagentForeign = true;
+    else delete this.info.subagentForeign;
     const splitAlias = target?.kind === 'cross' ? this.subagentSplit(target.pick, fenv) : null;
     if (target?.kind === 'cross' && !splitAlias) console.warn(`[session ${this.sessionId.slice(0, 8)}] subagents stay on the main model: ${target.pick.providerId} / ${target.pick.model} cannot be reached from this conversation`);
     // 隐私保护 on, this machine's own login (claude.ai, or the relay in the user's settings files): through the privacy
@@ -675,6 +689,9 @@ export class SessionRunner extends EventEmitter {
     const sub = splitAlias ?? (sameSub ? this.engineModel(engine.kind, sameSub) : undefined);
     if (sub) { fenv.CLAUDE_CODE_SUBAGENT_MODEL = sub; fenv.CLAUDE_CODE_SUBAGENT_MODEL_FORCE = '1'; }
     this.subRuns = sub ? unalias(sub) : '';
+    // nothing of ours over a relay that gives subagents a model of its own: the chip names that one
+    if (!sub && relaySetup?.ownCatalog && relaySetup.subagent) this.info.relaySubagent = relaySetup.subagent;
+    else delete this.info.relaySubagent;
     // The subagents' prompt cache lasts as long as the conversation's own (2026-11-14 user report: 「子代理好像没有 1h 缓存」;
     // the user's call: the same as the main one, no switch). The official binary keeps the main conversation's for an
     // hour on a Claude login and everything else — subagents, workflows, background requests — for 5 minutes; a

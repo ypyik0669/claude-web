@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { GatewayGroup, Provider } from '@shared';
 import { agentModels, buildModelMenu, chipLabel, compatibleTypes, filterMenu, gatewayModelHint, gatewayModels, modelKey, modelTable, pushRecent, recentKey, usableProfile, type AgentSource } from './menu';
+import { relayModelList, relaySetupOf } from '../../../../server/src/models/relay-setup';
 
 const prov = (id: string, o: Partial<Provider> = {}): Provider => ({ id, name: id, type: 'anthropic', baseUrl: 'https://x', apiKey: '…', createdAt: 0, ...o });
 const PROVIDERS: Provider[] = [
@@ -382,5 +383,40 @@ describe('provider models that are not for chatting, and the effort that never l
     for (const id of ['gkey', 'gem', 'xai', 'snbchr', 'gw']) {
       expect(claudeEffortView({ agent: 'claude', providers: PROVIDERS, providerId: id, model: 'some-model' }).levels.length).toBeGreaterThan(0);
     }
+  });
+});
+
+// 2026-12-04 (community user StickerWu, magpie): the own login through a relay that set its models up in settings.json
+describe('the own login through a relay of the user’s (config.auth relaySetup)', () => {
+  const MAGPIE = relaySetupOf([{
+    model: 'oneapi/claude-opus-5-5[1m]',
+    modelPicker: { options: [{ model: 'oneapi/claude-opus-5-5[1m]', label: 'Claude Opus 5.5 · OneApi' }, { model: 'oneapi/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash · OneApi' }] },
+    env: { CLAUDE_CODE_SUBAGENT_MODEL: 'oneapi/claude-opus-5-5[1m]', ANTHROPIC_DEFAULT_SONNET_MODEL: 'oneapi/claude-opus-5-5[1m]' },
+  }]);
+  const LIST = relayModelList(MAGPIE);
+  const own = (m: ReturnType<typeof menu>) => m.sections.find((s) => s.id === 'builtin')!.items;
+  it('the account’s 200K / 1M picks do not hold: only a [1m] says 1M, a plain id has no mark', () => {
+    const m = menu({ builtin: LIST, ownRelay: MAGPIE, settings: { 'claude.contextWindows': { opus: 200_000 } } });
+    const win = (v: string) => own(m).find((i) => i.model === v)?.window;
+    expect(win('oneapi/claude-opus-5-5[1m]')).toBe(1_000_000);
+    expect(win('oneapi/deepseek-v4.1-flash')).toBeUndefined();
+    expect(win('sonnet')).toBeUndefined();
+  });
+  it('the default entry names what Claude Code starts on there', () => {
+    expect(own(menu({ builtin: LIST, ownRelay: MAGPIE })).find((i) => i.isDefault)!.display).toBe('默认（Claude Opus 5.5 · OneApi）');
+    // a relay that names no model: the plain default
+    expect(own(menu({ ownRelay: relaySetupOf([]) })).find((i) => i.isDefault)!.display).toBe('默认模型');
+  });
+  it('the current model is ticked when the engine reported it without its [1m]; one the relay does not list is shown, ticked', () => {
+    const a = own(menu({ builtin: LIST, ownRelay: MAGPIE, current: { providerId: 'claude', model: 'oneapi/claude-opus-5-5' } }));
+    expect(a.filter((i) => i.current).map((i) => i.model)).toEqual(['oneapi/claude-opus-5-5[1m]']);
+    const b = own(menu({ builtin: LIST, ownRelay: MAGPIE, current: { providerId: 'claude', model: 'claude-opus-5-5' } }));
+    const cur = b.filter((i) => i.current);
+    expect(cur.map((i) => [i.model, i.display, i.hint])).toEqual([['claude-opus-5-5', 'Opus 5.5', 'claude-opus-5-5']]);
+    // claude.ai itself: nothing added, as before
+    expect(own(menu({ current: { providerId: 'claude', model: 'x/unknown' } })).some((i) => i.model === 'x/unknown')).toBe(false);
+  });
+  it('the chip names a relay model the engine reported without its [1m]', () => {
+    expect(chipLabel({ agent: 'claude', providers: [], providerId: 'claude', model: 'oneapi/claude-opus-5-5', builtin: LIST })).toBe('Claude Opus 5.5 · OneApi');
   });
 });

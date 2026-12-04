@@ -2,6 +2,7 @@ import { ROUTING_MODELS, ROUTING_POLICIES, policyOfModel, type AgentKind, type G
 import { isChatModel, modelsFor, preferredRuntime, profileFitError, providerTypesFor } from '@catalog';
 import { accountWindowOf, familyWindows } from '@account-window';
 import { contextWindowFor } from '../../../../server/src/models/context-window';
+import { bareModel, relayModelName, type RelaySetup } from '../../../../server/src/models/relay-setup';
 import { tr } from '@/i18n';
 
 /**
@@ -87,6 +88,13 @@ export interface BuildMenuInput {
   builtinTitle?: string;
   /** a foreign agent's configured default model, shown on its default entry */
   agentDefault?: string;
+  /**
+   * The own login is a relay of the user's (config.auth's relaySetup, models/relay-setup.ts; magpie): the account's
+   * 200K / 1M picks do not hold there (only a `[1m]` says 1M), the default entry names what Claude Code starts on, and
+   * the current model is shown even when the list does not carry it (one picked from Claude's catalog before, a `[1m]`
+   * the engine left off when it reported the model it started on).
+   */
+  ownRelay?: RelaySetup;
   /** engine.info: which binary Claude sessions run on (the official one only speaks Anthropic) */
   engine?: { runtime: RuntimeKind; fallback?: { runtime: RuntimeKind } } | null;
   /** gateway.status().enabled; undefined = not loaded yet (gateway profiles are not judged) */
@@ -292,11 +300,27 @@ export function buildModelMenu(i: BuildMenuInput): ModelMenu {
 
   // the agent's own login
   const ownTitle = i.builtinTitle ?? (i.agent === 'claude' ? tr('Claude 账号') : i.agent);
-  const own: ModelMenuItem[] = [make(OWN_PROVIDER, ownTitle, '', i.agentDefault ? tr('默认（{agentDefault}）', { agentDefault: i.agentDefault }) : tr('默认模型'), true, { isDefault: true })];
-  // the Claude login's 200K / 1M per family (settings → the account; what the settings say — through a relay of the
-  // user's own the server leaves the picks out, which this cannot know cheaply)
-  const ownWindows = i.agent === 'claude' ? familyWindows(i.settings['claude.contextWindows']) : undefined;
-  for (const m of builtinList(i)) if (m.value && m.value !== 'default') own.push(make(OWN_PROVIDER, ownTitle, m.value, m.displayName || m.value, true, { hint: m.description || undefined, ...windowMark(ownWindows ? accountWindowOf(m.value, ownWindows) : undefined) }));
+  const relay = i.agent === 'claude' ? i.ownRelay : undefined;
+  // the default entry says what it stands for: a foreign agent's configured model, what a relay starts Claude Code on
+  const defaultName = i.agentDefault ?? (relay?.main ? relayModelName(relay, relay.main) : undefined);
+  const own: ModelMenuItem[] = [make(OWN_PROVIDER, ownTitle, '', defaultName ? tr('默认（{agentDefault}）', { agentDefault: defaultName }) : tr('默认模型'), true, { isDefault: true })];
+  // the Claude login's 200K / 1M per family (settings → the account); through a relay of the user's own the server
+  // leaves the picks out (its models and windows are its own): there only a `[1m]` says how large a window is
+  const ownWindows = i.agent === 'claude' && !relay ? familyWindows(i.settings['claude.contextWindows']) : undefined;
+  const ownWindow = (v: string) => (relay ? (/\[1m\]$/i.test(v) ? 1_000_000 : undefined) : ownWindows ? accountWindowOf(v, ownWindows) : undefined);
+  for (const m of builtinList(i)) if (m.value && m.value !== 'default') own.push(make(OWN_PROVIDER, ownTitle, m.value, m.displayName || m.value, true, { hint: m.description || undefined, ...windowMark(ownWindow(m.value)) }));
+  // a relay's conversation names the model it runs on even when the list does not: the engine reports `x` for the
+  // `x[1m]` it was started on, and a model picked from Claude's catalog before is not one of the relay's (StickerWu
+  // 2026-12-04: the menu ticked nothing, the chip said Opus 5.5)
+  if (relay && curProvider === OWN_PROVIDER && curModel && !own.some((x) => x.current)) {
+    const near = own.find((x) => !x.isDefault && bareModel(x.model).toLowerCase() === bareModel(curModel).toLowerCase());
+    if (near) near.current = true;
+    else {
+      const named = relayModelName(relay, curModel);
+      const display = named !== curModel ? named : modelsFor(i.agent, [{ id: curModel }])[0]?.displayName ?? curModel;
+      own.push(make(OWN_PROVIDER, ownTitle, curModel, display, true, { ...(display !== curModel ? { hint: curModel } : {}), ...windowMark(ownWindow(curModel)) }));
+    }
+  }
   items.push(...own);
   const ownShown = own.filter(visible);
   sections.push({ id: 'builtin', kind: 'builtin', title: ownTitle, providerId: OWN_PROVIDER, items: ownShown, count: ownShown.filter((x) => !x.isDefault).length });
@@ -411,7 +435,8 @@ export function chipLabel(o: { agent: AgentKind; agentName?: string; providers: 
   const pid = o.providerId || OWN_PROVIDER;
   const model = o.model && o.model !== 'default' ? o.model : '';
   const list = o.builtin ?? modelsFor(o.agent);
-  const named = (id: string) => list.find((m) => m.value === id)?.displayName ?? modelsFor(o.agent, [{ id }])[0].displayName; // legacy ids keep their label
+  // legacy ids keep their label; the engine reports a relay's `x` for the `x[1m]` it listed
+  const named = (id: string) => (list.find((m) => m.value === id) ?? list.find((m) => bareModel(m.value).toLowerCase() === bareModel(id).toLowerCase()))?.displayName ?? modelsFor(o.agent, [{ id }])[0].displayName;
   if (pid === OWN_PROVIDER) {
     if (model) return named(model);
     if (o.agentDefault) return named(o.agentDefault);

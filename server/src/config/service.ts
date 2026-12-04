@@ -3,7 +3,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { runClaudeCli } from '../claude-exe.js';
 import { claudeDir } from '../sessions/service.js';
-import { userAnthropicEnv } from '../runtime/user-env.js';
+import { ownRelaySetup, userAnthropicEnv } from '../runtime/user-env.js';
 import { Memo } from '../runtime/memo.js';
 import { warmUp, warmupSpec } from './mcp-warm.js';
 import { findMcp, maskMcp, unmaskMcp } from './mcp-edit.js';
@@ -191,6 +191,10 @@ export class ConfigService {
       // the 「Claude 账号」 is really a relay set in settings.json / the environment: say where (GitHub issues #5, #6)
       const own = userAnthropicEnv();
       if (own.relay) a.relay = relayName(own.env.ANTHROPIC_BASE_URL);
+      // …and the models it set up there (magpie: its own list, what new conversations and subagents run on): the menus
+      // of a conversation not running yet list those, not Claude's catalog (2026-12-04, community user StickerWu)
+      const setup = own.relay ? ownRelaySetup() : null;
+      if (setup) a.relaySetup = setup;
       return a;
     }, force);
   }

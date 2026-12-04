@@ -6,6 +6,7 @@ import { ago, clsx } from '@/util';
 import { AGENT_ICONS, Icon } from '@/ui/icons';
 import { EFFORT_DESC, EFFORT_LABEL, TERMS, ULTRACODE } from '@/ui/terms';
 import { buildModelMenu, filterMenu, foldMenu, pushRecent, recentKey, type AgentSource, type ModelMenuItem, type ModelMenuSection } from './menu';
+import type { RelaySetup } from '../../../../server/src/models/relay-setup';
 import { refreshAllModels, useGatewayStatus, useRefreshRun } from './data';
 import { fmtWindow } from '@/features/info/info-model';
 import { placeMenu, samePlacement, withOrigin, type Placement } from './place';
@@ -36,6 +37,8 @@ export interface ModelMenuProps {
   builtin?: { value: string; displayName: string; description?: string }[];
   builtinTitle?: string;
   agentDefault?: string;
+  /** this machine's own login is a relay of the user's (config.auth's relaySetup): menu.ts `ownRelay` */
+  ownRelay?: RelaySetup;
   /** only this profile's entries (a session on another machine can switch models, not profiles) */
   lockProvider?: string;
   lockNote?: string;
@@ -81,6 +84,9 @@ export interface SubagentMenuOptions {
   /** nothing picked: the subagents run on the main model */
   same: boolean;
   onSame: () => void;
+  /** the 「跟主模型一样」 row as it really is: a relay that gives subagents a model of its own names it here */
+  sameLabel?: string;
+  sameTitle?: string;
   /** the current pick is this provider's default for new conversations */
   isDefault: boolean;
   onToggleDefault: () => void;
@@ -154,7 +160,7 @@ export function ModelMenu(p: ModelMenuProps) {
 
   const sub = !!p.subagent;
   const menu = useMemo(() => {
-    const m = buildModelMenu({ agent: p.agent, providers, gatewayGroups: gateway.groups, gatewayPoolModels: gateway.poolModels, gatewayEnabled: gateway.enabled, engine, settings, current: p.current, builtin: p.builtin, builtinTitle: p.builtinTitle, agentDefault: p.agentDefault, otherAgents: p.lockProvider ? undefined : p.otherAgents });
+    const m = buildModelMenu({ agent: p.agent, providers, gatewayGroups: gateway.groups, gatewayPoolModels: gateway.poolModels, gatewayEnabled: gateway.enabled, engine, settings, current: p.current, builtin: p.builtin, builtinTitle: p.builtinTitle, agentDefault: p.agentDefault, ownRelay: p.ownRelay, otherAgents: p.lockProvider ? undefined : p.otherAgents });
     if (!p.lockProvider) return m;
     const also = new Set(p.subagent?.alsoProviders ?? []);
     const keep = (s: ModelMenuSection) => ({ ...s, items: s.items.filter((i) => (i.providerId === p.lockProvider || also.has(i.providerId)) && !i.agent && !(sub && i.isDefault)) });
@@ -164,7 +170,7 @@ export function ModelMenu(p: ModelMenuProps) {
     const kept = own.map(keep).filter((s) => s.items.length);
     const mine = (s: ModelMenuSection) => (s.items.some((i) => i.providerId === p.lockProvider) ? 0 : 1);
     return { ...m, sections: [...kept].sort((a, b) => mine(a) - mine(b)) };
-  }, [p.agent, providers, gateway, engine, settings, p.current.providerId, p.current.model, p.builtin, p.builtinTitle, p.agentDefault, p.lockProvider, p.otherAgents, sub, p.subagent?.alsoProviders?.join('\n')]);
+  }, [p.agent, providers, gateway, engine, settings, p.current.providerId, p.current.model, p.builtin, p.builtinTitle, p.agentDefault, p.ownRelay, p.lockProvider, p.otherAgents, sub, p.subagent?.alsoProviders?.join('\n')]);
   // 更多模型 ›: long lists fold after the first few until opened (models/menu.ts foldMenu)
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set());
   const shown = useMemo(() => foldMenu(filterMenu(menu, q), opened, q), [menu, q, opened]);
@@ -246,9 +252,9 @@ export function ModelMenu(p: ModelMenuProps) {
       {p.lockProvider && p.lockNote && <div className="mm-note">{p.lockNote}</div>}
       <div ref={list} className="mm-list" id="mm-list" role="listbox">
         {p.subagent && !q && (
-          <div role="option" aria-selected={false} data-id={SUBAGENT_MENU_ID.same} className={clsx('mm-row', 'mm-same', p.subagent.same && 'cur')} onClick={() => { p.onClose(); p.subagent!.onSame(); }} title={tr('子代理和主对话用同一个模型（Claude Code 的默认做法）')}>
+          <div role="option" aria-selected={false} data-id={SUBAGENT_MENU_ID.same} className={clsx('mm-row', 'mm-same', p.subagent.same && 'cur')} onClick={() => { p.onClose(); p.subagent!.onSame(); }} title={p.subagent.sameTitle ?? tr('子代理和主对话用同一个模型（Claude Code 的默认做法）')}>
             <span className="mm-check">{p.subagent.same && <Icon name="check" size={12} />}</span>
-            <span className="mm-label"><span className="m">{tr('跟主模型一样')}</span></span>
+            <span className="mm-label"><span className="m">{p.subagent.sameLabel ?? tr('跟主模型一样')}</span></span>
           </div>
         )}
         {shown.sections.map((s, si) => (

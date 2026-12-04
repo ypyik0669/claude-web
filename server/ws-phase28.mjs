@@ -227,6 +227,33 @@ async function suite(runtime) {
   } finally {
     fs.rmSync(settingsFile, { force: true });
   }
+
+  // ---- the own login through a relay that names its own models (2026-12-04, community user StickerWu: magpie's
+  // 「接入」 writes model / modelPicker / CLAUDE_CODE_SUBAGENT_MODEL into settings.json). A subagent model picked from
+  // Claude's catalog was forced over the relay's own and went out as a bare Claude id the relay routed by its own rules;
+  // the CLI asked for the relay's subagent model. Now: not applied there, the relay's setting holds; one of its own is.
+  fs.writeFileSync(settingsFile, JSON.stringify({
+    model: 'relay/main-model',
+    modelPicker: { options: [{ model: 'relay/main-model', label: 'Main · relay' }, { model: 'relay/sub-model', label: 'Sub · relay' }, { model: 'relay/other', label: 'Other · relay' }] },
+    env: { ANTHROPIC_BASE_URL: `${up}/relayA`, ANTHROPIC_AUTH_TOKEN: 'user-relay-token-e2e', CLAUDE_CODE_SUBAGENT_MODEL: 'relay/sub-model' },
+  }));
+  try {
+    // ccb: a flag only it has (proactive; not devChannels — passed bare, the engine wants servers after it and exits
+    // when nothing else follows on its command line, as here with no --settings file of ours)
+    const flags = runtime === 'ccb' ? { features: { proactive: true } } : {};
+    const o5 = await req({ kind: 'session.open', params: { cwd: proj, permissionMode: 'default', subagentModel: full('claude', 'claude-sonnet-4-6'), ...flags } });
+    check('a relay with models of its own: a subagent model from Claude’s catalog is not applied, the info names the relay’s', o5.info?.subagentForeign === true && o5.info?.relaySubagent === 'relay/sub-model', JSON.stringify({ f: o5.info?.subagentForeign, r: o5.info?.relaySubagent }));
+    const t6 = await agentTurn(o5.sessionId);
+    check('… the main request asks the relay for the model its settings start on', t6.mainRelayA === true && t6.main === 'relay/main-model', JSON.stringify(t6));
+    check('… the subagent asks for the relay’s own subagent model (as the CLI does), not claude-sonnet-4-6', t6.subRelayA === true && t6.sub === 'relay/sub-model' && t6.result === 'success', JSON.stringify(t6));
+    await req({ kind: 'session.close', sessionId: o5.sessionId }).catch(() => {});
+    const o6 = await req({ kind: 'session.open', params: { cwd: proj, permissionMode: 'default', subagentModel: full('claude', 'relay/other'), ...flags } });
+    const t7 = await agentTurn(o6.sessionId);
+    check('… one of the relay’s own models picked for the subagents is applied', !o6.info?.subagentForeign && t7.sub === 'relay/other' && t7.main === 'relay/main-model' && t7.result === 'success', JSON.stringify(t7));
+    await req({ kind: 'session.close', sessionId: o6.sessionId }).catch(() => {});
+  } finally {
+    fs.rmSync(settingsFile, { force: true });
+  }
 }
 
 try {
