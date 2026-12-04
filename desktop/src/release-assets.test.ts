@@ -32,7 +32,8 @@ describe('what a release carries', () => {
   it('one installer per system: the NSIS exe (no portable exe), the dmg, an AppImage and a deb', () => {
     expect(targets(builder.win.target)).toEqual(['nsis']);
     expect(builder.portable).toBeUndefined();
-    expect(targets(builder.mac.target)).toContain('dmg');
+    // the dmg only since 0.5.19 (that release still carried zips for the apps of 0.5.18 and before)
+    expect(targets(builder.mac.target)).toEqual(['dmg']);
     expect(targets(builder.linux.target)).toEqual(['AppImage', 'deb']);
   });
 

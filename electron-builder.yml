@@ -91,10 +91,9 @@ nsis:
   shortcutName: Claude Web
 mac:
   target:
+    # the dmg only: the app replaces itself from it too (desktop/src/mac-update.ts). 0.5.19 was the last release with a
+    # zip, for the apps of 0.5.18 and before that only knew how to update from one
     - target: dmg
-    # the zip only for the ≤0.5.18 apps' last self-update (they replace themselves from it; 0.5.19 on uses the dmg —
-    # desktop/src/mac-update.ts): drop it after 0.5.19
-    - target: zip
   category: public.app-category.developer-tools
   # Apple's grid (an 824 squircle in 1024, scripts/mac/make-art.mjs): icon.png fills its square and stood a size bigger
   # than every other icon in the Dock
