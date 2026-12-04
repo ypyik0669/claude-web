@@ -4,6 +4,24 @@
 
 Every version's changes are recorded here; installers are on the [Releases](https://github.com/ypyik0669/claude-web/releases) page. Versions follow [semantic versioning](https://semver.org/).
 
+## [0.5.19] — 2026-12-04
+
+### New
+
+- **Linux packages.** Releases now include a Linux version for x64: an AppImage that runs on most distributions (make it executable and open it) and a deb for Debian / Ubuntu (it adds Claude Web to the applications menu and `claude-web` to the PATH). When there's a new version, the app links you to the same kind of package you installed.
+
+### Fixed
+
+- **The Mac version no longer needs the terminal to open.** Every downloaded copy used to say "is damaged and can't be opened", and only `xattr -cr` in a terminal got past it: the app was not signed at all. It is signed now. It still isn't signed by Apple, so the first time you open it macOS says it can't verify it: open **System Settings → Privacy & Security** and click **Open Anyway** (the dmg window says this too). After that it opens normally, and the updates it installs by itself don't ask again. Because the app now signs with the same certificate every time, macOS will ask once more for things you allowed it before (such as files in Documents) and then remember them across updates.
+- **Mac: the Dock icon is the same size as other apps'.** It filled its whole square and looked a size bigger. The menu bar icon is now a proper monochrome icon that fits light and dark menu bars.
+- **Mac: Move to Trash no longer asks to control Finder.** Files are moved to the Trash directly (Put Back still works).
+- **Mac: the "end the conversation's process" shortcut is Control+Shift+Q.** Command+Shift+Q is macOS's own Log Out, so pressing it asked to log you out.
+- **Subagents follow a relay's own model setting.** With a relay that sets its own models in `~/.claude/settings.json` (such as magpie), a subagent model picked from Claude's list was forced over the relay's: subagents asked for a model the relay sent somewhere else (no prompt caching, not the model you expected), while Claude Code in the terminal was fine. Now a pick the relay doesn't offer is left out and the relay's setting holds, and the model menus list the relay's models (Default names the model; the subagent chip says it follows the relay's setting).
+
+### Changed
+
+- **Releases carry one installer per system.** Windows `.exe`, macOS `.dmg` (Apple Silicon and Intel), Linux `.AppImage` and `.deb`, plus the small files the installed apps read to update themselves. The Windows portable exe is no longer built; use the installer, which installs for your user only and doesn't need administrator rights. The Mac app now updates itself from the dmg; this release still carries the two Mac `.zip` files once more so that 0.5.18 and earlier can update themselves to it.
+
 ## [0.5.18] — 2026-11-28
 
 ### Fixed
