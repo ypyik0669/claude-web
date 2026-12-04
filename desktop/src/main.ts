@@ -1140,6 +1140,8 @@ host.on('keepAwake', (on: boolean) => { mainLog(`[keep-awake] ${on ? 'on' : 'off
 
 if (gotLock) app.whenReady().then(async () => {
   initLanguage(app.getLocale()); // before any window, menu or dialog is worded
+  // a run from the checkout (`electron .`, scripts/mac/source-app) is Electron's own .app: its Dock icon is Electron's
+  if (isMac && !app.isPackaged) { const ic = path.resolve(__dirname, '../build/icon-mac.png'); if (fs.existsSync(ic)) app.dock?.setIcon(ic); }
   // the built-in browser's profiles (web features/browser/state.ts) are guarded before any page; any other profile a
   // <webview> names gets it as it attaches (createWindow)
   for (const p of [...BROWSER_PARTITIONS, LOCAL_PARTITION]) guardSession(session.fromPartition(p), fileGuard);

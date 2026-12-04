@@ -83,7 +83,7 @@ npm run dev          # 开发：server tsx watch + vite :5173（代理 /ws 到 3
 | [engine-switch-cost](docs/notes/engine-switch-cost.md) | 引擎切换 / 费用 / 切换竞态（2026-10-01～02，真中转实测） | leaf 修复、费用按轮、ccb thinking 绕行、切换竞态、终端接着聊、Codex 镜像同步 |
 | [effort-ultracode](docs/notes/effort-ultracode.md) | 思考强度 / 深度编排 / 自动判断在所有模型上（2026-10-08） | 各接口的强度参数、CLAUDE_WEB_MODEL_CAPS、被拒记录、自动判断 |
 | [prompt-cache](docs/notes/prompt-cache.md) | 提示缓存（2026-09-28） | 用量统计修正、费用未知、网关缓存键、缓存垫片、闲置回收 |
-| [desktop](docs/notes/desktop.md) | 桌面版（desktop/） | Electron 壳、打包、应用自动更新（mac 从 dmg 换自己）、mac 上的菜单栏图标 / 废纸篓 / ⌃⇧Q |
+| [desktop](docs/notes/desktop.md) | 桌面版（desktop/） | Electron 壳、打包、应用自动更新（mac 从 dmg 换自己）、mac 上的菜单栏图标 / 废纸篓 / ⌃⇧Q、从源码跑的 Mac 启动器（scripts/mac/source-app） |
 | [opening](docs/notes/opening.md) | 人设版开场与背景（2026-11-19，界面改版方案 第 7 版） | 放哪种开场、cw-opening://、toString 播放器、主进程握手、放完留作背景 / 火星、设置卡片与试放、动画包格式与接口、内置片子（一镜到底、查硬切、生成参考图的坑）、手机开屏、opening-shots 截图脚本；第二批：星图 / 字符雨 / 网吧开门、网页动画包（沙盒 iframe）、从 GitHub 安装、让 Claude 做一个（opening-pack skill）、悬停小样 |
 | [macos-ci](docs/notes/macos-ci.md) | macOS / CI（2026-09-27） | mac 打包与签名（自签证书、不再「已损坏」）、发版只传安装包 / 收尾、Linux 的 AppImage + deb、CI、没有 Mac 时怎么验 |
 | [robustness](docs/notes/robustness.md) | 子进程窗口 / 前端健壮性（2026-09-28） | 停止、终端是 shell、spawn guard、错误边界、zustand 选择器、ui-smoke 用法 |
