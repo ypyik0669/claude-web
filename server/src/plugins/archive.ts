@@ -211,7 +211,11 @@ export async function extractTarGzFile(file: string, dir: string, o: TarStreamOp
     }
     written.push(rel);
   };
-  const gz = createReadStream(file).pipe(zlib.createGunzip());
+  const input = createReadStream(file);
+  const gz = zlib.createGunzip();
+  // pipe() does not forward errors: an unreadable file would be an unhandled 'error' event and crash the process
+  input.on('error', (e) => gz.destroy(e));
+  input.pipe(gz);
   try {
     for await (const raw of gz as AsyncIterable<Buffer>) {
       inflated += raw.length;
@@ -262,6 +266,7 @@ export async function extractTarGzFile(file: string, dir: string, o: TarStreamOp
     }
   } catch (e) {
     gz.destroy();
+    input.destroy();
     const code = (e as NodeJS.ErrnoException).code;
     if (typeof code === 'string' && code.startsWith('Z_')) throw broken((e as Error).message);
     throw e;
