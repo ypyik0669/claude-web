@@ -25,7 +25,7 @@ beforeEach(async () => {
 afterEach(async () => {
   if (d) { await d.close(); await transcript.drain(d.sessionId); }
   vi.unstubAllEnvs();
-  await fs.rm(cwd, { recursive: true, force: true });
+  await fs.rm(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 async function open(params: Partial<OpenSessionParams> = {}, scenario = '') {

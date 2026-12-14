@@ -188,7 +188,7 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
           : e.code === -32002 ? tr('Antigravity CLI 找不到原对话。已保留本机记录，请检查登录的账号。')
           : tr('{name} 启动失败：{message}{v}', { name: this.launch.name, message: e.message, v: '' });
         this.setState('error', message);
-        this.rpc?.kill();
+        void this.rpc?.kill();
         return;
       }
       this.setState('error', tr('{name} 启动失败：{message}{v}', { name: this.launch.name, message: e.message, v: this.rpc?.stderrTail ? `\n${this.rpc.stderrTail.slice(-800)}` : '' }));
@@ -435,7 +435,7 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
   async close() {
     this.closed = true;
     await this.interrupt();
-    this.rpc?.kill();
+    await this.rpc?.kill();
     this.setState('closed');
   }
 }

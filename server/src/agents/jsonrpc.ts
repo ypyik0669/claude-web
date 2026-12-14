@@ -11,6 +11,8 @@ import { tr } from '../i18n/index.js';
  */
 export class JsonRpcProcess extends EventEmitter {
   private child: ChildProcess;
+  private readonly closed: Promise<void>;
+  private stopping?: Promise<void>;
   private seq = 0;
   private pending = new Map<number | string, { resolve: (v: any) => void; reject: (e: Error) => void; timer?: NodeJS.Timeout }>();
   private buf = '';
@@ -22,6 +24,7 @@ export class JsonRpcProcess extends EventEmitter {
     super();
     const r = resolveSpawn(command, args);
     this.child = spawn(r.command, r.args, { cwd: opts.cwd, env: { ...process.env, ...r.env, ...opts.env }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: r.via === 'cmd' });
+    this.closed = new Promise<void>(resolve => this.child.once('close', () => resolve()));
     this.child.stdout!.setEncoding('utf8');
     this.child.stdout!.on('data', (d: string) => {
       this.buf += d;
@@ -75,7 +78,7 @@ export class JsonRpcProcess extends EventEmitter {
   }
 
   private write(obj: unknown) {
-    if (this.exited || !this.child.stdin?.writable) return;
+    if (this.exited || this.stopping || !this.child.stdin?.writable) return;
     if (process.env.CW_RPC_DEBUG) console.error('[rpc>]', JSON.stringify(obj).slice(0, 600));
     this.child.stdin.write(JSON.stringify(obj) + '\n');
   }
@@ -91,7 +94,7 @@ export class JsonRpcProcess extends EventEmitter {
   request<T = any>(method: string, params?: unknown, timeoutMs = 0): Promise<T> {
     const id = ++this.seq;
     // write() drops messages once the process is gone; without this a request with no timeout would hang forever
-    if (this.exited) return Promise.reject(new Error(tr('{method}：进程已退出', { method })));
+    if (this.exited || this.stopping) return Promise.reject(new Error(tr('{method}：进程已退出', { method })));
     return new Promise<T>((resolve, reject) => {
       const p: any = { resolve, reject };
       if (timeoutMs > 0) p.timer = setTimeout(() => { this.pending.delete(id); reject(new Error(tr('{method} 超时', { method }))); }, timeoutMs);
@@ -105,13 +108,23 @@ export class JsonRpcProcess extends EventEmitter {
     this.handlers.set(method, h);
   }
 
-  kill() {
-    if (this.exited) return;
-    try { this.child.stdin?.end(); } catch { /* ignore */ }
-    setTimeout(() => {
-      if (this.exited) return;
-      // the whole tree (a cmd.exe wrapper or node shim would otherwise leave the agent alive)
-      void killTree(this.child);
-    }, 1500);
+  // A launch error and close() can race. Wait for the same process and its pipes to
+  // close before a caller reuses or removes the workspace (Windows holds the cwd).
+  kill(): Promise<void> {
+    if (this.stopping) return this.stopping;
+    this.stopping = new Promise<void>(resolve => {
+      const force = setTimeout(() => {
+        if (!this.exited) void killTree(this.child);
+      }, 1500);
+      // An unrelated descendant can inherit the pipes. Don't block shutdown forever.
+      const deadline = setTimeout(resolve, 12_000);
+      this.closed.then(() => {
+        clearTimeout(force);
+        clearTimeout(deadline);
+        resolve();
+      });
+    });
+    try { this.child.stdin?.end(); } catch { /* already closed */ }
+    return this.stopping;
   }
 }

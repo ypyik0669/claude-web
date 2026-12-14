@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { PreviewService, portFree } from './service.js';
+import { freePort, listenSafe } from '../net/safe-port.js';
 
 const SERVER_JS = `const http = require('http');
 const port = Number(process.env.PORT);
@@ -21,7 +22,6 @@ const project = (configs: unknown[]) => {
   fs.writeFileSync(path.join(root, '.claude', 'launch.json'), JSON.stringify({ configurations: configs }));
   return root;
 };
-const freePort = () => new Promise<number>((res) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as net.AddressInfo).port; s.close(() => res(p)); }); });
 
 describe('preview servers', () => {
   it('starts a configuration, waits for its port, keeps its output, stops it', async () => {
@@ -40,9 +40,8 @@ describe('preview servers', () => {
   }, 30_000);
 
   it('a taken port: autoPort picks another (as PORT); unset says how to fix it; false refuses', async () => {
-    const port = await freePort();
-    const holder = net.createServer().listen(port, '127.0.0.1');
-    await new Promise((res) => holder.once('listening', res));
+    const holder = net.createServer();
+    const port = await listenSafe(holder, 0, '127.0.0.1');
     try {
       const auto = project([{ name: 'a', program: 'server.js', port, autoPort: true }]);
       const r = await svc.start(auto);
@@ -69,7 +68,9 @@ describe('preview servers', () => {
     const root = project([{ name: 'web', program: 'server.js', port: await freePort() }]);
     await expect(svc.start(root, 'api')).rejects.toThrow(/No configuration "api"/);
     fs.writeFileSync(path.join(root, 'boom.js'), "console.error('cannot start'); process.exit(3);");
-    const dies = project([{ name: 'boom', program: 'boom.js', port: await freePort() }]);
+    // Port availability is covered separately. Let the service pick its port at
+    // launch instead of briefly reserving it before we even create the files.
+    const dies = project([{ name: 'boom', program: 'boom.js', port: 6000, autoPort: true }]);
     fs.copyFileSync(path.join(root, 'boom.js'), path.join(dies, 'boom.js'));
     await expect(svc.start(dies)).rejects.toThrow(/exited \(code 3\)[\s\S]*cannot start/);
   }, 30_000);
@@ -104,7 +105,7 @@ describe('preview servers', () => {
   }, 30_000);
 
   it('a cwd outside the project is refused', async () => {
-    const root = project([{ name: 'out', program: 'server.js', port: await freePort(), cwd: '../..' }]);
+    const root = project([{ name: 'out', program: 'server.js', port: 6000, autoPort: true, cwd: '../..' }]);
     await expect(svc.start(root)).rejects.toThrow(/inside the project/);
   });
 

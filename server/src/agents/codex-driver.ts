@@ -439,7 +439,7 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
   async close() {
     this.closed = true;
     await this.interrupt();
-    this.rpc?.kill();
+    await this.rpc?.kill();
     this.setState('closed');
   }
 }

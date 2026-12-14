@@ -8,6 +8,24 @@ import { isNodeScript } from './resolve.js';
 const exitOf = (rpc: JsonRpcProcess) => new Promise<unknown>((r) => rpc.once('exit', r));
 
 describe('JsonRpcProcess', () => {
+  it('awaits the child that holds the working directory, including two overlapping closes', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cw-rpc-close-'));
+    const rpc = new JsonRpcProcess(process.execPath, ['-e',
+      "process.stdin.resume(); process.stdin.on('end',()=>setTimeout(()=>process.exit(0),100)); console.error('ready');",
+    ], { cwd: dir });
+    try {
+      await new Promise<void>(resolve => rpc.once('stderr', () => resolve()));
+      const done = rpc.kill();
+      expect(rpc.kill()).toBe(done);
+      await expect(rpc.request('ping')).rejects.toThrow(/退出/);
+      await done;
+      expect(rpc.exited).toBe(true);
+    } finally {
+      await rpc.kill();
+      await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });
+
   it('rejects requests made after the process exited instead of hanging', async () => {
     const rpc = new JsonRpcProcess(process.execPath, ['-e', 'process.exit(0)']);
     await exitOf(rpc);
