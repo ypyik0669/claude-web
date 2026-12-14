@@ -47,8 +47,10 @@ describe('pickKeyframes', () => {
 });
 
 describe('pickRecorderMime / fmtDuration', () => {
-  it('mp4 when the recorder can, else webm', () => {
-    expect(pickRecorderMime((m) => m.startsWith('video/mp4'))).toEqual({ mime: 'video/mp4;codecs=avc1', ext: 'mp4' });
+  it('prefers MP4 with in-band updates or WebM when a window can be resized', () => {
+    expect(pickRecorderMime(() => true)).toEqual({ mime: 'video/mp4;codecs=avc3', ext: 'mp4' });
+    expect(pickRecorderMime((m) => !m.includes('avc3'))).toEqual({ mime: 'video/webm;codecs=vp9', ext: 'webm' });
+    expect(pickRecorderMime((m) => m === 'video/mp4;codecs=avc1')).toEqual({ mime: 'video/mp4;codecs=avc1', ext: 'mp4' });
     expect(pickRecorderMime((m) => m === 'video/webm;codecs=vp8')).toEqual({ mime: 'video/webm;codecs=vp8', ext: 'webm' });
     expect(pickRecorderMime(() => false)).toEqual({ mime: 'video/webm', ext: 'webm' });
   });

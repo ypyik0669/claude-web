@@ -59,13 +59,17 @@ export function useMenuClaim(onClose: () => void): void {
  * toggles), on Esc — that key goes no further, wherever the focus is (not to the composer, which would stop a running
  * turn, nor to the sidebar's multi-select) — and when another menu opens or the settings page covers the app.
  */
-export function useDropdown(open: boolean, close: () => void, box: RefObject<HTMLElement | null>): void {
+export function useDropdown(open: boolean, close: () => void, box: RefObject<HTMLElement | null>, trigger?: RefObject<HTMLElement | null>): void {
   const ref = useRef(close);
   ref.current = close;
   useEffect(() => {
     if (!open) return;
     const shut = () => ref.current();
-    const down = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) shut(); };
+    const down = (e: MouseEvent) => {
+      // When the box is a portal its toggle is outside it. Let the click on that control toggle just once.
+      const t = e.target as Node;
+      if (!box.current?.contains(t) && !trigger?.current?.contains(t)) shut();
+    };
     const esc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || imeComposing(e)) return;
       e.preventDefault();
@@ -78,5 +82,5 @@ export function useDropdown(open: boolean, close: () => void, box: RefObject<HTM
     window.addEventListener('keydown', esc, true);
     const release = claimMenu(shut);
     return () => { document.removeEventListener('mousedown', down, true); window.removeEventListener('keydown', esc, true); release(); };
-  }, [open]);
+  }, [open, box, trigger]);
 }

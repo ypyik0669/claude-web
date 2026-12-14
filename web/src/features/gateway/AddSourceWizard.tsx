@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { clsx } from '@/util';
 import { Icon, type IconName } from '@/ui/icons';
 import { imeComposing } from '@/ui/ime';
+import { trapTab } from '@/ui/focus-trap';
+import { matchesAgy, agySourceName, agySourceNote, matchesPi, matchesSource, piSourceName, piSourceNote } from '@/features/providers/source-search';
 import type { CatalogSummary, EngineId, UpstreamKind } from '@shared';
 import { QuickConnect } from '@/features/providers/QuickConnect';
 import { PRESETS } from '@/features/providers/quick';
@@ -15,7 +17,7 @@ import { EnginePanel } from './EnginePanel';
 import { ProviderLoginWizard } from './ProviderLoginWizard';
 import { tr } from '@/i18n';
 
-type How = { type: 'account'; kind: UpstreamKind } | { type: 'login'; providerId: string } | { type: 'api'; preset: string } | { type: 'catalog'; entry: CatalogSummary } | { type: 'engine'; id: EngineId };
+type How = { type: 'pi' | 'agy' } | { type: 'account'; kind: UpstreamKind } | { type: 'login'; providerId: string } | { type: 'api'; preset: string } | { type: 'catalog'; entry: CatalogSummary } | { type: 'engine'; id: EngineId };
 interface Entry { id: string; name: string; groups: AddStart[]; icon?: IconName; note: string; how: How; free?: boolean | 'some'; mayTrain?: boolean; plugin?: boolean; added?: boolean }
 
 const presetName = (id: string) => PRESETS.find((p) => p.id === id)?.name ?? id;
@@ -67,13 +69,13 @@ function entriesOf(catalog: CatalogSummary[]): Entry[] {
 }
 
 const CHOICES: { id: AddStart; title: string; note: string; icon: IconName }[] = [
-  { id: 'free', title: tr('免费使用'), note: tr('不花钱的模型和免费额度'), icon: 'sparkle' },
-  { id: 'login', title: tr('登录账号'), note: tr('Claude、Gemini 网页、WorkBuddy'), icon: 'user' },
-  { id: 'api', title: tr('填写 API 地址'), note: tr('官方或中转的地址和 Key'), icon: 'cloud' },
-  { id: 'local', title: tr('本机运行内核'), note: tr('CLIProxyAPI、Magpie 在这台电脑上跑'), icon: 'terminal' },
+  { id: 'free', title: tr('免费'), note: tr('不花钱的模型和免费额度'), icon: 'sparkle' },
+  { id: 'login', title: tr('登录'), note: tr('登录账号'), icon: 'user' },
+  { id: 'api', title: tr('API Key'), note: tr('官方或中转的地址和 Key'), icon: 'cloud' },
+  { id: 'local', title: tr('本机'), note: tr('CLIProxyAPI、Magpie 在这台电脑上跑'), icon: 'terminal' },
 ];
 
-/** 添加来源: three big choices, a search over the full list, then only the steps the picked source needs. */
+/** The picker keeps its search box in place while the result list changes below it. */
 function AddSourceWizard() {
   const start = useAddSource((s) => s.start);
   const catalog = useGateway((s) => s.catalog);
@@ -90,12 +92,55 @@ function AddSourceWizard() {
   }, [catalog, startEntry]);
   const [done, setDone] = useState<string | null>(null);
   const search = useRef<HTMLInputElement>(null);
-  useEffect(() => { setTimeout(() => search.current?.focus({ preventScroll: true }), 0); }, []);
+  const box = useRef<HTMLDivElement>(null);
+  const results = useRef<HTMLDivElement>(null);
+  const last = useRef('');
+  useLayoutEffect(() => {
+    const opener = document.activeElement;
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    if (entry || done) {
+      el.scrollTop = 0;
+      if (!el.contains(document.activeElement)) el.focus({ preventScroll: true });
+      return;
+    }
+    const row = last.current && results.current?.querySelector<HTMLElement>(`[data-id="${CSS.escape(last.current)}"]`);
+    last.current = '';
+    if (row) {
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'nearest' });
+    } else if (useStore.getState().mobile) el.focus({ preventScroll: true });
+    else search.current?.focus({ preventScroll: true });
+  }, [entry, done]);
+  useLayoutEffect(() => { if (results.current) results.current.scrollTop = 0; }, [group, query]);
 
+  const agents = useStore((s) => s.agents);
+  const hasGoogleClients = agents.some((a) => a.kind === 'agy');
+  const googleLogin = (client: 'agy' | 'pi') => {
+    closeAddSource();
+    useStore.getState().openSettings({ section: 'agents', reveal: `agent.${client}` });
+  };
+  const choose = (e: Entry) => {
+    if (e.how.type === 'pi' || e.how.type === 'agy') { googleLogin(e.how.type); return; }
+    last.current = e.id;
+    setEntry(e);
+  };
   const list = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return entriesOf(catalog).filter((e) => (!group || e.groups.includes(group)) && (!q || e.name.toLowerCase().includes(q) || e.note.toLowerCase().includes(q)));
-  }, [catalog, group, query]);
+    // Only the local, unmodified Pi client can redeem this subscription. It is not
+    // a key, a browser cookie, a free model or a routable gateway provider.
+    const entries = [...entriesOf(catalog)];
+    if (hasGoogleClients) entries.unshift(
+      { id: 'agy-login', name: agySourceName, groups: ['login'], icon: 'gemini', note: agySourceNote, how: { type: 'agy' } },
+      { id: 'pi-ultra', name: piSourceName, groups: ['login'], icon: 'gemini', note: piSourceNote, how: { type: 'pi' } },
+    );
+    return entries.filter((e) => (!group || e.groups.includes(group)) && (!q || (e.how.type === 'pi' ? matchesPi(q) : e.how.type === 'agy' ? matchesAgy(q) : matchesSource(q, e.name, e.note))));
+  }, [catalog, group, query, hasGoogleClients]);
 
   const finished = (name: string, p: Provider | null = null) => {
     setDone(name);
@@ -104,22 +149,46 @@ function AddSourceWizard() {
     void useStore.getState().loadProviders().catch(() => {});
     if (useGateway.getState().open) void useGateway.getState().load().catch(() => {});
   };
-  const back = () => { if (done) { setDone(null); setEntry(null); } else if (entry) setEntry(null); else if (group) setGroup(null); else closeAddSource(); };
+  const back = () => {
+    if (done) { setDone(null); setEntry(null); }
+    else if (entry) setEntry(null);
+    else if (group) { setGroup(null); search.current?.focus({ preventScroll: true }); }
+    else closeAddSource();
+  };
+  const clear = () => { setQuery(''); search.current?.focus({ preventScroll: true }); };
+  const move = (e: React.KeyboardEvent) => {
+    if (imeComposing(e.nativeEvent) || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+    const rows = [...results.current?.querySelectorAll<HTMLButtonElement>('.gw-catalog-row') ?? []];
+    const from = rows.indexOf(e.target as HTMLButtonElement);
+    if (!rows.length || (from < 0 && e.target !== search.current)) return;
+    let next: number;
+    if (e.key === 'ArrowDown') next = Math.min(rows.length - 1, from + 1);
+    else if (e.key === 'ArrowUp') next = from === -1 ? rows.length - 1 : from - 1;
+    else if (from >= 0 && e.key === 'Home') next = 0;
+    else if (from >= 0 && e.key === 'End') next = rows.length - 1;
+    else return;
+    e.preventDefault(); e.stopPropagation();
+    (rows[next] ?? search.current)?.focus();
+  };
 
   return (
     <div
       className="modal-bg dialog-bg gw-add-bg"
       onMouseDown={(e) => e.target === e.currentTarget && closeAddSource()}
       onKeyDown={(e) => {
-        if (e.key !== 'Escape' || imeComposing(e.nativeEvent) || e.defaultPrevented) return;
-        if ((e.target as HTMLElement).closest('.menu')) return;
+        if (e.defaultPrevented || imeComposing(e.nativeEvent) || (e.target as HTMLElement).closest('.menu')) return;
+        if (e.key === 'Tab') return trapTab(e, box.current);
+        if (e.key !== 'Escape') {
+          if (!entry && !done && ['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) move(e);
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
-        // the innermost step first: the form → the list → the three choices → closed
-        back();
+        if (!entry && !done && query) clear();
+        else back();
       }}
     >
-      <div className="modal gw-add" role="dialog" aria-label={tr('添加来源')} data-step={done ? 'done' : entry ? 'form' : 'pick'}>
+      <div ref={box} tabIndex={-1} className="modal gw-add" role="dialog" aria-modal="true" aria-label={tr('添加来源')} data-step={done ? 'done' : entry ? 'form' : 'pick'}>
         <div className="gw-add-head">
           {(entry || group || done) && <button className="icon-btn" aria-label={tr('返回')} onClick={back}><Icon name="arrowLeft" size={15} /></button>}
           <h3>{done ? tr('已可用') : entry ? entry.name : tr('添加来源')}</h3>
@@ -143,7 +212,7 @@ function AddSourceWizard() {
           <AddAccountWizard embedded kind={entry.how.kind} onClose={() => setEntry(null)} onAdded={() => finished(entry.name)} />
         )}
         {!done && entry?.how.type === 'api' && (
-          <QuickConnect key={entry.id} preset={entry.how.preset} makeDefault={false} onDone={(p) => finished(p.name, p)} />
+          <QuickConnect key={entry.id} preset={entry.how.preset} onGoogleLogin={hasGoogleClients ? googleLogin : undefined} makeDefault={false} onDone={(p) => finished(p.name, p)} />
         )}
         {!done && entry?.how.type === 'catalog' && (
           <CatalogForm key={entry.id} entry={entry.how.entry} onDone={finished} />
@@ -157,12 +226,11 @@ function AddSourceWizard() {
 
         {!done && !entry && (
           <>
-            <div className="gw-choices">
+            <div className="gw-choices" role="group" aria-label={tr('来源分类')}>
               {CHOICES.map((c) => (
-                <button key={c.id} className={clsx('gw-choice', group === c.id && 'on')} data-id={c.id} aria-pressed={group === c.id} onClick={() => setGroup(group === c.id ? null : c.id)}>
-                  <Icon name={c.icon} size={18} />
-                  <b>{c.title}</b>
-                  <span className="sub">{c.note}</span>
+                <button key={c.id} className={clsx('gw-choice', group === c.id && 'on')} data-id={c.id} title={c.note} aria-pressed={group === c.id} onClick={() => setGroup(group === c.id ? null : c.id)}>
+                  <Icon name={c.icon} size={15} />
+                  <span>{c.title}</span>
                 </button>
               ))}
             </div>
@@ -175,22 +243,28 @@ function AddSourceWizard() {
                 aria-label={tr('搜索来源')}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape' && query && !imeComposing(e.nativeEvent)) { e.preventDefault(); e.stopPropagation(); setQuery(''); }
-                  if (e.key === 'Enter' && !imeComposing(e.nativeEvent) && list.length === 1) setEntry(list[0]);
+                  if (e.key === 'Enter' && !imeComposing(e.nativeEvent) && list.length === 1) {
+                    e.preventDefault(); e.stopPropagation(); choose(list[0]);
+                  }
                 }}
               />
+              {query && <button type="button" className="icon-btn" aria-label={tr('清空搜索')} onClick={clear}><Icon name="close" size={14} /></button>}
             </div>
-            <div className="gw-catalog">
+            <div ref={results} className="gw-catalog">
               {list.map((e) => (
-                <button key={e.id} className="gw-catalog-row" data-id={e.id} onClick={() => setEntry(e)}>
+                <button key={e.id} className="gw-catalog-row" data-id={e.id} onClick={() => choose(e)}>
                   <span className="gw-logo sm">{e.icon ? <Icon name={e.icon} size={14} /> : e.name.slice(0, 1).toUpperCase()}</span>
                   <span className="gw-source-who"><b>{e.name}</b><span className="sub">{e.note}</span></span>
-                  <SourceTags free={e.free ?? (e.groups.includes('free') ? true : undefined)} mayTrain={e.mayTrain} plugin={e.plugin} />
-                  {e.added && <span className="gw-tag">{tr('已添加')}</span>}
+                  <span className="gw-row-tags"><SourceTags free={e.free ?? (e.groups.includes('free') ? true : undefined)} mayTrain={e.mayTrain} plugin={e.plugin} />
+                    {e.added && <span className="gw-tag">{tr('已添加')}</span>}
+                  </span>
                   <Icon name="chevronRight" size={13} />
                 </button>
               ))}
-              {!list.length && <div className="empty">{tr('没找到。试试「填写 API 地址」→ 中转站，任何兼容地址都能接。')}</div>}
+              {!list.length && <div className="empty" role="status">
+                {tr('没有匹配的来源')}
+                {group && <button type="button" className="link" onClick={() => { setGroup(null); search.current?.focus(); }}>{tr('搜索所有分类')}</button>}
+              </div>}
             </div>
           </>
         )}

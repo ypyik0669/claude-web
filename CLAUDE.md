@@ -64,7 +64,9 @@ npm run dev          # 开发：server tsx watch + vite :5173（代理 /ws 到 3
 | [agent-config](docs/notes/agent-config.md) | 其它 agent 的配置中心（2026-09-28） | Codex/Gemini/Qwen/OpenCode 配置编辑、备份、CLI 的坑 |
 | [federation](docs/notes/federation.md) | 跨机器会话 / 联邦（2026-09-28） | peer 连接、id 前缀、路由表、防环、远端文件保护 |
 | [orchestra](docs/notes/orchestra.md) | 多 agent 编排（2026-09-28） | 编排引擎、worktree / 比选、不毁用户的东西、竞态 |
+| [harness](docs/notes/harness.md) | 自主任务与执行图（2026-12-14） | Rust 调度、直接调模型、引用交接、本机查值、写入与验证、恢复和计量 |
 | [models](docs/notes/models.md) | 多模型管理（2026-09-28） | 拉模型列表、统一菜单、会话内切换路由、子代理模型（含别家的模型）、挑要用的模型、Codex 报的列表、DeepSeek V4 窗口、改供应商对在跑的对话生效、思考用的语言、中转自己定模型（magpie 接入：子代理不压过中转的设置） |
+| [studio-and-teams](docs/notes/studio-and-teams.md) | 工作区与 Bot 群聊（2026-12-13） | 玻璃项目文件夹、输入框小伙伴、深度编排、任务动态、Gemini、测试钥匙串隔离 |
 | [ui-redesign-0-1](docs/notes/ui-redesign-0-1.md) | 界面改版 阶段 0–1：令牌 / 文案 / 外框按需出现（2026-09-28） | 令牌 / 对比度测试、术语表、外框按需出现、会话头、桌面标题栏、外框控件计数 |
 | [ui-redesign-2-right-panel](docs/notes/ui-redesign-2-right-panel.md) | 界面改版 阶段 2：右侧面板（2026-09-28） | 右侧面板：固定标签、审阅、文件、标签行、ui-smoke 段 |
 | [ui-redesign-3-composer](docs/notes/ui-redesign-3-composer.md) | 界面改版 阶段 3：输入框 + 模型 / 权限菜单（2026-09-28） | 输入框一行、+ 菜单、项目 / 分支 / 权限 chip、模型菜单、上下文小环、没在跑的对话的 chip |
@@ -99,9 +101,9 @@ npm run dev          # 开发：server tsx watch + vite :5173（代理 /ws 到 3
 | [import](docs/notes/import.md) | 从其它工具导入（2026-10-17，用户要求） | Hermes / CC Switch / Codex / OpenCode / Continue / IDE 的供应商和 MCP、只读、key 不上 wire、Mirasim 读不了 |
 | [zoom](docs/notes/zoom.md) | 界面缩放（2026-10-10 用户要求：台式机分辨率高，界面看着小） | 桌面版页面缩放 |
 | [rail-sections-web](docs/notes/rail-sections-web.md) | 图标栏 / 分区 / 联网（2026-10-10，界面第二轮） | 图标栏、分区页、扩展页、强度按钮、浏览器标签、web MCP |
-| [search-computer](docs/notes/search-computer.md) | 搜索在内置浏览器里 / 网页上的鼠标键盘 / 操控电脑（2026-10-10，用户要求） | 浏览器里搜索、browser_computer、操控电脑（computer MCP）、控制台 / 网络 / 页面结构 / 等待 / 标签 / 视口工具（共用调试器） |
+| [search-computer](docs/notes/search-computer.md) | 搜索在内置浏览器里 / 网页上的鼠标键盘 / 操控电脑（2026-10-10，用户要求） | 浏览器里搜索、browser_computer、操控电脑（computer MCP）、控制台 / 网络 / 页面结构 / 等待 / 标签 / 视口工具（共用调试器）、标签睡着（tab-sleep.ts，没人用的标签让出进程） |
 | [ego-lite](docs/notes/ego-lite.md) | ego lite 作为 Agent 的第一浏览器（2026-10-26，用户要求） | ego-browser 命令、round-NN.mjs + import()、CW_WEB_BROWSER、alwaysLoad 与 ccb 的 ExecuteExtraTool、退回内置浏览器、假 ego-browser 测试 |
-| [plugins-sync-share](docs/notes/plugins-sync-share.md) | 插件 / 同步 / 远程共享（2026-10-26，spec 统一模型来源 §4.3、§8） | 来源定义 JSON、可执行插件的子进程隔离与权限批准、pluginSources / runHook 接入点、签名远程目录、同步文件（scrypt + AES-GCM、逐项合并、凭据冲突两份都留）、共享密钥（share 密钥组、只收窄的规则、日 / 周 / 月额度、LAN 监听） |
+| [plugins-sync-share](docs/notes/plugins-sync-share.md) | 插件 / 同步 / 远程共享（2026-10-26，spec 统一模型来源 §4.3、§8） | 来源定义 JSON、可执行插件的子进程隔离与权限批准、pluginSources / runHook 接入点、签名远程目录、同步文件（scrypt + AES-GCM、逐项合并、凭据冲突两份都留）、共享密钥（share 密钥组、只收窄的规则、日 / 周 / 月额度、LAN 监听）、内置插件根（CLAUDE_WEB_PLUGINS）与插件附带的技能 |
 | [background](docs/notes/background.md) | 后台：在跑的子代理和工作流（2026-10-12） | 后台：子代理 / 工作流的数据来源、服务端、前端、调试；跑过的（跨对话历史索引、回放） |
 | [cafe](docs/notes/cafe.md) | 后台 · 网吧（3D 网吧，2026-11-05） | 区 = 对话、网管 / 客人 / 包间、座位稳定、three.js 大厅 / 走路路线 / 屏幕 / 相机 / 叠层、白天夜里、按需渲染、WebGL 退列表、角色库、旧网吧引擎留给官网、ui-smoke、NaN 灯全黑 |
 | [ascii-themes](docs/notes/ascii-themes.md) | 字符画主题与过程动画（2026-10-22，用户要求） | 主题包、data-ascii、16 个过程 / 帧表、ProcessGlyph、Worker 背景的沙箱和看门狗、安静区、十套内置、theme-check 脚本、ascii-theme skill 与试跑、设置页画廊、截图办法 |

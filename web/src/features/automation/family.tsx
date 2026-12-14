@@ -3,7 +3,7 @@
 // automation page (定时任务 / 目标 / 编排) and the Bot page — moved in as they were. This module draws the family's tab
 // row over each of them (registered with sections/frame.ts, OverPage asks by the page's name), remembers the tab shown
 // last, and says what waits for the user (the sidebar's 自动化 carries that number).
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import type { BgSession } from '@shared';
 import { useStore } from '@/store';
 import { clsx } from '@/util';
@@ -12,7 +12,7 @@ import { registerPageFrame, type PageFrame } from '@/features/sections/frame';
 import { openBackground, useBackground } from '@/features/background/state';
 import { liveCounts } from '@/features/background/model';
 import { openBots, useBots } from '@/features/bots/state';
-import { useOrch, waitingOf } from '@/features/orchestra/state';
+import { useWaiting } from '@/features/orchestra/state';
 import { openAutomation, useAutomation } from './state';
 import { AUTOMATION_DESC, AUTOMATION_TITLE, FAMILY_TABS, FAMILY_TAB_INFO, familyPage, type AutomationTab, type FamilyTab } from './page';
 import type { AutomationId } from '@/features/sidebar/entries';
@@ -48,14 +48,14 @@ const runningTasks = (sessions: Record<string, BgSession>) => Object.values(sess
 
 /** Approvals / comparisons of the orchestra waiting for the user. */
 function useOrchWaiting(): number {
-  const full = useOrch((s) => s.full);
-  return useMemo(() => waitingOf(full).length, [full]);
+  return useWaiting().length;
 }
 
-/** What waits for the user in 自动化 — the Bot inbox and the orchestra's approvals: the sidebar's 自动化 shows it. */
-export function useAutomationWaiting(): number {
+/** Two shortcuts in one sidebar row, each badge belongs to its own destination. */
+export function useAutomationWaiting() {
   const inbox = useBots((s) => s.pending);
-  return inbox + useOrchWaiting();
+  const approvals = useOrchWaiting();
+  return { inbox, approvals };
 }
 
 /**
@@ -75,9 +75,28 @@ export function FamilyTabs() {
     goals: null,
     orchestra: orch ? <span className="n need">{tr('{orch} 等你', { orch })}</span> : null,
   };
+  // A phone may enter the last tab directly from a draft or approval alert.
+  // Scroll only the tab strip. Never shift the form under a focused input.
+  const strip = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const row = strip.current;
+    if (!row) return;
+    const reveal = () => {
+      const el = row.querySelector<HTMLElement>('[aria-selected=true]');
+      if (!el || row.scrollWidth <= row.clientWidth) return;
+      const item = el.getBoundingClientRect(), box = row.getBoundingClientRect();
+      if (item.left < box.left || item.right > box.right) {
+        row.scrollLeft += item.left - box.left - (box.width - item.width) / 2;
+      }
+    };
+    const observer = new ResizeObserver(reveal);
+    observer.observe(row);
+    reveal();
+    return () => observer.disconnect();
+  }, [tab]);
   const id = (x: AutomationId) => x;
   return (
-    <div className="fam-tabs" role="tablist" aria-label={AUTOMATION_TITLE}>
+    <div ref={strip} className="fam-tabs" role="tablist" aria-label={AUTOMATION_TITLE}>
       {FAMILY_TABS.map((t) => (
         <button key={t} type="button" role="tab" className={clsx('ft', tab === t && 'on')} aria-selected={tab === t} data-id={id(t)} title={FAMILY_TAB_INFO[t].title} onClick={() => openFamily(t)}>
           <Icon name={FAMILY_TAB_INFO[t].icon} size={14} />

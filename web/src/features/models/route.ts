@@ -46,7 +46,7 @@ export function routePick(it: ModelMenuItem, c: PickContext): PickAction {
   if (c.remote || it.providerId === c.currentProvider) {
     let model = it.model;
     if (!model) {
-      if (own && c.agent === 'claude') model = 'default';
+      if (own && (c.agent === 'claude' || c.agent === 'agy')) model = 'default';
       else if (own) {
         if (!c.agentDefault) return { kind: 'error', message: tr('这个 Agent 没有配置默认模型（{AGENTS_SETTING_PATH} 里可以设），请选一个具体的模型', { AGENTS_SETTING_PATH }) };
         model = c.agentDefault;

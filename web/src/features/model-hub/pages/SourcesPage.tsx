@@ -6,6 +6,8 @@ import { useGateway } from '@/features/gateway/state';
 import { openAddSource, openAddSourceEntry } from '@/features/gateway/add-source';
 import { AddAccountWizard } from '@/features/gateway/AddAccountWizard';
 import { ProviderLoginWizard } from '@/features/gateway/ProviderLoginWizard';
+import { imeComposing } from '@/ui/ime';
+import { matchesAgy, agySourceName, agySourceNote, matchesPi, matchesSource, piSourceName, piSourceNote } from '@/features/providers/source-search';
 import { ImportDialog } from '@/features/providers/ImportDialog';
 import { FAMILY_LABEL } from '@/features/gateway/tasks-model';
 import { accountsOf, familyModels } from '@/features/gateway/page';
@@ -559,7 +561,14 @@ export function SourcesPage() {
     return m;
   }, [cards]);
   const q = query.trim().toLowerCase();
-  const shown = cards.filter((c) => (filter === 'all' || c.kind === filter) && (!q || c.name.toLowerCase().includes(q) || (c.detail ?? '').toLowerCase().includes(q)));
+  const shown = cards.filter((c) => (filter === 'all' || c.kind === filter) && (!q || matchesSource(q, c.name, c.detail ?? '')));
+  // A shortcut to the agent, never a gateway card or an account eligible for pooling or refresh.
+  const hasGoogleClients = useStore((s) => s.agents.some((a) => a.kind === 'agy'));
+  const subscription = hasGoogleClients && (filter === 'subscription' || (filter === 'all' && !!q));
+  const offerPi = subscription && matchesPi(q);
+  const offerAgy = subscription && matchesAgy(q);
+  const openAgy = () => openSettings({ section: 'agents', reveal: 'agent.agy' });
+  const openPi = () => openSettings({ section: 'agents', reveal: 'agent.pi' });
   const card = selected ? cards.find((c) => c.id === selected) : undefined;
 
   useEffect(() => { if (selected && !card) setSelected(null); }, [selected, card]);
@@ -604,7 +613,12 @@ export function SourcesPage() {
       <div className="hub-toolbar">
         <span className="hub-search">
           <Icon name="search" size={13} />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('搜索来源')} aria-label={tr('搜索来源')} />
+          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('搜索来源')} aria-label={tr('搜索来源')}
+            onKeyDown={(e) => {
+              if (imeComposing(e.nativeEvent)) return;
+              if (e.key === 'Escape' && query) { e.preventDefault(); e.stopPropagation(); setQuery(''); }
+              if (e.key === 'Enter' && q && (offerAgy || offerPi) && !shown.length) { e.preventDefault(); if (offerAgy) openAgy(); else openPi(); }
+            }} />
         </span>
         <span className="hub-grow" />
         <button className="btn" onClick={addSource}><Icon name="plus" size={13} /> {tr('添加上游')}</button>
@@ -624,6 +638,16 @@ export function SourcesPage() {
         </div>
 
         <div>
+          {offerAgy && <button className="hub-pi-link" data-id="agy-login" type="button" onClick={openAgy}>
+            <Icon name="gemini" size={18} />
+            <span><b>{agySourceName}</b><small>{agySourceNote}</small></span>
+            <Icon name="chevronRight" size={14} />
+          </button>}
+          {offerPi && <button className="hub-pi-link" type="button" onClick={openPi}>
+            <Icon name="gemini" size={18} />
+            <span><b>{piSourceName}</b><small>{piSourceNote}</small></span>
+            <Icon name="chevronRight" size={14} />
+          </button>}
           {!loaded ? (
             <div className="hub-empty"><b>{tr('正在读取来源…')}</b><span>{tr('订阅登录、API Key、本机程序都可以接进来。')}</span></div>
           ) : shown.length > 0 ? (
@@ -640,9 +664,9 @@ export function SourcesPage() {
                 />
               ))}
             </div>
-          ) : (
+          ) : offerPi || offerAgy ? null : (
             <div className="hub-empty">
-              <b>{loaded ? tr('这一类里还没有来源') : tr('正在读取来源…')}</b>
+              <b>{q ? tr('没有匹配的来源') : tr('这一类里还没有来源')}</b>
               <span>{tr('订阅登录、API Key、本机程序都可以接进来。')}</span>
               <button className="btn" onClick={addSource}><Icon name="plus" size={13} /> {tr('添加上游')}</button>
             </div>

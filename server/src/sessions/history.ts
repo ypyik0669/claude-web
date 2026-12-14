@@ -82,6 +82,9 @@ export function withTurnStats(msgs: Msg[], rows: LedgerEntry[], opts: { live?: b
       result.duration_ms = mine.reduce((n, r) => n + num(r.durationMs), 0);
       // the model time, for tok/s (rows before 2026-10-17 hold the process's running total: the page sees it is more
       // than the turn took and counts the whole turn instead)
+      // Several records attributed to one prompt may include overlapping queued turns.
+      if (mine.length === 1 && mine[0].elapsedMs !== undefined) result.cw_elapsed_ms = mine[0].elapsedMs;
+      if (mine[0].firstTokenMs !== undefined) result.cw_first_token_ms = mine[0].firstTokenMs;
       result.duration_api_ms = mine.reduce((n, r) => n + num(r.apiMs), 0);
       result.num_turns = mine.reduce((n, r) => n + (num(r.turns) || 1), 0);
       result.total_cost_usd = mine.reduce((n, r) => n + num(r.costUsd), 0);

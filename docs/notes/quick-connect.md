@@ -1,5 +1,21 @@
 # 首次使用：接一个模型 / Agent 检测（2026-09-30）
 
+2026-12-13 更新见[Antigravity 聊天与原版 Pi 终端](studio-and-teams.md#在-claude-web-使用-gemini)。
+
+## 2026-12-14 · 只提供 Responses 的来源
+
+在「设置 → 模型 → 快速添加」中选中转站，可以在地址框粘贴两行，第一行是地址，第二行是一个以 `sk-` 开头的 Key。只识别明确的一组，不覆盖已有 Key，也不会自动发请求。切换来源会清空 Key。`cleanBase` 处理聊天里复制的转义冒号、行末反斜杠和多余的接口路径。
+
+1. 「自动」先读取模型列表。OpenAI 兼容端点的 GPT 会测试 Chat 和 Responses。若 Chat 明确不支持该协议，别名模型也会试 Responses。选「Responses」可以跳过 Chat。需要实际得到完整可读的回复才会判定 Responses 接通。单个模型不存在、首个增量、仅返回 [DONE] 都不足以证明接通或整个端点缺少某种协议。
+2. `responsesOnly` 约束协议，`responsesStream` 表示上次成功用事件流读到结果。前者必须启用缓存垫片和 Responses。后者也可能出现在同时支持两套协议的来源上。探测不会额外付费去确认服务端是否也支持非流式请求。再次测试已确认只用 Responses 的来源时跳过 Chat。编辑来源可切回自动检测，改地址或类型要清掉原端点的能力记录。
+3. `providers/responses.ts` 与 `gateway/upstream.ts` 负责读取事件流或 JSON。流式检查要求收到终态事件，终帧没有 output 时只接受所有条目都已完整结束且序号连续的情况。需要完整结果的客户端等到终态再转换，失败和截断不能作为可执行工具调用。原始流式客户端保留实时反馈。
+   - 流式协议转换时，正文增量即时送出，终帧才出现的正文只补未显示的部分。并行函数调用按条目 ID、调用 ID 和输出序号分别收集，成功终帧到达且整批参数通过校验后才发给下游。身份冲突、缺项、重复调用、参数不是 JSON 对象或上游报错都会中止这批工具。收到终态就结束转换，不等待中转关闭连接。原生 Responses 流的透传保持不变。
+   - 完整 JSON 和合并事件流转为 Chat，以及下一轮把工具历史带回 Responses 时，保留工具参数里十进制长整数的原值。`parseToolJson` 只对可能含这类数字的对象启用 Node 22 的 JSON 数值源标记，字符串仍是字符串。这不修正第三方客户端在发出请求前已舍入的值。
+4. 同一窗口存在重叠刷新时，晚到的旧列表不能覆盖已经显示的新供应商。读设置途中刚操作的界面开关保留本地选择，写入完成后的新读取仍可同步其他窗口的变化。
+5. 连接窗口在探测中被取消，后续探测和自动保存会停下。保存已发出后不能撤回。另一个地址或 Key 的草稿和迟到的旧请求都不能改写当前来源的模型列表和协议标记。
+
+隔离回归可在构建后运行 `node scripts/persistent-smoke.cjs --ui --codex`。会检查自动识别、显式选择、关闭窗口、重新测试、原生回合和客户端中断。未安装 Codex 时省略 `--codex`。不需要真实模型密钥。
+
 - **没有 Claude 订阅的人是默认用户**：首次引导第一步是「接一个模型」（`features/providers/QuickConnect.tsx`，纯逻辑 `quick.ts` + 测试）：选来源（中转站 / DeepSeek / Kimi / 智谱 / 通义 / 硅基流动 / OpenRouter / Gemini，`PRESETS`；厂商预设都是官方文档的 OpenAI 兼容地址，都有 `/models`）→ 中转站填地址（`cleanBase()`：补 https（本机 / 局域网补 http）、去掉粘进来的 `/chat/completions` `/messages`）→ 粘 Key → 连接。先 `providers.probe {listOnly:true}` 只读模型列表（不花 token），`quickPlan()` 按列表定格式和模型：中转站「自动」= 列表里有 Claude 模型就 Claude 格式（`anthropicBase()` 去掉 `/v1`，`modelMap` 三个家族都填上最新的那个——CLI 后台的 haiku 调用在没有那个确切 id 的中转上会失败——默认 sonnet），否则 OpenAI 格式；Bearer 列表失败时再按 Anthropic 头问一次；然后带着这个 plan 真跑一次 `providers.probe`（OpenAI 型一条短请求，Claude 型一次 CLI `-p`，被拒自动切官方二进制 `chat.switched`）；通过就 `providers.upsert`（`uniqueName`，中转站用主机名命名）并在需要时设成 `defaultProviderId`。失败的话 `explainProbe()` 说人话（Key 不对 / 余额 / 地址不对 / 连不上 / 不是 https / 模型用不了），原文在 tooltip；模型列表通了但测试没过可以「仍然保存」。「用 Claude 账号登录」（`claude auth login` 进终端）是次要链接。
 - **模型挑选是共享纯函数**（`server/src/models/catalog.ts`，web 经 `@catalog`）：`pickChatModel()` 按 `CHAT_MODEL_PREFERENCE`（Claude sonnet → opus → gpt-5 → deepseek → kimi-k2 → glm → qwen coder…）取每组里最新的（`modelVersion()`：1–2 位数字，日期 / 尺寸不算），排除 embedding / 图像 / 语音等（`isChatModel`）；`claudeFamilyMap()`。服务端也用它：`providers.probe` 的 OpenAI 型测试模型、`providerEnv` 的 openai / gemini 家族兜底（以前是 `models[0]`，列表按字母排序，第一个常是 `dall-e-3` / embedding）。
 - **「接一个模型」对话框**（`features/providers/ConnectModel.tsx`：`connectModel({reason})` 返回 Promise<Provider|null>，`ConnectModelHost` 挂在 App，`.dialog-bg` 所以在设置页之上、不被 inert）：`start`（首页提示）/ `send`（欢迎页发送时 Claude 账号确定未登录——`welcome-provider.ts` 的 `needsModel()`——接好后这条消息直接发出去，关掉对话框字留着）/ `session`（已有对话报「Not logged in · Please run /login」：StatusStrip 的 `data-err="no-login"` 给「接一个模型」= `session.setProvider` + `retryLast`，和「用 Claude 账号登录」；重试按钮不给，重试只会同样失败）/ `settings`（设置 → 供应商「快速添加」、账号与登录的「接一个模型」）。有已添加的供应商时顶上一排「用已添加的」一键选。新接的供应商在 Claude 账号没登录、也没有可用的默认供应商时自动设为默认（完整表单的保存同一规则）。

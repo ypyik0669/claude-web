@@ -1,6 +1,7 @@
 // End-to-end suite: boots the built server against a throwaway HOME (so ~/.claude-web and ~/.claude are
 // never touched) and runs the WebSocket checks that need no model and no network login.
 //   npm run build:all && node scripts/e2e.mjs [phase…]
+import { fixtureSecrets } from './lib/test-keychain.cjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -13,8 +14,11 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const phases = process.argv.slice(2).length ? process.argv.slice(2) : ['3', '4', '5', '6', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '39', '40', '41', '42'];
 const home = mkdtempSync(path.join(os.tmpdir(), 'cw-e2e-'));
 const token = randomBytes(12).toString('hex');
-const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', CLAUDE_WEB_SYSTEM_LANG: 'zh-CN', CW_FAKE_FORGE_FILE: path.join(home, 'fake-forge.json') }; // no background /v1/models pulls racing the checks; remote access never reaches the public signaling brokers
-for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_)/.test(k)) delete env[k];
+const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', ...fixtureSecrets(), CLAUDE_WEB_SYSTEM_LANG: 'zh-CN', CW_FAKE_FORGE_FILE: path.join(home, 'fake-forge.json') }; // no background /v1/models pulls racing the checks; remote access never reaches the public signaling brokers
+for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CONFIG_DIR$|CLAUDE_CODE_)/.test(k)) delete env[k];
+// These fixture processes exercise local providers. In CI mode the engine
+// requires an Anthropic account before even contacting the loopback relay.
+delete env.CI;
 
 const server = spawn(process.execPath, [path.join(root, 'server', 'dist', 'index.js')], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = '';

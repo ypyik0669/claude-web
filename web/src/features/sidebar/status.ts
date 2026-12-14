@@ -25,10 +25,11 @@ const ASK_TOOLS = new Set(['AskUserQuestion']);
 export function rowStatus(i: RowStatusInput): RowStatus {
   const pending = i.pending ?? [];
   if (pending.length) {
+    const agent = i.tag || 'Claude';
     const onlyQuestions = pending.every((p) => ASK_TOOLS.has(p.toolName));
     return onlyQuestions
-      ? { kind: 'ask', label: tr('提问'), title: tr('Claude 在问你一个问题') }
-      : { kind: 'confirm', label: tr('待确认'), title: pending.some((p) => p.toolName === 'ExitPlanMode') ? tr('Claude 的方案等你确认') : tr('Claude 等你确认一个操作') };
+      ? { kind: 'ask', label: tr('提问'), title: tr('{agent} 在问你一个问题', { agent }) }
+      : { kind: 'confirm', label: tr('待确认'), title: pending.some((p) => p.toolName === 'ExitPlanMode') ? tr('{agent} 的方案等你确认', { agent }) : tr('{agent} 等你确认一个操作', { agent }) };
   }
   if (i.state === 'waiting') return { kind: 'confirm', label: tr('待确认'), title: tr('等你确认一个操作') };
   if (i.state === 'error') return { kind: 'error', label: tr('出错'), title: i.error ? tr('出错：{error}', { error: i.error }) : tr('进程异常退出') };

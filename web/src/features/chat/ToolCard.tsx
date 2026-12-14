@@ -1,4 +1,4 @@
-import { memo, useContext, useEffect, useState } from 'react';
+import { memo, useContext, useEffect, useRef, useState } from 'react';
 import type { ToolUseBlock } from '@/model/conversation';
 import { fmtDuration } from '@/model/turn';
 import { useStore } from '@/store';
@@ -9,10 +9,13 @@ import { ItemList } from './ChatView';
 import { getToolDef, splitMcp, toolDisplayName } from './tools/registry';
 import { ArrivalCtx, LiveCtx, StepStartCtx, WaitingCtx } from './turn-context';
 import { WAITING_FOR_YOU } from '@/ui/terms';
+import { commandPreview } from './step-command';
 import { useJust } from './Fold';
 import { fmtStepDuration, mergedLabel, mergedTarget, shortVerb, stepDurationMs, stepState, watchStep, watchedStep, type StepState } from './step-view';
 import { tr } from '@/i18n';
 import { ProcessGlyph } from '@/themes/ProcessGlyph';
+import { useActivePack } from '@/themes/apply';
+import { useRunTime } from '@/ui/useRunTime';
 import { processOf, type Process } from '@themes';
 
 /** How a step's row is toggled: a pointer's click moves (the detail slides open), the keyboard's does not (spec §4.5). */
@@ -64,16 +67,27 @@ function StepGlyph({ st, icon, spins, proc }: { st: StepState; icon: IconName; s
         : st === 'stopped' ? <Icon name="stop" size={14} />
         : st === 'waiting' ? <Icon name="shield" size={16} />
           : st === 'done' ? <Icon name={icon} size={16} className={ending ? 'pop' : undefined} />
-            : spins ? <ProcessGlyph process={proc} />
+            : spins ? <RunningMark proc={proc} />
               : <Icon name="circle" size={12} />}
     </span>
   );
 }
 
+/** Keep custom character animations. Classic themes use an arc that is legible at 16px. */
+function RunningMark({ proc }: { proc: Process }) {
+  return useActivePack() ? <ProcessGlyph process={proc} /> : <span className="spin" />;
+}
+
 /** The verb and the target of a call, as a row shows them (the full target stays in the tooltip). */
-function rowLabel(t: ToolUseBlock): { icon: IconName; name: string; verb: string; target: string; full: string } {
+function rowLabel(t: ToolUseBlock, previewCommand = true): { icon: IconName; name: string; verb: string; target: string; full: string } {
   const def = getToolDef(t.name);
   const { verb, arg } = def.label(t.input as any);
+  if (previewCommand && def.category === 'cmd' && typeof t.input.command === 'string') {
+    const preview = commandPreview(arg);
+    return preview.kind === 'read'
+      ? { icon: 'read', name: tr('读取'), verb: '', target: preview.target, full: arg }
+      : { icon: def.icon, name: shortVerb(verb), verb: '', target: preview.target, full: arg };
+  }
   const mcp = splitMcp(t.name);
   return {
     icon: def.icon,
@@ -91,14 +105,12 @@ function rowLabel(t: ToolUseBlock): { icon: IconName; name: string; verb: string
  * line out. Also the head of a standalone tool's card and of the detail panel.
  */
 export function ToolHead({ t, onToggle, open }: { t: ToolUseBlock; onToggle?: (by: ToggleBy) => void; open?: boolean }) {
-  const { icon, name, verb, target, full } = rowLabel(t);
+  const st = stepState(t, useContext(WaitingCtx));
+  const { icon, name, verb, target, full } = rowLabel(t, st !== 'waiting');
   const ctx = usePaneCtx();
   const setInspect = (id: string) => useStore.setState({ inspect: { sessionId: (ctx?.sessionId ?? useStore.getState().activeId)!, toolUseId: id } });
   // on a phone the row has no 详情 button: tapping the row itself opens the detail in the bottom sheet
   const phone = useStore((s) => s.mobile);
-  const secs = useElapsed(t);
-  // blocked on a permission card above the composer (the glyph is a yellow shield): say so instead of 等待
-  const st = stepState(t, useContext(WaitingCtx));
   const live = useContext(LiveCtx);
   const starts = useContext(StepStartCtx);
   const watched = watchStep(t, st, Date.now(), useContext(ArrivalCtx).current);
@@ -106,7 +118,7 @@ export function ToolHead({ t, onToggle, open }: { t: ToolUseBlock; onToggle?: (b
   const end = st === 'failed' ? tr('失败')
     : st === 'stopped' ? tr('已停止')
     : st === 'waiting' ? WAITING_FOR_YOU
-      : t.status === 'running' ? (secs !== null ? (secs < 60 ? tr('{secs} 秒', { secs }) : fmtDuration(secs * 1000)) : tr('运行中'))
+      : t.status === 'running' && live ? <RunningTime t={t} />
         // in a conversation that runs, the spinner says it; in one that does not, the step never got its turn
         : live ? ''
           : t.status === 'pending' ? tr('等待')
@@ -133,6 +145,7 @@ export function ToolHead({ t, onToggle, open }: { t: ToolUseBlock; onToggle?: (b
       {!phone && <button className="icon-btn xs" title={tr('在右侧查看详情')} aria-label={tr('详情')} onClick={(e) => { e.stopPropagation(); setInspect(t.id); }}><Icon name="external" size={12} /></button>}
       {t.progress?.lastTool && t.status === 'running' && <span className="st">{t.progress.lastTool}</span>}
       {(end || took !== undefined) && <span className={clsx('st', st === 'failed' && 'err', st === 'waiting' && 'wait', took !== undefined && 'dur')}>{end || fmtStepDuration(took!)}</span>}
+      {onToggle && !phone && <Icon name="chevronRight" size={13} className="chev" />}
     </div>
   );
 }
@@ -170,7 +183,7 @@ export function GroupHead({ steps, open, onToggle }: { steps: ToolUseBlock[]; op
       className={clsx('tool-head grp', open && 'open')}
       role="button" tabIndex={0} aria-expanded={open}
       aria-label={mergedLabel(first.name, steps.length, first.target)}
-      title={steps.map((s) => rowLabel(s).full).filter(Boolean).join('\n')}
+      title={steps.map((s) => rowLabel(s, false).full).filter(Boolean).join('\n')}
       onClick={(e) => onToggle(e.detail === 0 ? 'key' : 'pointer')}
       onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onToggle('key'); } }}
     >
@@ -186,24 +199,20 @@ export function GroupHead({ steps, open, onToggle }: { steps: ToolUseBlock[]; op
 }
 
 /**
- * Seconds a running tool has been going, ticking on its own.
+ * Only a visible running clock subscribes to the shared one-second tick. A whole row of tool
+ * details shouldn't render every second or own an interval while folded away.
  *
  * `progress.elapsed` is authoritative when the agent keeps sending it (Claude does); ACP and Codex
  * announce the start and then go quiet, so the wall clock since `startedAt` is what stops the row
  * from sitting at "0 秒" for the whole command.
  */
-function useElapsed(t: ToolUseBlock): number | null {
-  const live = t.status === 'running';
-  const [, tick] = useState(0);
-  useEffect(() => {
-    if (!live) return;
-    const i = setInterval(() => tick((n) => n + 1), 1000);
-    return () => clearInterval(i);
-  }, [live]);
-  if (!live || (!t.progress && !t.startedAt)) return null; // nothing to count from → just "运行中"
+function RunningTime({ t }: { t: ToolUseBlock }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const now = useRunTime(ref, !!t.startedAt);
   const reported = t.progress ? Math.round(t.progress.elapsed) : 0;
-  const wall = t.startedAt ? Math.round((Date.now() - t.startedAt) / 1000) : 0;
-  return Math.max(reported, wall);
+  const wall = t.startedAt ? Math.round((now - t.startedAt) / 1000) : 0;
+  const secs = Math.max(reported, wall);
+  return <span ref={ref}>{secs <= 0 ? tr('运行中') : secs < 60 ? tr('{secs} 秒', { secs }) : fmtDuration(secs * 1000)}</span>;
 }
 
 /** `a/b/c/file.ts:10-40` → `file.ts:10-40`; the head's tooltip keeps the full string. */

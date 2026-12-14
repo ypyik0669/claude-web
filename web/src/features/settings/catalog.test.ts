@@ -126,7 +126,7 @@ describe('settings map (界面改版 2026-11 阶段 2: 4 groups, 14 pages)', () 
   it('every entry of the old windows is still there, exactly once — on a settings page or in 自动化 › Bot › 设置', () => {
     const legacy = Object.values(LEGACY).flatMap((x) => x.entries ?? []);
     // the rows added since 2026-09
-    const added = ['ui.inlineDiffs', 'ui.haptics', 'ui.zoom', 'ui.language', 'ui.promptSuggestions', 'ui.viewMode', 'ui.infoPanel', 'ui.sidebarFolded', 'ui.backdropMotion', 'ui.welcomeLayout', 'ui.autoArchivePr', 'sessions.mcp', 'claude.desktopSkills', 'worktree.dir', 'worktree.prefix', 'ai.thinkingLanguage', 'ui.backdropInChat', 'vcs.gitlabHosts', 'vcs.resolveOnReply', 'ui.nodegraphHint',
+    const added = ['sessions.memorySaver', 'ui.homeActivity', 'ui.companions', 'ui.inlineDiffs', 'ui.haptics', 'ui.zoom', 'ui.language', 'ui.promptSuggestions', 'ui.viewMode', 'ui.infoPanel', 'ui.sidebarFolded', 'ui.backdropMotion', 'ui.welcomeLayout', 'ui.autoArchivePr', 'sessions.mcp', 'claude.desktopSkills', 'worktree.dir', 'worktree.prefix', 'ai.thinkingLanguage', 'ui.backdropInChat', 'vcs.gitlabHosts', 'vcs.resolveOnReply', 'ui.nodegraphHint',
       // 设置 → Bot (duty bots), now 自动化 › Bot › 设置
       'bots.concurrency', 'bots.globalBudgetUsd', 'bots.defaultProvider', 'bots.defaultTier', 'bots.duty.service', 'bots.loginItem', 'bots.unleashAll',
       // 外观 → 开场和背景 (界面改版方案 第 7 版 #opening)
@@ -137,6 +137,9 @@ describe('settings map (界面改版 2026-11 阶段 2: 4 groups, 14 pages)', () 
     for (const id of legacy) expect(now, id).toContain(id);
     expect([...now].sort()).toEqual([...legacy, ...added].sort());
     const at = (id: string) => allEntries().find((e) => e.entry.id === id);
+    expect(at('sessions.memorySaver')?.section.id).toBe('conversation');
+    expect(ids(searchSettings('RAM'))).toContain('entry:sessions.memorySaver');
+    expect(ids(searchSettings('节省内存'))).toContain('entry:sessions.memorySaver');
     expect(at('ui.inlineDiffs')?.section.id).toBe(at('ui.diffMode')?.section.id);
     expect(at('ui.inlineDiffs')?.entry.block).toBe(at('ui.diffMode')?.entry.block);
     // 通用 split: the conversation's rows on 对话, the window's on 通知与窗口
@@ -148,6 +151,7 @@ describe('settings map (界面改版 2026-11 阶段 2: 4 groups, 14 pages)', () 
     expect(at('ai.thinkingLanguage')?.section.id).toBe('model');
     expect(ids(searchSettings('思考'))).toEqual(expect.arrayContaining(['entry:ui.showThinking', 'entry:ai.thinkingLanguage']));
     // 背景动画 (A6) and 对话里的淡背景: backgrounds live in 外观 (spec #ia: 「飘字背景和字符画主题的背景留在 外观 里」)
+    for (const id of ['ui.homeActivity', 'ui.companions']) expect(at(id)?.section.id).toBe('appearance');
     expect(at('ui.backdropMotion')?.section.id).toBe('appearance');
     expect(at('ui.backdropInChat')?.section.id).toBe('appearance');
     expect(at('ui.welcomeBackdrop')).toBeUndefined();
@@ -313,6 +317,20 @@ describe('settings map (界面改版 2026-11 阶段 2: 4 groups, 14 pages)', () 
 });
 
 describe('searchSettings', () => {
+  it('takes Pi to its own sign-in row, not every API or pixel match', () => {
+    for (const q of ['Antigravity', 'Gemini', 'Google 登录', 'agy']) {
+      expect(searchSettings(q)[0], q).toMatchObject({ kind: 'page', reveal: 'agent.agy', section: { id: 'agents' } });
+    }
+    expect(resolveSettingsTarget({ reveal: 'agent.agy' })).toEqual({ section: 'agents', tab: 'cli', reveal: 'agent.agy' });
+    expect(searchSettings('Gemini').some((h) => h.kind === 'page' && h.reveal === 'agent.pi')).toBe(true);
+    for (const q of ['Pi', 'Google AI Ultra', 'pi 登录', 'gemini ultra', 'google-ai-ultra']) {
+      expect(searchSettings(q)[0], q).toMatchObject({ kind: 'page', reveal: 'agent.pi', section: { id: 'agents' } });
+    }
+    expect(searchSettings('pi')).toHaveLength(1);
+    expect(resolveSettingsTarget({ reveal: 'agent.pi' })).toEqual({ section: 'agents', tab: 'cli', reveal: 'agent.pi' });
+    expect(searchSettings('API').some((h) => h.kind === 'page' && h.reveal === 'agent.pi')).toBe(false);
+    for (const q of ['群聊', '机器人', '圆桌', 'group chat']) expect(ids(searchSettings(q))).toContain('away:new-room');
+  });
   it('finds entries with a 分组 › 分区 crumb, 更多选项 included', () => {
     const tray = searchSettings('托盘');
     expect(ids(tray)).toContain('entry:ui.closeToTray');

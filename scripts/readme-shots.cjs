@@ -25,6 +25,7 @@ async function driver() {
   const lang = E.SHOTS_LANG;
   const sleep = demo.sleep;
   fs.mkdirSync(out, { recursive: true });
+  if (E.SHOTS_SHOW !== '1') app.dock?.hide();
   await app.whenReady();
   const win = new BrowserWindow({ width: 1440, height: 900, useContentSize: true, show: E.SHOTS_SHOW === '1', webPreferences: { offscreen: E.SHOTS_SHOW !== '1', contextIsolation: true, nodeIntegration: false } });
   win.webContents.setFrameRate(30);
@@ -231,7 +232,7 @@ async function runner() {
   const run = (extra) => new Promise((res) => {
     const env = { ...process.env, SHOTS_URL: srv.url, SHOTS_OUT: out, SHOTS_LANG: lang, SHOTS_ONLY: only === true ? '' : String(only), SHOTS_SHOW: arg('--show', false) ? '1' : '', ELECTRON_DISABLE_SECURITY_WARNINGS: 'true', ...extra };
     delete env.ELECTRON_RUN_AS_NODE;
-    const p = spawn(electron, [__filename], { env, stdio: 'inherit', windowsHide: false });
+    const p = spawn(electron, [__filename, ...require('./lib/test-keychain.cjs').testElectronFlags, `--user-data-dir=${path.join(home, 'ui')}`], { env, stdio: 'inherit', windowsHide: false });
     const t = setTimeout(() => { p.kill(); res(-1); }, 900_000);
     p.on('exit', (cd) => { clearTimeout(t); res(cd); });
   });
@@ -262,9 +263,7 @@ async function runner() {
   c.ws.close();
   // the HOME is removed at the end: the server has to let go of its files (memory.db) first — a short --only run
   // otherwise left its HOME behind under C:\cw-shots
-  const gone = new Promise((r) => { if (srv.server.exitCode !== null || srv.server.signalCode) r(); else { srv.server.once('exit', r); setTimeout(r, 10_000); } });
-  srv.server.kill();
-  await gone;
+  await demo.stopServer(srv.server);
   up.server.close();
 
   // the café frames → a GIF

@@ -1,3 +1,11 @@
+import { runSummary } from './live.js';
+import { HostHistory, fileStamp } from './history.js';
+import { HostController } from '../harness/controller.js';
+import type { HostDecision } from '../harness/types.js';
+import type { ModelPort } from '../harness/model.js';
+import { ExecutionSlots } from '../harness/slots.js';
+import { SessionTickets } from '../harness/tickets.js';
+import { stopMessage, turnStop } from '../harness/outcome.js';
 import { EventEmitter } from 'node:events';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -21,7 +29,7 @@ export interface SessionHandlers { message?(m: unknown): void; state?(state: str
 /** The slice of GoalService an `untilDone` task uses. */
 export interface OrchGoals extends EventEmitter {
   create(p: { objective: string; cwd: string; agent?: string; permissionMode?: string; model?: string; sessionId?: string }): Promise<Goal>;
-  start(id: string): Promise<Goal>;
+  start(id: string, nested?:boolean): Promise<Goal>;
   pause(id: string): Promise<Goal>;
   remove(id: string): Promise<void>;
   get(id: string): Goal | undefined;
@@ -54,11 +62,13 @@ export interface OrchDeps {
   /** installed + enabled agents */
   available(): Promise<AgentKind[]>;
   maxParallel(): number;
+  slots?: ExecutionSlots;
+  models?: ModelPort;
   /** a node started waiting for a human (approval / compare pick) */
   notify?(run: OrchRun, nodeId: string, what: 'approval' | 'compare'): void;
 }
 
-interface Finish { ok: boolean; output?: string; error?: string; costUsd?: number }
+interface Finish { ok: boolean; cancelled?: boolean; output?: string; error?: string; costUsd?: number }
 
 const TERMINAL = new Set(['done', 'failed', 'skipped', 'cancelled']);
 const BAD = new Set(['failed', 'skipped', 'cancelled']);
@@ -138,48 +148,98 @@ function repoKey(root: string) {
  */
 export class OrchestraService extends EventEmitter {
   private runs = new Map<string, OrchRun>();
+  private readonly history: HostHistory;
   private writes = new Map<string, Promise<void>>();
+  /** Only in-process candidates may include edits made during live review. */
+  private recovered = new WeakSet<CompareCandidate>();
   private mergeChain: Promise<unknown> = Promise.resolve();
   private goalWatch = new Map<string, (g: Goal | undefined) => void>();
   /** runs with a user action (resume / retry / pick / cancel / remove) in flight */
   private busy = new Set<string>();
   /** runs with a merge into the base branch in flight (cancel waits for it) */
   private merging = new Map<string, number>();
-  /** compare nodes whose candidates are being committed (not pickable yet) */
-  private sealing = new Set<NodeRun>();
+  readonly slots: ExecutionSlots;
+  private tickets: SessionTickets;
+  private readonly published = new Map<string, OrchRun>();
+  readonly host: HostController;
   /** set by shutdown(): nothing new starts and session closes are not failures (init() marks them on next boot) */
   private stopping = false;
 
   constructor(private d: OrchDeps) {
     super();
+    this.history = new HostHistory(d.dir);
+    this.slots = d.slots ?? new ExecutionSlots(() => d.maxParallel() || DEFAULT_MAX_PARALLEL);
+    this.tickets = new SessionTickets(this.slots);
+    this.host = new HostController({
+      slots: this.slots, models: d.models,
+      register: run => { this.runs.set(run.id,run); },
+      forget: run => { this.runs.delete(run.id); },
+      notify: run => { this.published.delete(run.id); this.emit('changed',run); },
+      checkpoint: async run => {
+        const snapshot = JSON.stringify(run);
+        await this.write(run,snapshot);
+        if (this.runs.get(run.id) === run) {
+          // Do not mix newer in-flight mutations with a committed revision. A
+          // window that fetches the detail between two events needs a stable base.
+          const visible=JSON.parse(snapshot) as OrchRun;
+          if(visible.state==='running') this.published.set(run.id,visible);
+          else this.published.delete(run.id);
+          if (HostHistory.eligible(visible)) await this.archive(run, visible);
+          this.emit('changed',visible);
+        }
+      },
+    });
     d.goals?.on('changed', () => {
       if (this.stopping) return;
       for (const [id, cb] of [...this.goalWatch]) cb(d.goals!.get(id));
     });
   }
 
-  /** Load runs from disk; anything that was running when the server stopped is failed (resumable). */
+  pauseHost(id:string) { return this.locked(id,()=>this.host.pause(this.get(id))); }
+  decideHost(p:HostDecision) { return this.locked(p.runId,()=>this.host.decide(this.get(p.runId),p)); }
+
+  private async archive(run: OrchRun, visible = run) {
+    const stamp = await fileStamp(path.join(this.d.dir, run.id + '.json')).catch(() => undefined);
+    if (stamp && this.runs.get(run.id) === run && this.history.remember(visible, stamp)) this.runs.delete(run.id);
+  }
+
+  /** Restore checkpoints without opening a session, calling a model or replaying any action. */
   async init() {
     await fs.mkdir(this.d.dir, { recursive: true });
     const files = (await fs.readdir(this.d.dir).catch(() => [] as string[])).filter((f) => f.endsWith('.json'));
+    await this.history.restore(files);
     for (const f of files) {
+      if (this.history.has(f.slice(0,-5))) continue;
       try {
-        const run = JSON.parse(await fs.readFile(path.join(this.d.dir, f), 'utf8')) as OrchRun;
-        if (!run?.id || !run.nodes) continue;
+        const file = path.join(this.d.dir, f);
+        if (!(await fs.lstat(file)).isFile()) continue;
+        const run = JSON.parse(await fs.readFile(file, 'utf8')) as OrchRun;
+        if (!run?.id || !run.nodes || f !== run.id + '.json') continue;
+        if (run.host) {
+          const changed=this.host.recover(run);
+          this.runs.set(run.id,run);
+          if(changed) await this.write(run,JSON.stringify(run));
+          if (HostHistory.eligible(run)) await this.archive(run);
+          continue;
+        }
+        for (const node of Object.values(run.nodes))
+          for (const candidate of node.candidates ?? []) if (candidate.state === 'done') this.recovered.add(candidate);
         if (run.state === 'running' || run.state === 'waiting') {
+          let interrupted=false;
           for (const nr of Object.values(run.nodes)) {
-            if (nr.state === 'running' || nr.state === 'waiting') { nr.state = 'failed'; nr.error = RESTART_ERROR; nr.finishedAt = Date.now(); }
-            for (const c of nr.candidates ?? []) if (c.state === 'running') { c.state = 'failed'; c.error = RESTART_ERROR; }
-            if (nr.judge?.state === 'running') { nr.judge.state = 'failed'; nr.judge.error = RESTART_ERROR; }
+            delete nr.queued;
+            if (nr.state === 'running') { interrupted=true; nr.state = 'failed'; nr.error = RESTART_ERROR; nr.finishedAt = Date.now(); }
+            for (const c of nr.candidates ?? []) if (c.state === 'running') { delete c.queued; c.state = 'failed'; c.error = RESTART_ERROR; }
+            if (nr.judge?.state === 'running') { delete nr.judge.queued; nr.judge.state = 'failed'; nr.judge.error = RESTART_ERROR; }
           }
-          run.state = 'failed';
-          run.error = RESTART_ERROR;
-          run.finishedAt = Date.now();
+          if (!interrupted && Object.values(run.nodes).some(nr=>nr.state==='waiting')) run.state='waiting';
+          else { run.state='failed'; run.error=RESTART_ERROR; run.finishedAt=Date.now(); }
           this.runs.set(run.id, run);
           void this.write(run);
         } else this.runs.set(run.id, run);
       } catch { /* a torn / foreign file: skip it */ }
     }
+    await this.history.flush();
   }
 
   // ---- workflows ----
@@ -204,14 +264,17 @@ export class OrchestraService extends EventEmitter {
 
   // ---- runs ----
   list(): OrchRunSummary[] {
-    return [...this.runs.values()].sort((a, b) => b.startedAt - a.startedAt).map((r) => {
-      const nodes = Object.values(r.nodes);
-      return { id: r.id, workflowId: r.workflowId, name: r.name, cwd: r.cwd, state: r.state, startedAt: r.startedAt, finishedAt: r.finishedAt, total: nodes.length, done: nodes.filter((n) => n.state === 'done').length, waiting: nodes.filter((n) => n.state === 'waiting').length };
-    });
+    return [...this.runs.values()].map(r => runSummary(this.published.get(r.id) ?? r))
+      .concat(this.history.list()).sort((a,b) => b.startedAt - a.startedAt);
   }
 
+  /** Read-only detail, including cold records. Live runs return synchronously
+   * so a watcher can subscribe at the exact revision it has received. */
+  snapshot(id:string) { return this.published.get(id) ?? this.runs.get(id) ?? this.history.detail(id); }
+
+  /** Mutable runs and recently completed records. Use snapshot for history. */
   get(id: string): OrchRun {
-    const r = this.runs.get(id);
+    const r = this.runs.get(id) ?? this.history.hot(id);
     if (!r) throw new Error(tr('运行记录不存在'));
     return r;
   }
@@ -244,18 +307,23 @@ export class OrchestraService extends EventEmitter {
   async cancel(runId: string): Promise<OrchRun> {
     if (this.merging.get(runId)) throw new Error(tr('正在把结果合并回基线分支，合并完成后再取消'));
     return this.locked(runId, async () => {
+      if (this.history.has(runId)) return this.history.detail(runId);
       const run = this.get(runId);
       if (TERMINAL.has(run.state)) return run;
+      if (run.host) return this.host.cancel(run);
       run.state = 'cancelled';
+      const stops:Promise<void>[] = [];
       run.finishedAt = Date.now();
       for (const [id, nr] of Object.entries(run.nodes)) {
-        if (nr.state === 'running') {
-          const live = [...(nr.candidates ?? []).filter((c) => c.state === 'running').map((c) => c.sessionId), nr.judge?.state === 'running' ? nr.judge.sessionId : undefined, nr.sessionIds[nr.sessionIds.length - 1]];
-          for (const sid of new Set(live)) if (sid) void this.d.stop(sid).catch(() => {});
+        if (nr.state === 'running' || nr.judge?.state === 'running') {
+          const live = nr.candidates ? [...nr.candidates.filter(c => c.state === 'running').map(c => c.sessionId), nr.judge?.state === 'running' ? nr.judge.sessionId : undefined]
+            : nr.queued ? [] : [nr.sessionIds.at(-1)];
+          for (const sid of new Set(live)) if (sid) stops.push(this.d.stop(sid).catch(() => {}));
           if (nr.goalId) { this.goalWatch.delete(nr.goalId); void this.d.goals?.pause(nr.goalId).catch(() => {}); }
         }
         if (!TERMINAL.has(nr.state)) run.nodes[id] = { ...nr, state: 'cancelled', finishedAt: Date.now() };
       }
+      this.tickets.withdraw(run.id, Promise.all(stops));
       this.save(run);
       return run;
     });
@@ -265,8 +333,18 @@ export class OrchestraService extends EventEmitter {
   async resume(runId: string): Promise<OrchRun> {
     return this.locked(runId, async () => {
       const run = this.get(runId);
+      if (run.host) return this.host.resume(run);
       if (run.state !== 'failed' && run.state !== 'cancelled') throw new Error(tr('只有失败或已取消的运行可以续跑'));
-      for (const n of run.workflow) if (run.nodes[n.id].state !== 'done') run.nodes[n.id] = newNodeRun(run.nodes[n.id]);
+      for (const n of run.workflow) {
+        const prev=run.nodes[n.id];
+        if (prev.state==='done' || prev.state==='waiting') continue;
+        const next=newNodeRun(prev);
+        if (n.kind==='compare' && prev.candidates && prev.state==='failed') {
+          next.candidates=prev.candidates;
+          next.baseHead=prev.baseHead;
+        }
+        run.nodes[n.id]=next;
+      }
       run.state = 'running';
       run.error = undefined;
       run.finishedAt = undefined;
@@ -279,11 +357,13 @@ export class OrchestraService extends EventEmitter {
   async retry(runId: string, nodeId: string): Promise<OrchRun> {
     return this.locked(runId, async () => {
       const run = this.get(runId);
+      if (run.host) throw new Error(tr('自主任务由任务图决定下一步'));
       const nr = run.nodes[nodeId];
       if (!nr) throw new Error(tr('节点不存在'));
       if (nr.state === 'done') throw new Error(tr('已经完成的节点不能重试'));
       if (nr.state === 'running' || nr.state === 'pending') throw new Error(tr('节点还没结束'));
       if (nr.state === 'waiting' && this.nodeOf(run, nodeId).kind === 'approval') throw new Error(tr('审批节点直接通过 / 驳回即可'));
+      this.stopJudge(nr);
       run.nodes[nodeId] = newNodeRun(nr);
       for (const id of downstreamOf(run.workflow, nodeId)) if (run.nodes[id].state !== 'done') run.nodes[id] = newNodeRun(run.nodes[id]);
       if (run.state !== 'running' && run.state !== 'waiting') { run.state = 'running'; run.error = undefined; run.finishedAt = undefined; }
@@ -297,7 +377,7 @@ export class OrchestraService extends EventEmitter {
     const run = this.get(runId);
     const node = this.nodeOf(run, nodeId);
     const nr = run.nodes[nodeId];
-    if (node.kind !== 'approval' || nr.state !== 'waiting') throw new Error(tr('这个节点不在等待审批'));
+    if (!this.alive(run) || node.kind !== 'approval' || nr.state !== 'waiting') throw new Error(tr('这个节点不在等待审批'));
     nr.approval = { decision, comment: comment?.trim() || undefined, at: Date.now() };
     nr.finishedAt = Date.now();
     if (decision === 'approve') { nr.state = 'done'; nr.output = nr.approval.comment ?? ''; }
@@ -316,10 +396,11 @@ export class OrchestraService extends EventEmitter {
       const run = this.get(runId);
       const node = this.nodeOf(run, nodeId);
       const nr = run.nodes[nodeId];
-      if (node.kind !== 'compare' || nr.state !== 'waiting') throw new Error(tr('这个节点不在等待选择'));
+      if (!this.alive(run) || node.kind !== 'compare' || nr.state !== 'waiting') throw new Error(tr('这个节点不在等待选择'));
       const cand = nr.candidates?.find((c) => c.agent === winner);
       if (!cand || cand.state !== 'done' || !cand.worktree) throw new Error(tr('只能选一个成功完成的候选'));
       if (cand.sessionId && isBusy(this.d.sessionState(cand.sessionId))) throw new Error(tr('胜者的对话还在运行，先停止或等它结束再选'));
+      this.stopJudge(nr);
       const wt = cand.worktree;
       const root = (await this.d.git.root(run.cwd)) ?? run.cwd;
       nr.state = 'running';
@@ -331,13 +412,22 @@ export class OrchestraService extends EventEmitter {
       try {
         let res: MergeResult;
         try {
-          // the user may have touched the winner after it finished: what gets merged is what's there now
-          await this.d.git.commitAll(wt.path, `orchestra(${run.name}): ${node.title} by ${winner}`);
-          cand.head = await this.d.git.head(wt.path);
-          const st = await this.d.git.diffStat(root, run.baseBranch!, wt.branch);
-          cand.diffStat = st.stat;
-          cand.files = st.files;
-          res = await this.mergeBack(run, wt, `orchestra(${run.name}): ${node.title} ← ${winner}`);
+          const message = `orchestra(${run.name}): ${node.title} ← ${winner}`;
+          if (this.recovered.has(cand)) {
+            // Check inside the serialized merge, not before another run changes
+            // the base. Never stage post-restart edits and merge the exact SHA.
+            res = await this.mergeBack(run, wt, message, async () =>
+              await this.reusable(run, nr, cand, root, await this.d.git.head(root)) ? cand.head : undefined);
+          } else {
+            // Live review explicitly includes manual edits to that checkout.
+            if (await this.d.git.currentBranch(wt.path) !== wt.branch) throw new Error(tr('候选目录已切换分支'));
+            await this.d.git.commitAll(wt.path, `orchestra(${run.name}): ${node.title} by ${winner}`);
+            cand.head = await this.d.git.head(wt.path);
+            const st = await this.d.git.diffStat(root, run.baseBranch!, wt.branch);
+            cand.diffStat = st.stat;
+            cand.files = st.files;
+            res = await this.mergeBack(run, wt, message);
+          }
         } catch (e: any) {
           res = { ok: false, kind: 'failed', error: tr('提交胜者 worktree 失败：{message}', { message: e?.message ?? e }) };
         }
@@ -467,7 +557,7 @@ export class OrchestraService extends EventEmitter {
   /** Delete the run record; with `cleanup`, also its worktrees / branches that hold nothing unmerged. */
   async remove(runId: string, cleanup = false): Promise<OrchCleanup> {
     return this.locked(runId, async () => {
-      const run = this.get(runId);
+      const run = this.history.has(runId) ? await this.history.detail(runId) : this.get(runId);
       if (run.state === 'running' || run.state === 'waiting') throw new Error(tr('运行中的编排先取消再删除'));
       const out: OrchCleanup = { removed: [], kept: [] };
       if (cleanup && run.baseBranch) {
@@ -478,10 +568,12 @@ export class OrchestraService extends EventEmitter {
           out.kept.push(...r.kept);
         }
       }
-      this.runs.delete(runId);
-      this.emit('changed', run, true);
       await this.writes.get(runId);
       await fs.rm(path.join(this.d.dir, `${runId}.json`), { force: true });
+      this.runs.delete(runId);
+      this.history.remove(runId);
+      this.emit('changed', run, true);
+      await this.history.flush();
       return out;
     });
   }
@@ -497,6 +589,10 @@ export class OrchestraService extends EventEmitter {
     if (info.exists && !info.linked) { out.kept.push({ path: wt.path, branch: wt.branch, reason: tr('git 链接已断（仓库或目录被移动 / 删除过，repair 也没接上），无法确认里面没有未提交的改动') }); return out; }
     if (info.exists) {
       if (info.dirty) { out.kept.push({ path: wt.path, branch: wt.branch, reason: tr('worktree 里有未提交的改动') }); return out; }
+      if (await this.d.git.currentBranch(wt.path).catch(() => null) !== wt.branch) {
+        out.kept.push({ path: wt.path, branch: wt.branch, reason: tr('候选目录已切换分支') });
+        return out;
+      }
       try { await this.d.git.worktreeRemove(root, wt.path); out.removed.push(wt.path); } catch (e: any) { out.kept.push({ path: wt.path, branch: wt.branch, reason: tr('删除 worktree 失败：{v}', { v: String(e?.message ?? e).split('\n')[0] }) }); return out; }
     }
     if (o.keepBranch || !info.branchExists) return out;
@@ -523,11 +619,13 @@ export class OrchestraService extends EventEmitter {
   }
 
   /** Merges are serialized: parallel nodes finishing together must not race on the same working tree. */
-  private mergeBack(run: OrchRun, wt: OrchWorktree, message: string): Promise<MergeResult> {
+  private mergeBack(run: OrchRun, wt: OrchWorktree, message: string, pin?: () => Promise<string | undefined>): Promise<MergeResult> {
     const job = this.mergeChain.then(async (): Promise<MergeResult> => {
       const cur = await this.d.git.currentBranch(run.cwd);
       if (cur !== run.baseBranch) return { ok: false, kind: 'failed', error: tr('工作目录当前在 {cur}，不是编排开始时的 {baseBranch}；切回去后再来', { cur: cur ?? tr('分离 HEAD'), baseBranch: run.baseBranch }) };
-      return this.d.git.merge(run.cwd, wt.branch, message);
+      const ref = pin ? await pin() : wt.branch;
+      if (!ref) return { ok: false, kind: 'failed', error: tr('恢复时发现基线或候选目录已变化。已保留原文件，请核对后重试节点。') };
+      return this.d.git.merge(run.cwd, ref, message);
     });
     this.mergeChain = job.catch(() => {});
     return job.catch((e: any): MergeResult => ({ ok: false, kind: 'failed', error: e?.message ?? String(e) }));
@@ -536,7 +634,7 @@ export class OrchestraService extends EventEmitter {
   // ---- scheduling ----
   private nodeOf(run: OrchRun, id: string): OrchNode {
     const n = run.workflow.find((x) => x.id === id);
-    if (!n) throw new Error(tr('节点不存在'));
+    if (!n || n.kind === 'host' || run.host) throw new Error(tr('节点不存在'));
     return n;
   }
 
@@ -544,6 +642,7 @@ export class OrchestraService extends EventEmitter {
 
   /** Advance a run: skip what can't run, start what's ready (≤ maxParallel), then derive the run state. */
   private tick(run: OrchRun) {
+    if (run.host) return;
     if (!this.alive(run)) { this.save(run); return; }
     for (let changed = true; changed;) {
       changed = false;
@@ -570,8 +669,8 @@ export class OrchestraService extends EventEmitter {
       nr.state = 'running';
       nr.startedAt = Date.now();
       nr.attempts = (nr.attempts ?? 0) + 1;
-      if (n.kind === 'task') void this.startTask(run, n, nr);
-      else void this.startCompare(run, n, nr);
+      if (n.kind === 'task') this.tickets.submit(run.id, nr, () => this.startTask(run, n, nr));
+      else if (n.kind === 'compare') void this.startCompare(run, n, nr);
     }
     const states = Object.values(run.nodes).map((x) => x.state);
     if (states.includes('running')) run.state = 'running';
@@ -602,7 +701,7 @@ export class OrchestraService extends EventEmitter {
         cwd = wt.path;
         if (!current()) return;
       }
-      const prompt = this.header(run, n) + renderPrompt(n.prompt, this.ctx(run));
+      const prompt = this.header(run, n) + renderPrompt(n.prompt, this.ctx(run), n.compactInputs === true ? receipt => { nr.brief=receipt; } : undefined);
       const s = await this.d.open({ agent: n.agent, cwd, model: n.model, permissionMode: n.permissionMode ?? (n.untilDone ? 'acceptEdits' : undefined), title: `${run.name} · ${n.title}` });
       nr.sessionIds.push(s.sessionId);
       this.save(run);
@@ -619,21 +718,22 @@ export class OrchestraService extends EventEmitter {
         nr.goalId = g.id;
         const unwatch = this.watchSession(s.sessionId, (f) => end(f), false);
         const end = (f: Finish) => { this.goalWatch.delete(g.id); unwatch(); finish(f); };
+        this.tickets.watch(nr, unwatch);
         this.goalWatch.set(g.id, (cur) => {
           if (!cur) end({ ok: false, error: tr('目标被删除了') });
           else if (cur.status === 'complete') end({ ok: true, output: stripStatus(cur.lastResult ?? ''), costUsd: cur.costUsd });
           else if (cur.status === 'paused') end({ ok: false, output: stripStatus(cur.lastResult ?? ''), costUsd: cur.costUsd, error: tr('目标被暂停了') });
           else if (cur.status === 'blocked' || cur.status === 'max_turns') end({ ok: false, output: stripStatus(cur.lastResult ?? ''), costUsd: cur.costUsd, error: cur.status === 'blocked' ? tr('目标卡住：{summary}', { summary: cur.evidence.filter((e) => e.kind === 'blocked' || e.kind === 'error').pop()?.summary ?? tr('需要人工介入') }) : tr('目标达到轮数 / token 上限') });
         });
-        await goals.start(g.id);
+        await goals.start(g.id,true);
         return;
       }
-      this.watchSession(s.sessionId, finish, true, () => {
+      this.tickets.watch(nr, this.watchSession(s.sessionId, finish, true, () => {
         // a provider / agent hot swap restarts the process: a turn that was in flight is gone
         if (!current()) return;
         nr.note = tr('对话被热切换（供应商 / Agent），这一轮可能中断了：需要在对话里继续，回复结束后节点才会完成');
         this.save(run);
-      });
+      }));
       const sent = await this.d.send(s.sessionId, prompt, () => !current());
       if (!sent && !current()) await abandon();
     } catch (e: any) {
@@ -643,6 +743,7 @@ export class OrchestraService extends EventEmitter {
 
   private async finishTask(run: OrchRun, n: OrchTaskNode, nr: NodeRun, f: Finish, wt?: OrchWorktree) {
     if (!this.alive(run) || run.nodes[n.id] !== nr || nr.state !== 'running') return;
+    this.tickets.finish(nr);
     nr.output = f.output;
     nr.costUsd = (nr.costUsd ?? 0) + (f.costUsd ?? 0);
     nr.note = undefined; // e.g. a hot-swap hint: the turn finished after all
@@ -674,92 +775,133 @@ export class OrchestraService extends EventEmitter {
 
   private settleTask(run: OrchRun, n: OrchTaskNode, nr: NodeRun, f: Finish) {
     if (run.nodes[n.id] !== nr || nr.state !== 'running') return;
-    nr.state = f.ok ? 'done' : 'failed';
+    nr.state = f.ok ? 'done' : f.cancelled ? 'cancelled' : 'failed';
     if (!f.ok) nr.error = f.error ?? tr('失败');
     nr.finishedAt = Date.now();
     this.tick(run);
   }
 
-  private async startCompare(run: OrchRun, n: OrchCompareNode, nr: NodeRun) {
-    const current = () => this.alive(run) && run.nodes[n.id] === nr && nr.state === 'running';
-    const prompt = this.header(run, n) + renderPrompt(n.prompt, this.ctx(run));
-    nr.candidates = n.agents.map((agent): CompareCandidate => ({ agent, state: 'running' }));
-    nr.worktrees = [];
-    this.save(run);
-    await Promise.all(nr.candidates.map(async (c) => {
-      const done = (f: Finish) => {
-        if (c.state !== 'running') return;
-        c.state = f.ok ? 'done' : 'failed';
-        c.output = f.output;
-        c.error = f.ok ? undefined : f.error ?? tr('失败');
-        c.costUsd = f.costUsd;
-        void this.candidateDone(run, n, nr);
-      };
-      try {
-        c.worktree = await this.makeWorktree(run, n.id, c.agent, nr.attempts ?? 1);
-        nr.worktrees!.push(c.worktree);
-        this.save(run);
-        if (!current()) return;
-        const s = await this.d.open({ agent: c.agent, cwd: c.worktree.path, permissionMode: n.permissionMode ?? 'acceptEdits', title: `${run.name} · ${n.title} · ${c.agent}` });
-        c.sessionId = s.sessionId;
-        nr.sessionIds.push(s.sessionId);
-        this.save(run);
-        await this.d.tag(s.sessionId, run.cwd).catch(() => {});
-        if (!current()) { await this.d.close(s.sessionId).catch(() => {}); return; }
-        this.watchSession(s.sessionId, done);
-        const sent = await this.d.send(s.sessionId, prompt, () => !current());
-        if (!sent && !current()) await this.d.close(s.sessionId).catch(() => {});
-      } catch (e: any) {
-        done({ ok: false, error: e?.message ?? String(e) });
-      }
-    }));
+  /** Reuse is conservative. The branch, the worktree and its exact tree must
+   * still be the candidate that produced the recorded answer on this base. */
+  private async reusable(run: OrchRun, nr: NodeRun, c: CompareCandidate, root:string, baseHead:string) {
+    const wt=c.worktree;
+    if (c.state !== 'done' || !wt || !c.head || !run.baseBranch || !nr.baseHead || nr.baseHead !== baseHead) return false;
+    if (c.sessionId && isBusy(this.d.sessionState(c.sessionId))) return false;
+    try {
+      const info=await this.d.git.inspect(root,wt.path,wt.branch,run.baseBranch);
+      return info.exists && info.linked && !info.dirty && info.branchExists && info.tip===c.head &&
+        await this.d.git.currentBranch(wt.path)===wt.branch && await this.d.git.head(wt.path)===c.head;
+    } catch { return false; }
   }
 
-  private async candidateDone(run: OrchRun, n: OrchCompareNode, nr: NodeRun) {
-    this.save(run);
-    const cands = nr.candidates ?? [];
-    if (cands.some((c) => c.state === 'running') || nr.state !== 'running' || run.nodes[n.id] !== nr || !this.alive(run)) return;
-    // every candidate calls in here: the first to arrive seals the node; it stays `running` (so nothing
-    // can pick yet) until all candidates are committed, and only then turns `waiting` and is announced
-    if (this.sealing.has(nr)) return;
-    this.sealing.add(nr);
-    const root = (await this.d.git.root(run.cwd)) ?? run.cwd;
+  private async startCompare(run: OrchRun, n: OrchCompareNode, nr: NodeRun) {
+    const current = () => this.alive(run) && run.nodes[n.id] === nr && nr.state === 'running';
     try {
-      for (const c of cands) {
-        if (c.state !== 'done' || !c.worktree) continue;
+      const root=await this.d.git.root(run.cwd);
+      if (!root || !run.baseBranch || await this.d.git.currentBranch(run.cwd)!==run.baseBranch)
+        throw new Error(tr('工作目录已切换分支，切回原分支再继续'));
+      const head=await this.d.git.head(root);
+      const candidates=await Promise.all(n.agents.map(async (agent):Promise<CompareCandidate>=>{
+        const c=nr.candidates?.find(x=>x.agent===agent);
+        if (c && await this.reusable(run,nr,c,root,head)) return c;
+        return {agent,state:'running'};
+      }));
+      if (!current()) return;
+      nr.candidates=candidates;
+      nr.baseHead=head;
+      nr.worktrees=candidates.flatMap(c=>c.worktree?[c.worktree]:[]);
+      const activePaths=new Set(nr.worktrees.map(w=>w.path));
+      nr.retained=nr.retained?.filter(w=>!activePaths.has(w.path));
+      const prompt=this.header(run,n)+renderPrompt(n.prompt,this.ctx(run));
+      const pending=candidates.filter(c=>c.state==='running');
+      if (!pending.length) return this.candidateDone(run,n,nr,root);
+      for (const c of pending) this.tickets.submit(run.id,c,async()=>{
+        const valid=()=>current() && c.state==='running';
+        const finish=async (f:Finish)=>{
+          if (!valid()) return;
+          this.tickets.finish(c);
+          c.output=f.output;
+          c.costUsd=f.costUsd;
+          try {
+            if (f.ok && c.worktree) {
+              await this.d.git.commitAll(c.worktree.path,`orchestra(${run.name}): ${n.title} by ${c.agent}`);
+              if (!valid()) return;
+              c.head=await this.d.git.head(c.worktree.path);
+              const st=await this.d.git.diffStat(root,run.baseBranch!,c.worktree.branch);
+              if (!valid()) return;
+              c.diffStat=st.stat;
+              c.files=st.files;
+              c.state='done';
+            } else {
+              c.state='failed';
+              c.error=f.error ?? tr('失败');
+            }
+          } catch(e:any) {
+            if (!valid()) return;
+            c.state='failed';
+            c.error=tr('提交 / 对比 worktree 失败：{message}',{message:e?.message ?? e});
+          }
+          this.candidateDone(run,n,nr,root);
+        };
         try {
-          await this.d.git.commitAll(c.worktree.path, `orchestra(${run.name}): ${n.title} by ${c.agent}`);
-          c.head = await this.d.git.head(c.worktree.path);
-          const st = await this.d.git.diffStat(root, run.baseBranch!, c.worktree.branch);
-          c.diffStat = st.stat;
-          c.files = st.files;
-        } catch (e: any) {
-          c.state = 'failed';
-          c.error = tr('提交 / 对比 worktree 失败：{message}', { message: e?.message ?? e });
-        }
-      }
-    } finally {
-      this.sealing.delete(nr);
-    }
-    nr.costUsd = cands.reduce((a, c) => a + (c.costUsd ?? 0), 0);
-    if (run.nodes[n.id] !== nr || !this.alive(run) || nr.state !== 'running') return;
-    nr.state = 'waiting';
-    if (!cands.some((c) => c.state === 'done')) {
-      nr.state = 'failed';
-      nr.error = tr('所有候选都失败了');
-      nr.finishedAt = Date.now();
+          if (!valid()) return this.tickets.finish(c);
+          c.worktree=await this.makeWorktree(run,n.id,c.agent,nr.attempts??1);
+          nr.worktrees!.push(c.worktree);
+          this.save(run);
+          if (!valid()) return;
+          const s=await this.d.open({agent:c.agent,cwd:c.worktree.path,permissionMode:n.permissionMode??'acceptEdits',title:`${run.name} · ${n.title} · ${c.agent}`});
+          c.sessionId=s.sessionId;
+          nr.sessionIds.push(s.sessionId);
+          this.save(run);
+          await this.d.tag(s.sessionId,run.cwd).catch(()=>{});
+          if (!valid()) return this.d.close(s.sessionId).catch(()=>{});
+          this.tickets.watch(c,this.watchSession(s.sessionId,f=>void finish(f)));
+          const sent=await this.d.send(s.sessionId,prompt,()=>!valid());
+          if (!sent && !valid()) await this.d.close(s.sessionId).catch(()=>{});
+        } catch(e:any) { await finish({ok:false,error:e?.message??String(e)}); }
+      });
+      this.save(run);
+    } catch (e:any) {
+      if (!current()) return;
+      nr.state='failed';
+      nr.finishedAt=Date.now();
+      nr.error=e?.message??String(e);
       this.tick(run);
-      return;
     }
-    this.d.notify?.(run, n.id, 'compare');
+  }
+
+  private candidateDone(run:OrchRun,n:OrchCompareNode,nr:NodeRun,root:string) {
+    const cands=nr.candidates??[];
+    if (run.nodes[n.id]!==nr || !this.alive(run) || nr.state!=='running') return;
+    nr.costUsd=cands.reduce((a,c)=>a+(c.costUsd??0),0);
+    if (cands.some(c=>c.state==='running')) { this.save(run); return; }
+    if (!cands.some(c=>c.state==='done')) {
+      nr.state='failed';
+      nr.error=tr('所有候选都失败了');
+      nr.finishedAt=Date.now();
+    } else {
+      nr.state='waiting';
+      this.d.notify?.(run,n.id,'compare');
+      if (n.judge) {
+        const j=nr.judge={agent:n.judge,state:'running'} as NonNullable<NodeRun['judge']>;
+        this.tickets.submit(run.id,j,()=>this.startJudge(run,n,nr,root));
+      }
+    }
     this.tick(run);
-    if (n.judge) void this.startJudge(run, n, nr, root);
+  }
+
+  private stopJudge(nr:NodeRun) {
+    const j=nr.judge;
+    if(j?.state!=='running')return;
+    j.state='failed';
+    j.error=tr('本轮已中断，未完成验收');
+    this.tickets.withdraw(undefined,j.sessionId ? this.d.stop(j.sessionId).catch(()=>{}) : undefined,j);
   }
 
   private async startJudge(run: OrchRun, n: OrchCompareNode, nr: NodeRun, root: string) {
     const cands = (nr.candidates ?? []).filter((c) => c.state === 'done');
-    const j = nr.judge = { agent: n.judge!, state: 'running' as const } as NonNullable<NodeRun['judge']>;
-    const current = () => this.alive(run) && run.nodes[n.id] === nr && nr.judge === j && nr.state === 'waiting';
+    const j = nr.judge!;
+    const current = () => this.alive(run) && run.nodes[n.id] === nr && nr.judge === j && nr.state === 'waiting' && j.state === 'running';
     this.save(run);
     const parts: string[] = [];
     for (const c of cands) {
@@ -768,7 +910,8 @@ export class OrchestraService extends EventEmitter {
     }
     const prompt = tr("{header}你是裁判。下面是 {candsCount} 个 agent 对同一个任务的实现（各自在独立的 worktree 里做的）。比较正确性、完整度、改动范围和代码质量，给出推荐理由。不要修改任何文件。\n最后一行只写：WINNER: <agent>（从 {map} 里选一个）\n\n# 任务\n{renderPrompt}\n\n{parts}", { header: this.header(run, n), candsCount: cands.length, map: cands.map((c) => c.agent).join(' / '), renderPrompt: renderPrompt(n.prompt, this.ctx(run)), parts: parts.join('\n\n') });
     const settle = (f: Finish) => {
-      if (j.state !== 'running') return;
+      this.tickets.finish(j);
+      if (!current()) return;
       j.state = f.ok ? 'done' : 'failed';
       j.output = f.output;
       j.error = f.ok ? undefined : f.error;
@@ -783,7 +926,7 @@ export class OrchestraService extends EventEmitter {
       nr.sessionIds.push(s.sessionId);
       this.save(run);
       if (!current()) { await this.d.close(s.sessionId).catch(() => {}); return; }
-      this.watchSession(s.sessionId, settle);
+      this.tickets.watch(j,this.watchSession(s.sessionId, settle));
       const sent = await this.d.send(s.sessionId, prompt, () => !current());
       if (!sent && !current()) await this.d.close(s.sessionId).catch(() => {});
     } catch (e: any) {
@@ -807,7 +950,9 @@ export class OrchestraService extends EventEmitter {
           if (t.trim()) lastText = t;
         } else if (m?.type === 'result' && resultEnds) {
           const out = typeof m.result === 'string' && m.result.trim() ? m.result : lastText;
-          end(m.is_error ? { ok: false, output: out, error: out?.slice(0, 300) || m.subtype || tr('对话报错'), costUsd: m.total_cost_usd } : { ok: true, output: out, costUsd: m.total_cost_usd });
+          const outcome = turnStop(m);
+          end({ ok:outcome === 'done', cancelled:outcome === 'cancelled', output:out, costUsd:m.total_cost_usd,
+            error:outcome === 'done' ? undefined : outcome === 'failed' && out ? out.slice(0,300) : stopMessage(outcome) });
         }
       },
       state: (st, err) => {
@@ -827,22 +972,31 @@ export class OrchestraService extends EventEmitter {
     void this.write(run);
   }
 
-  private write(run: OrchRun): Promise<void> {
+  private write(run: OrchRun, checkpoint?: string): Promise<void> {
     const prev = this.writes.get(run.id) ?? Promise.resolve();
     const next = prev.then(async () => {
       if (this.runs.get(run.id) !== run) return;
       const file = path.join(this.d.dir, `${run.id}.json`);
       const tmp = `${file}.${process.pid}.tmp`;
       await fs.mkdir(this.d.dir, { recursive: true });
-      await fs.writeFile(tmp, JSON.stringify(run, null, 1));
-      await fs.rename(tmp, file);
-    }).catch((e) => console.error('orchestra: write failed', e));
-    this.writes.set(run.id, next);
-    return next;
+      try {
+        await fs.writeFile(tmp, checkpoint ?? JSON.stringify(run, null, 1), { mode: 0o600, flush: !!checkpoint });
+        await fs.rename(tmp, file);
+      } catch (error) {
+        await fs.rm(tmp,{force:true}).catch(()=>{});
+        throw error;
+      }
+    });
+    // The queue itself must recover from a transient error. A required barrier
+    // rejects its caller so the host cannot start an unrecorded side effect.
+    const settled=next.catch((e) => { if(!checkpoint) console.error('orchestra: write failed', e); });
+    this.writes.set(run.id, settled);
+    void settled.then(()=>{if(this.writes.get(run.id)===settled)this.writes.delete(run.id);});
+    return checkpoint ? next : settled;
   }
 
   /** For tests / shutdown: wait until every queued write is on disk. */
-  async flush() { await Promise.all(this.writes.values()); }
+  async flush() { await Promise.all(this.writes.values()); await this.history.flush(); }
 
   /**
    * Server shutdown: call before the pool closes its sessions. Otherwise every `closed` would fail its
@@ -851,6 +1005,8 @@ export class OrchestraService extends EventEmitter {
    */
   async shutdown() {
     this.stopping = true;
+    this.tickets.withdraw();
+    await this.host.shutdown();
     await this.flush();
   }
 

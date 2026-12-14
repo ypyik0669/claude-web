@@ -5,6 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import zlib from 'node:zlib';
 import type { Readable } from 'node:stream';
+import { ResponsesReader } from '../providers/responses.js';
 import { proxyAgentFor } from '../net/proxy.js';
 import { tr } from '../i18n/index.js';
 import { authHeaders, type AuthStyle } from '../providers/endpoint.js';
@@ -13,6 +14,30 @@ export interface UpstreamResponse {
   status: number;
   headers: http.IncomingHttpHeaders;
   body: http.IncomingMessage;
+}
+
+/** Collect only the terminal snapshot when a streaming-only Responses relay
+ * serves a non-streaming caller. Free the underlying socket on early completion,
+ * including for a compressed relay that leaves the connection open. */
+export async function collectResponse(up: UpstreamResponse, idleMs: number, firstMs = idleMs) {
+  const parser = new ResponsesReader(64 * 1024 * 1024);
+  const body = decoded(up.body);
+  const it = body[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+  let firstAt: number | undefined;
+  try {
+    for (;;) {
+      const chunk = await withTimeout(it.next(), firstAt === undefined ? firstMs : idleMs);
+      firstAt ??= Date.now();
+      if (chunk.done || parser.feed(chunk.value)) break;
+    }
+    const response = parser.finish();
+    if (!response || response.error || !Array.isArray(response.output)
+        || (response.status && response.status !== 'completed' && response.status !== 'incomplete')) throw new Error('responses_invalid');
+    return { response, firstAt };
+  } finally {
+    if (!body.readableEnded) body.destroy();
+    if (!up.body.readableEnded) up.body.destroy();
+  }
 }
 
 export class UpstreamError extends Error {

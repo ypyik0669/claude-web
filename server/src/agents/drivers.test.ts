@@ -54,7 +54,39 @@ async function withEgo<T>(on: boolean, fn: () => Promise<T>): Promise<T> {
 }
 const waitFor = (fn: () => boolean, ms = 8000) => new Promise<void>((res, rej) => { const t0 = Date.now(); const i = setInterval(() => { if (fn()) { clearInterval(i); res(); } else if (Date.now() - t0 > ms) { clearInterval(i); rej(new Error('timeout')); } }, 20); });
 
+it.each(['acp', 'codex'] as const)('%s keeps the very first send while the CLI is still starting', async (kind) => {
+  const exec = (file: string) => ({ command: process.execPath, args: [path.join(here, '__mocks__', file)], env: {}, name: 'Mock' });
+  const d = kind === 'acp'
+    ? new AcpDriver('gemini', exec('acp-agent.mjs'), { cwd: tmp }, transcripts, null)
+    : new CodexDriver('codex', exec('codex-server.mjs'), { cwd: tmp }, transcripts);
+  try {
+    d.on('permission', (p) => d.respondPermission(p.requestId, { behavior: 'deny', message: 'No' }));
+    d.send('A new title', undefined, false, 'early-message');
+    const head = await transcripts.head(d.sessionId); // session.send uses this to set the title
+    if (head && !head.title) await transcripts.patchHead(d.sessionId, { title: 'A new title' });
+    await waitFor(() => d.state === 'idle');
+    const saved = await transcripts.load(d.sessionId);
+    expect(saved.filter((m) => m.uuid === 'early-message')).toHaveLength(1);
+    expect(await transcripts.head(d.sessionId)).toMatchObject({ title: 'A new title', nativeSessionId: expect.any(String) });
+  } finally { await d.close(); }
+});
+
 describe('AcpDriver (mock agent)', () => {
+  it('a one-time manual answer cannot select an always grant, even from an older client', async () => {
+    const d = new AcpDriver('gemini', { command: process.execPath, args: [path.join(here, '__mocks__', 'acp-agent.mjs')], env: {}, name: 'Mock ACP' }, { cwd: tmp, permissionMode: 'default' }, transcripts, null);
+    const msgs = collect(d);
+    try {
+      await waitFor(() => d.state === 'idle');
+      d.send('EGO:shell+always');
+      await waitFor(() => d.state === 'waiting');
+      const [p] = d.getPendingPermissions();
+      expect(p.acp).toEqual({ allowOnce: false });
+      d.respondPermission(p.requestId, { behavior: 'allow' });
+      await waitFor(() => msgs.some((m) => m.type === 'result'));
+      expect(textOf(msgs)).toContain('(ego answer: cancelled)');
+    } finally { await d.close(); }
+  });
+
   it('streams text/thinking, runs a tool through a permission request, ends the turn with a result', async () => {
     const d = new AcpDriver('gemini', { command: process.execPath, args: [path.join(here, '__mocks__', 'acp-agent.mjs')], env: {}, name: 'Mock ACP' }, { cwd: tmp }, transcripts, null);
     const msgs = collect(d);
@@ -335,6 +367,29 @@ describe('AcpDriver (mock agent)', () => {
 });
 
 describe('CodexDriver (mock app-server)', () => {
+  it('sends Persistent on turn/start for a model on page two and explicitly resets on a model without it', async () => {
+    const log = path.join(tmp, 'mode-rpc.jsonl');
+    const d = new CodexDriver('codex', {
+      command: process.execPath, args: [path.join(here, '__mocks__', 'codex-server.mjs')],
+      env: { CW_MOCK_RPC_LOG: log, CW_MOCK_SECOND_PAGE: '1' }, name: 'Mock',
+    }, { cwd: tmp, model: 'gpt-6.3-astra', effort: 'persistent', permissionMode: 'bypassPermissions' }, transcripts);
+    const msgs = collect(d);
+    try {
+      await waitFor(() => d.state === 'idle');
+      expect(d.info.effort).toBe('persistent');
+      expect(d.info.models?.[1]?.supportedEffortLevels).toEqual(['high', 'ultra', 'persistent']);
+      d.send('verify');
+      await waitFor(() => msgs.some(m => m.type === 'result'));
+      await d.setModel('gpt-5-codex');
+      expect(d.info.effort).toBe('medium');
+      await expect(d.setEffort('persistent')).rejects.toThrow();
+      d.send('fixed');
+      await waitFor(() => msgs.filter(m => m.type === 'result').length === 2);
+      const calls = (await fs.readFile(log, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+      expect(calls.filter(m => m.method === 'turn/start').map(m => m.params.effort)).toEqual(['persistent', 'medium']);
+    } finally { await d.close(); }
+  });
+
   it('starts a thread, streams deltas, routes command approval, records usage', async () => {
     const d = new CodexDriver('codex', { command: process.execPath, args: [path.join(here, '__mocks__', 'codex-server.mjs')], env: {}, name: 'Mock Codex' }, { cwd: tmp, permissionMode: 'default' }, transcripts);
     const msgs = collect(d);
@@ -399,6 +454,20 @@ describe('CodexDriver (mock app-server)', () => {
     // a contextCompaction item is no tool card or text
     expect(JSON.stringify(msgs.filter((m) => m.type === 'assistant' || m.type === 'user'))).not.toContain('contextCompaction');
     await d.close();
+  });
+
+  it('pairs legacy-first notices with their items, keeps the next real compaction and ignores other threads', async () => {
+    const d = new CodexDriver('codex', { command: process.execPath, args: [path.join(here, '__mocks__', 'codex-server.mjs')], env: {}, name: 'Mock' }, { cwd: tmp, permissionMode: 'bypassPermissions' }, transcripts);
+    const msgs = collect(d);
+    try {
+      await waitFor(() => d.state === 'idle');
+      d.send('COMPACTREVERSE');
+      await waitFor(() => msgs.some(m => m.type === 'result'));
+      expect(msgs.filter(m => m.subtype === 'compact_boundary')).toHaveLength(2);
+      d.send('COMPACTLEGACY');
+      await waitFor(() => msgs.filter(m => m.type === 'result').length === 2);
+      expect(msgs.filter(m => m.subtype === 'compact_boundary')).toHaveLength(3);
+    } finally { await d.close(); }
   });
 
   it('/compact is Codex’s thread/compact/start, not a prompt — a turn of its own that ends with a result', async () => {

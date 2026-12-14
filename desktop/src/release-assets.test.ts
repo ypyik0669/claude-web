@@ -3,6 +3,7 @@
 // app that cannot update itself offers (update-policy.ts), the asset list release.yml checks the draft against, and the
 // latest-mac.yml the finish job writes (scripts/release/finish-draft.mjs).
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,6 +31,38 @@ const repo = 'ypyik0669/claude-web';
 const v = '0.5.19';
 
 describe('what a release carries', () => {
+  it.skipIf(process.platform === 'win32')('each Mac uploads only its own dmg, and every job checks its files before uploading', () => {
+    const jobs = YAML.parse(workflow).jobs;
+    const upload = jobs.build.steps.find((s: { name?: string }) => s.name === 'upload to the draft release').run;
+    const version = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-release-'));
+    const dist = path.join(dir, 'dist-desktop');
+    const expected = /want="([^"]+)"/.exec(workflow)![1].replaceAll('$V', version).split(' ');
+    try {
+      fs.mkdirSync(dist);
+      const sent: string[] = [];
+      for (const { sidecar_platform: platform } of jobs.build.strategy.matrix.include) {
+        const files = expected.filter(name => platform.startsWith('darwin') ? name.endsWith('-mac-' + platform.slice(7) + '.dmg')
+          : platform === 'win32-x64' ? name.includes('-win-') || name === 'latest.yml' : name.includes('-linux-') || name === 'latest-linux.yml');
+        const script = upload.replaceAll('${{ matrix.sidecar_platform }}', platform);
+        const run = () => spawnSync('bash', ['-ec', 'gh() { echo "$4"; }\n' + script],
+          { cwd: dir, encoding: 'utf8', env: { ...process.env, TAG: 'v' + version, GITHUB_REPOSITORY: repo } });
+        for (const f of files) fs.writeFileSync(path.join(dist, f), 'artifact');
+        const ok = run();
+        expect(ok.status, ok.stderr || ok.error?.message).toBe(0);
+        const names = ok.stdout.split('\n').filter(x => x.startsWith('dist-desktop/')).map(fileOf);
+        expect(names.sort()).toEqual(files.sort());
+        sent.push(...names);
+        fs.truncateSync(path.join(dist, files.at(-1)!));
+        const bad = run();
+        expect(bad.status).toBe(1);
+        expect(bad.stdout).not.toMatch(/^dist-desktop\//m);
+      }
+      expect([...sent, 'latest-mac.yml'].sort()).toEqual(expected.sort());
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('one installer per system: the NSIS exe (no portable exe), the dmg, an AppImage and a deb', () => {
     expect(targets(builder.win.target)).toEqual(['nsis']);
     expect(builder.portable).toBeUndefined();

@@ -37,6 +37,31 @@ afterAll(async () => {
   await fs.rm(tmpHome, { recursive: true, force: true });
 });
 
+describe('session reads after a project path alias', () => {
+  it('reads a local transcript by id when looking under its canonical cwd returned no messages', async () => {
+    const id = 'abcdabcd-1234-4000-8000-123456789abc';
+    const dir = path.join(process.env.CLAUDE_CONFIG_DIR!, 'projects', 'old-workspace-alias');
+    const file = path.join(dir, id + '.jsonl');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(file, JSON.stringify({
+      type: 'user', cwd: tmpHome, sessionId: id, uuid: id, parentUuid: null,
+      timestamp: new Date().toISOString(), message: { role: 'user', content: 'alias check' },
+    }) + '\n');
+    try {
+      const svc = new SessionService();
+      const expected = { role: 'user', content: 'alias check' };
+      expect((await svc.history(id)).map(m => m.message)).toContainEqual(expected);
+      expect((await svc.transcript(id)).map(m => m.message)).toContainEqual(expected);
+      // A copied record with the same UUID in another project is ambiguous. Never send
+      // an arbitrary local project's contents to a handoff just because the ID matches.
+      const other = path.join(process.env.CLAUDE_CONFIG_DIR!, 'projects', 'demo', id + '.jsonl');
+      await fs.copyFile(file, other);
+      try { expect(await svc.transcript(id)).toEqual([]); }
+      finally { await fs.rm(other); }
+    } finally { await fs.rm(file); }
+  });
+});
+
 describe('SessionService.list() fetch limit', () => {
   it('asks the SDK for at least 2000 even when the caller wants fewer (default 500)', async () => {
     const svc = new SessionService();

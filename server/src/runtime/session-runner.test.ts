@@ -694,6 +694,20 @@ describe('SessionRunner Stop (interrupt)', () => {
     }
   });
 
+  it('isolates a single gated room speech from the project and personal memory', async () => {
+    queries.length = 0;
+    const r = new SessionRunner({ sessionId: 'speech-1', cwd: '/x', botId: 'b', gated: true, botRole: 'room' } as any, undefined,
+      { projectInstructions: 'PRIVATE-PROJECT', additionalDirectories: ['/elsewhere'] });
+    try {
+      await tick();
+      const o = queries[0].options;
+      expect(JSON.stringify(o.systemPrompt)).not.toContain('PRIVATE-PROJECT');
+      expect(o).toMatchObject({ tools: [], strictMcpConfig: true, mcpServers: {}, settingSources: [], maxTurns: 1, persistSession: false });
+      expect(o.additionalDirectories).toBeUndefined();
+      expect(o.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+    } finally { await r.close(); }
+  });
+
   it('只聊天: no tools at all — none of the engine’s, none of ours, none from the user’s settings', async () => {
     queries.length = 0;
     const r = new SessionRunner({ sessionId: 'chat-1', cwd: '/x', features: { chatOnly: true } } as any);
@@ -742,6 +756,84 @@ describe('SessionRunner Stop (interrupt)', () => {
     // there is no Agent tool to hand work to
     expect(JSON.stringify(o.systemPrompt)).not.toMatch(/subagent/i);
     await r.close();
+  });
+
+  it('only parks an ordinary quiet chat when its last full answer is in that project’s transcript', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { claudeProjectDir } = await import('./transcript-file.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-idle-'));
+    const cwd = path.join(dir, 'test');
+    const was = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = dir;
+    queries.length = 0;
+    const id = 'test-release';
+    const r = new SessionRunner({ sessionId: id, cwd });
+    try {
+      await tick();
+      expect(r.isInteractiveChat()).toBe(true);
+      const f = path.join(claudeProjectDir(cwd), id + '.jsonl');
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      const say = (uuid: string) => ({ type: 'assistant', session_id: id, parent_tool_use_id: null, uuid, message: { id: uuid, role: 'assistant', content: [{ type: 'text', text: 'a' }] } });
+      const result = { type: 'result', subtype: 'success', is_error: false, result: 'a', total_cost_usd: 0, modelUsage: {}, usage: {}, session_id: id, uuid: 'r' };
+      r.send('question');
+      queries[0].push(say('first'));
+      queries[0].push(result);
+      await tick();
+      expect(r.canReleaseEarly()).toBe(false);
+      r.lastActivity = 0;
+      expect(r.canReleaseEarly()).toBe(false);
+      fs.writeFileSync(f, JSON.stringify(say('other')) + '\n');
+      expect(r.canReleaseEarly()).toBe(false);
+      fs.appendFileSync(f, JSON.stringify(say('first')) + '\n');
+      expect(r.canReleaseEarly()).toBe(true);
+
+      // A linked project (including /var → /private/var on macOS). The CLI may file the
+      // conversation under the physical directory even when the window used the alias.
+      const real = path.join(dir, 'physical');
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, cwd, 'junction');
+      const viaReal = path.join(claudeProjectDir(fs.realpathSync(cwd)), id + '.jsonl');
+      fs.mkdirSync(path.dirname(viaReal), { recursive: true });
+      fs.renameSync(f, viaReal);
+      expect(r.canReleaseEarly()).toBe(true);
+      fs.writeFileSync(f, JSON.stringify(say('stale')) + '\n');
+      expect(r.canReleaseEarly()).toBe(false); // a conflicting direct record takes priority
+      fs.unlinkSync(f);
+      fs.renameSync(viaReal, f);
+      expect(r.canReleaseEarly()).toBe(true);
+      (r as any).pending.set('ask', {});
+      expect(r.canReleaseEarly()).toBe(false);
+      (r as any).pending.clear();
+      (r as any).bgLive.add('still-running');
+      expect(r.canReleaseEarly()).toBe(false);
+      (r as any).bgLive.clear();
+      for (const [prop, value] of [['gated', true], ['drivenBy', 'im'], ['wsl', { distro: 'local' }], ['extraArgs', { worktree: 'one' }], ['respawnPending', true]] as const) {
+        const prev = (r as any)[prop];
+        (r as any)[prop] = value;
+        expect(r.canReleaseEarly()).toBe(false);
+        (r as any)[prop] = prev;
+      }
+      expect(r.canReleaseEarly()).toBe(true);
+      r.send('next');
+      r.lastActivity = 0;
+      expect(r.canReleaseEarly()).toBe(false);
+      queries[0].push(say('second'));
+      queries[0].push({ ...result, queued_turn_count: 1 });
+      await tick();
+      r.lastActivity = 0;
+      fs.appendFileSync(f, JSON.stringify(say('second')) + '\n');
+      expect(r.canReleaseEarly()).toBe(false);
+      queries[0].push({ ...result, is_error: true });
+      await tick();
+      r.lastActivity = 0;
+      expect(r.canReleaseEarly()).toBe(false);
+    } finally {
+      await r.close();
+      if (was === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = was;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   // two catch-ups at once each restarted the process: two engines resuming one conversation (verifier, 2026-10-22)

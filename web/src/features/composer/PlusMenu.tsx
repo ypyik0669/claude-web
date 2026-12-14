@@ -112,9 +112,9 @@ function PlusBody(p: PlusMenuProps & { close: (refocus: boolean) => void }) {
         );
       })}
       {p.onRecord && (
-        <button type="button" data-mi data-id={PLUS_ID.record} role="menuitem" className="cm-it one" title={tr('录一段屏幕、窗口或内置浏览器的标签，连同关键帧一起发给 Claude')} onClick={() => { p.close(false); p.onRecord!(); }}>
+        <button type="button" data-mi data-id={PLUS_ID.record} role="menuitem" className="cm-it one" title={tr('选择屏幕、窗口或内置浏览器标签，截一张图或录一段视频')} onClick={() => { p.close(true); p.onRecord!(); }}>
           <span className="cm-ic"><Icon name="monitor" size={15} /></span>
-          <span className="cm-tx"><span className="cm-l">{tr('录屏')}</span></span>
+          <span className="cm-tx"><span className="cm-l">{tr('截屏与录屏')}</span></span>
         </button>
       )}
       {p.onSlash && (
@@ -146,7 +146,7 @@ function ConversationRows(p: PlusMenuProps & { close: (refocus: boolean) => void
       {s.note && <div className="cm-sub">{s.note}</div>}
       {p.onChatOnly && (
         <button type="button" data-mi data-id={PLUS_ID.chatOnly} role="menuitemcheckbox" aria-checked={!!p.chatOnly} className={clsx('cm-it', p.chatOnly && 'on')}
-          title={tr('这个新对话不给 Claude 任何工具：不读写文件、不跑命令、不上网，只是聊天')} onClick={() => p.onChatOnly!(!p.chatOnly)}>
+          title={tr('这个新对话只聊天，不提供读写文件、跑命令或上网的工具')} onClick={() => p.onChatOnly!(!p.chatOnly)}>
           <span className="cm-ic"><Icon name="chat" size={15} /></span>
           <span className="cm-tx"><span className="cm-l">{tr('只聊天')}</span><span className="cm-d">{tr('不碰文件、不跑命令，只这一个新对话')}</span></span>
           <span className={clsx('toggle sm', p.chatOnly && 'on')} aria-hidden />
@@ -154,7 +154,7 @@ function ConversationRows(p: PlusMenuProps & { close: (refocus: boolean) => void
       )}
       {!p.chatOnly && s.capabilities && CAPABILITIES.filter((c) => c.group === 'main').map((c) => row(c.key))}
       {s.goal && (
-        <button type="button" data-mi data-id={PLUS_ID.goal} role="menuitem" className="cm-it" title={tr('在输入框写下目标并发送：Claude 会一轮接一轮做下去，直到完成或卡住（等同于 /goal）')} onClick={() => { p.close(false); p.onGoal(); }}>
+        <button type="button" data-mi data-id={PLUS_ID.goal} role="menuitem" className="cm-it" title={tr('写下目标并发送，在单独的新对话里执行，直到完成或卡住（等同于 /goal）')} onClick={() => { p.close(false); p.onGoal(); }}>
           <span className="cm-ic"><Icon name="goals" size={15} /></span>
           <span className="cm-tx"><span className="cm-l">{tr('设定一个目标')}</span><span className="cm-d">{tr('一轮接一轮做下去，直到完成或卡住')}</span></span>
           <span className="cm-r"><Icon name="chevronRight" size={12} /></span>

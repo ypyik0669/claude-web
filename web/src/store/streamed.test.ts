@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { cachedDiffStat } from '@/model/diffstat';
-import { onlyStreamed, settledVersion } from './streamed';
+import { onlyStreamed, sameTranscript, settledVersion } from './streamed';
 
 // 2026-11-17 「一跑任务就卡」: what re-renders for each frame of a stream and what waits for the next whole message
 describe('onlyStreamed', () => {
@@ -22,6 +22,22 @@ describe('onlyStreamed', () => {
     expect(onlyStreamed(base, { ...noCwd, version: 11, streamed: 5 } as typeof base)).toBe(false);
     expect(onlyStreamed(base, undefined)).toBe(false);
     expect(onlyStreamed(undefined, base)).toBe(false);
+  });
+
+  it('keeps draft changes out of both live and settled transcript renders without hiding a new event', () => {
+    const old = { ...base, draft: '' };
+    const typing = { ...old, draft: 'hello' };
+    const frame = { ...typing, version: 11, streamed: 5 };
+    expect(onlyStreamed(old, typing)).toBe(false);
+    expect(sameTranscript(old, frame)).toBe(true);
+    expect(sameTranscript(old, frame, true)).toBe(false);
+    for (const live of [false, true]) {
+      expect(sameTranscript(old, typing, live)).toBe(true);
+      expect(sameTranscript(old, { ...typing, version: 11 }, live)).toBe(false);
+      expect(sameTranscript(old, { ...typing, pending: [] }, live)).toBe(false);
+      expect(sameTranscript(old, { ...typing, state: 'waiting' }, live)).toBe(false);
+      expect(sameTranscript(old, { ...typing, conv: { items: [] } }, live)).toBe(false);
+    }
   });
 
   it('the settled version moves for whole messages only', () => {

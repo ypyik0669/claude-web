@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 import { BotStore } from './store.js';
 import { Inbox } from './inbox.js';
@@ -26,6 +26,23 @@ describe('Inbox', () => {
     expect(fresh.list().map((i) => i.id)).toEqual(['i_old']);
     expect(fresh.pendingCount('b1')).toBe(1);
     expect(fresh.get('i_old')?.done).toBeUndefined();
+  });
+  it('breaks timestamp ties by insertion order across bots, decisions and restarts', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1700000000000);
+    try {
+      const [, second] = await Promise.all(['b1', 'b2', 'b1'].map((botId, n) =>
+        inbox.add({ kind: 'finding', botId, title: String(n) })));
+      expect(inbox.list().map(i => i.title)).toEqual(['2', '1', '0']);
+      await inbox.answer({ id: second.id, answer: 'archive' });
+      const restored = new Inbox(new BotStore(root));
+      expect(restored.list().map(i => i.title)).toEqual(['2', '0']);
+      expect(restored.list(undefined, true).map(i => i.title)).toEqual(['2', '1', '0']);
+      expect(restored.pendingCount('b1')).toBe(2);
+      expect(restored.pendingCount('b2')).toBe(0);
+      await restored.reopen(second.id);
+      expect(restored.list().map(i => i.title)).toEqual(['2', '1', '0']);
+      expect(restored.pendingCount()).toBe(3);
+    } finally { clock.mockRestore(); }
   });
   it('answering twice or an unknown id throws', async () => {
     const i = await inbox.add({ kind: 'approval', botId: 'b1', title: 'x' });

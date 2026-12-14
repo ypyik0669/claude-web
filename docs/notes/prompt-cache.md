@@ -18,6 +18,7 @@
   - 只对 openai / grok 档案的 Claude 会话；Codex / ACP 用 openai 档案不经垫片（Codex 自己发 `prompt_cache_key` + Responses）；Anthropic / gateway 档案的 env 与之前逐字相同（`providers/service.test.ts`、`shim.test.ts` 有断言）。档案 `cacheShim:false` = 直连（旧行为）。
   - 设置 → 供应商 → 编辑：「缓存优化」「gpt-* 改走 /v1/responses」「Anthropic 格式 cache_control」「1 小时提示缓存」；自动记下的三个标记（`noPromptCacheKey` / `noResponsesApi` / `noCacheRetention`）可「保存后重新检测」清掉（值为 null 删字段，新字段都加进了 `upsertProvider` 的清理表）。网关组卡片有「1 小时缓存」。
 - **1h TTL**：anthropic 档案 `cache1h` → `ENABLE_PROMPT_CACHING_1H=1`（官方二进制认，ccb 不认；1h 写入 2× 基础价，5m 是 1.25×），默认关。
+- **2026-12-13** 可在「设置 → 对话」启用[节省内存](studio-and-teams.md#节省内存)。较旧且已落盘的本机普通对话可以提前释放，下一轮可能损失缓存。默认仍使用以下策略。
 - **闲置回收裁决**（`runtime/pool.ts idleTtlFor()`）：openai / grok 档案的 Claude 会话、垫片开着时闲置 2 h 才回收（OpenAI 内存缓存 5–60 min + 24 h 延长保留、DeepSeek 磁盘缓存以小时计），`cacheShim:false` 回到 30 min（直连没有缓存键，留着也白留），anthropic + 1h TTL 65 min，其余 30 min。闲置的 Claude 进程另有上限 `MAX_IDLE_CLAUDE = 12`，超出按最近活动 LRU 关（2 h TTL 下几十个闲置 ccb 就是几个 GB 内存）。原因：ccb `--resume` 会重建第一条用户消息（skills 提醒消失），前缀在第 3 条断，缓存还热的时候回收 = 下一轮全价重付。会话里切模型 / 供应商的 toast 写明「下一轮会按全价重新计费全部上下文」（`models/route.ts switchedNote`）。
 - **踩过的坑**：bash 里 `node -e "…"` 带反引号会被 shell 当命令替换执行（模板字符串整段消失且不报错）——含反引号的改动用 Edit；`http.request` 的 `headers` 传扁平数组，服务器回空 body 的 400，要逐个 `setHeader` 才能控制头顺序和大小写。
 - **没做 / 待办**：网关侧 Anthropic 预热（Pi 的 cache-warmer：TTL 90% 处小 `max_tokens` 重放，省得多才做）；「缓存浪费」原因（闲置超 TTL / 换模型 / resume）；垫片不做 `cacheControlFormat`（要改请求体，与「其余字节不动」冲突，只在网关转换路径生效）；openai / grok 档案探测可精简前缀（Anthropic 档案不行，指纹要完整系统提示）。

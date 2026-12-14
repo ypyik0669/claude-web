@@ -53,13 +53,40 @@ beforeEach(async () => {
   });
 });
 
+it('announces automatic compaction once in the foreground, expires it and keeps the real records', async () => {
+  const { lastAutoCompaction } = await import('@/model/conversation');
+  const boundary = (uuid: string, trigger = 'auto') => emit({ kind: 'session.event', sessionId: 's1',
+    message: { type: 'system', subtype: 'compact_boundary', uuid, compact_metadata: { trigger, pre_tokens: 245_000 } } });
+  const previous = useStore.getState().activeId;
+  vi.useFakeTimers();
+  try {
+    useStore.setState({ activeId: null });
+    boundary('background');
+    expect(useStore.getState().toasts).toHaveLength(0);
+    useStore.setState({ activeId: 's1' });
+    boundary('a');
+    boundary('b');
+    expect(useStore.getState().toasts.map(t => t.text)).toEqual(['上下文已自动压缩（245K tok）']);
+    vi.advanceTimersByTime(3300);
+    boundary('b');
+    boundary('manual', 'manual');
+    expect(useStore.getState().toasts).toHaveLength(0);
+    const items = useStore.getState().open.s1.conv.items;
+    expect(items.map(it => it.id)).toEqual(['background', 'a', 'b', 'manual']);
+    expect(lastAutoCompaction(items)?.id).toBe('b');
+  } finally {
+    vi.useRealTimers();
+    useStore.setState({ activeId: previous });
+  }
+});
+
 // 2026-10-19 user report: thinking on deepseek-v4.1-flash crawled on long after the relay had finished. Every delta
 // was a store update and a render of the whole conversation — 10–33 ms each in a real window, so ~30–95 deltas/s
 // against a model that streams one token per delta at 100+ tokens/s.
 describe('streamed deltas', () => {
   const sev = (event: any) => ({ kind: 'session.event', sessionId: 's1', message: { type: 'stream_event', event, session_id: 's1', uuid: `u-${Math.random()}`, parent_tool_use_id: null } });
-  const frames: (() => void)[] = [];
-  beforeEach(() => { frames.length = 0; vi.stubGlobal('requestAnimationFrame', (f: () => void) => { frames.push(f); return frames.length; }); });
+  const frames: ((now?: number) => void)[] = [];
+  beforeEach(() => { frames.length = 0; vi.stubGlobal('requestAnimationFrame', (f: (now?: number) => void) => { frames.push(f); return frames.length; }); });
 
   it('go into the conversation at once but render once per frame; anything else renders at once and takes them along', () => {
     emit(sev({ type: 'message_start', message: { id: 'm1', model: 'deepseek-v4.1-flash' } }));
@@ -85,6 +112,87 @@ describe('streamed deltas', () => {
     expect(v1).toBeGreaterThan(v0 + 1);
     frames.splice(0).forEach((f) => f());
     expect(useStore.getState().open.s1.version).toBe(v1);
+  });
+
+  it('coalesces 120 Hz paints without losing tokens or delaying state changes', () => {
+    emit(sev({ type: 'message_start', message: { id: 'm1', model: 'deepseek-v4.1-flash' } }));
+    emit(sev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }));
+    const write = () => emit(sev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x' } }));
+    const paint = (t: number) => frames.splice(0).forEach((f) => f(t));
+    const current = () => useStore.getState().open.s1;
+    const initial = current().version;
+    write();
+    paint(1000);
+    expect(current().version).toBe(initial + 1);
+    for (const t of [1008, 1016, 1025]) {
+      write();
+      paint(t);
+      expect(frames).toHaveLength(1);
+    }
+    expect(current().version).toBe(initial + 1);
+    expect((current().conv.items.at(-1) as any).blocks[0].text).toBe('xxxx');
+    paint(1033);
+    expect(current().version).toBe(initial + 2);
+    expect(frames).toHaveLength(0);
+    write();
+    paint(1041);
+    emit({ kind: 'session.state', sessionId: 's1', state: 'running' });
+    expect(current().version).toBe(initial + 3);
+    paint(1050);
+    expect(frames).toHaveLength(0);
+    expect(current().version).toBe(initial + 3);
+  });
+
+  it('keeps parallel text in memory and refreshes a visible second pane on its next frame', () => {
+    const { activeId, layout } = useStore.getState();
+    const current = () => useStore.getState().open.s1;
+    const paint = (t: number) => {
+      emit(sev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x' } }));
+      frames.splice(0).forEach(f => f(t));
+    };
+    try {
+      useStore.setState({ activeId: 'elsewhere' });
+      emit(sev({ type: 'message_start', message: { id: 'm1', model: 'gpt' } }));
+      emit(sev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }));
+      paint(2000);
+      const first = current().version;
+      paint(2040);
+      expect(current().version).toBe(first);
+      const split = structuredClone(layout);
+      const g = split.groups.find(item => item.id === split.activeGroupId)!;
+      g.panes.extra = { ...g.panes[g.focusedPaneId], id: 'extra', activeTileId: 'two', tiles: [
+        { id: 'two', kind: 'chat', sessionId: 's1', view: 'chat', wb: 'live' },
+      ] };
+      g.root = { type: 'split', id: 'pair', dir: 'row', ratio: 0.5, a: g.root, b: { type: 'leaf', paneId: 'extra' } };
+      useStore.setState({ layout: split });
+      paint(2080);
+      expect(current().version).toBe(first + 1);
+      expect((current().conv.items.at(-1) as any).blocks[0].text).toBe('xxx');
+    } finally {
+      useStore.setState({ activeId, layout });
+    }
+  });
+
+  it('leaves a paint for typing while keeping text and stop events up to date', async () => {
+    const { noteComposerInput } = await import('./index');
+    const current = () => useStore.getState().open.s1;
+    const delta = () => emit(sev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x' } }));
+    const paint = (t: number) => frames.splice(0).forEach(f => f(t));
+    emit(sev({ type: 'message_start', message: { id: 'm1', model: 'gpt' } }));
+    emit(sev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }));
+    delta(); paint(3000);
+    const start = current().version;
+    delta(); noteComposerInput(3030); paint(3033);
+    expect(current().version).toBe(start);
+    expect((current().conv.items.at(-1) as any).blocks[0].text).toBe('xx');
+    noteComposerInput(3049); paint(3050);
+    expect(current().version).toBe(start + 1);
+    delta(); noteComposerInput(3080); paint(3083);
+    emit({ kind: 'session.state', sessionId: 's1', state: 'idle' });
+    expect(current().state).toBe('idle');
+    expect((current().conv.items.at(-1) as any).blocks[0].text).toBe('xxx');
+    paint(3100);
+    expect(frames).toHaveLength(0);
   });
 
   it('a conversation that is not open ignores them (as before)', () => {
@@ -342,6 +450,49 @@ describe('workbench chrome (redesign phase 1)', () => {
     fake.handlers.set('settings.get', () => ({ ...settings }));
   };
 
+  it('keeps the latest user toggle when an old metadata refresh races with it, then accepts outside changes', async () => {
+    const compact = 'ui.taskBeacon.compact';
+    meta({ 'ui.workbench': true });
+    let finish!: (settings: object) => void;
+    fake.handlers.set('settings.get', () => new Promise<object>(r => { finish = r; }));
+    const st = useStore.getState();
+    const stale = st.loadMeta();
+    await st.setSetting(compact, true);
+    finish({ 'ui.workbench': true, [compact]: false, other: 'keep me' });
+    await stale;
+    expect(useStore.getState().settings).toMatchObject({ [compact]: true, other: 'keep me' });
+
+    let saved!: () => void;
+    fake.handlers.set('settings.set', () => new Promise<void>(r => { saved = r; }));
+    const write = st.setSetting(compact, false);
+    meta({ 'ui.workbench': true, [compact]: true });
+    await st.loadMeta();
+    expect(useStore.getState().settings[compact]).toBe(false);
+    saved();
+    await write;
+    await st.loadMeta();
+    expect(useStore.getState().settings[compact]).toBe(true);
+  });
+
+  it('ignores stale metadata and provider responses that finish after the newer refresh', async () => {
+    const st = useStore.getState();
+    let finishMeta!: (s: object) => void;
+    let finishProviders!: (p: unknown[]) => void;
+    meta({});
+    fake.handlers.set('settings.get', () => new Promise<object>(r => { finishMeta = r; }));
+    fake.handlers.set('providers.list', () => new Promise<unknown[]>(r => { finishProviders = r; }));
+    const stale = Promise.all([st.loadMeta(), st.loadProviders()]);
+    meta({ 'ui.workbench': true, defaultProviderId: 'new' });
+    fake.handlers.set('providers.list', () => [{ id: 'new' }]);
+    await Promise.all([st.loadMeta(), st.loadProviders()]);
+    finishMeta({ 'ui.workbench': true, defaultProviderId: 'old' });
+    finishProviders([]);
+    await stale;
+    expect(useStore.getState().settings.defaultProviderId).toBe('new');
+    expect(useStore.getState().providers.map(p => p.id)).toEqual(['new']);
+    useStore.setState({ providers: [] });
+  });
+
   it('first load decides ui.workbench once (a fresh window without a saved layout: off)', async () => {
     meta({});
     await useStore.getState().loadMeta();
@@ -520,6 +671,20 @@ describe('an open session remembers the worktree it was started in (re-review 3 
 });
 
 describe('isLastPrompt (重跑 the last one asks again in place; an earlier one forks)', () => {
+  it('shares one reverse scan across toolbars and invalidates on a new open session snapshot', async () => {
+    const { latestPrompt } = await import('./index');
+    const o = useStore.getState().open.s1;
+    let reads = 0;
+    const items = o.conv.items;
+    items.push({ kind: 'user', get id() { reads++; return 'u1'; } } as any, { kind: 'user', id: 'h', hidden: true } as any);
+    for (let i = 0; i < 80; i++) expect(latestPrompt(o)).toBe('u1');
+    expect(reads).toBe(1);
+    items.push({ kind: 'user', id: 'u2' } as any);
+    expect(latestPrompt({ ...o, version: o.version + 1 })).toBe('u2');
+    items.length = 0;
+    expect(latestPrompt({ ...o, version: o.version + 2 })).toBeNull();
+    expect(latestPrompt(undefined)).toBeNull();
+  });
   it('no message typed after it; meta lines (a /model output) do not count', async () => {
     const { isLastPrompt } = await import('./index');
     const items = [{ kind: 'user', id: 'u1' }, { kind: 'assistant', id: 'a1' }, { kind: 'user', id: 'u2' }, { kind: 'result', id: 'r' }, { kind: 'user', id: 'm', meta: true }];

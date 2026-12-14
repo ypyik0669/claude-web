@@ -44,12 +44,13 @@ const COPY: Record<ConnectReason, { title: string; text: string }> = {
   send: { title: tr('先接一个模型'), text: tr('Claude 账号还没登录。接一个模型（中转站、DeepSeek、Kimi 等的 API Key）就能开始，接好后这条消息会直接发出去。') },
   new: { title: tr('先接一个模型'), text: tr('Claude 账号还没登录。接一个模型（中转站、DeepSeek、Kimi 等的 API Key）就能开始，接好后新对话就用它。') },
   session: { title: tr('换一个模型继续'), text: tr('这个对话用的是 Claude 账号，但它还没登录。接一个模型，这个对话就换过去并重试刚才那条消息。') },
-  settings: { title: tr('快速添加供应商'), text: tr('选来源、粘贴 Key：模型列表和接口格式自动读取，测试通过后保存。更多选项在「添加」里。') },
+  settings: { title: tr('快速添加供应商'), text: tr('粘贴地址和 Key，测试通过后保存。也可以在地址栏一次粘贴两行。') },
 };
 
 export function ConnectModelHost() {
   const req = useConnect((s) => s.req);
   const providers = useStore((s) => s.providers);
+  const hasGoogleClients = useStore((s) => s.agents.some((a) => a.kind === 'agy'));
   if (!req) return null;
   const close = (p: Provider | null) => {
     req.resolve(p);
@@ -70,12 +71,15 @@ export function ConnectModelHost() {
             {existing.map((p) => <button key={p.id} type="button" className="btn sm" data-qc="existing" onClick={() => close(p)}>{p.name}</button>)}
           </div>
         )}
-        <QuickConnect makeDefault={req.makeDefault} onDone={close} />
-        <div className="qc-foot">
-          {req.reason !== 'settings' && <button type="button" className="link" data-qc="login" onClick={() => { close(null); loginInTerminal(); }}>{tr('有 Claude Pro / Max 订阅？用 Claude 账号登录')}</button>}
+        <QuickConnect onCancel={req.reason === 'settings' ? () => close(null) : undefined} makeDefault={req.makeDefault} onDone={close} onGoogleLogin={hasGoogleClients ? (client) => {
+          close(null);
+          useStore.getState().openSettings({ section: 'agents', reveal: `agent.${client}` });
+        } : undefined} />
+        {req.reason !== 'settings' && <div className="qc-foot">
+          <button type="button" className="link" data-qc="login" onClick={() => { close(null); loginInTerminal(); }}>{tr('有 Claude Pro / Max 订阅？用 Claude 账号登录')}</button>
           <span className="grow" />
           <button type="button" className="btn ghost" onClick={() => close(null)}>{tr('取消')}</button>
-        </div>
+        </div>}
       </div>
     </div>
   );

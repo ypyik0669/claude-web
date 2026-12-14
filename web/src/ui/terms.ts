@@ -13,7 +13,7 @@ export const TERMS = {
   tile: tr('标签页'),
   pane: tr('分屏'),
   dock: tr('右侧面板'),
-  effort: tr('智能程度'),
+  effort: tr('Effort'),
   ultracode: tr('深度编排'),
   provider: tr('供应商'),
   engine: tr('运行内核'),
@@ -39,15 +39,18 @@ export const PERMISSION_MODES: Record<PermissionMode, ModeTerm> = {
 };
 export const PERMISSION_MODE_ORDER = Object.keys(PERMISSION_MODES) as PermissionMode[];
 /** Shift+Tab's next mode: round the safe ones (a dangerous mode is only ever picked from the menu). */
-export function nextPermissionMode(mode: PermissionMode): PermissionMode {
-  const safe = PERMISSION_MODE_ORDER.filter((m) => !PERMISSION_MODES[m].danger);
+export function nextPermissionMode(mode: PermissionMode, available?: readonly PermissionMode[]): PermissionMode {
+  const safe = PERMISSION_MODE_ORDER.filter((m) => !PERMISSION_MODES[m].danger && (!available || available.includes(m)));
   return safe[(safe.indexOf(mode) + 1) % safe.length] ?? 'default';
 }
 /** Short label per mode (chips, selects). */
 export const MODE_LABEL = Object.fromEntries(PERMISSION_MODE_ORDER.map((m) => [m, PERMISSION_MODES[m].label])) as Record<PermissionMode, string>;
 
-/** Effort levels as an intelligence scale. `ultra` exists only for Codex. */
-export const EFFORT_LABEL: Record<EffortLevel, string> = { low: tr('快'), medium: tr('均衡'), high: tr('深入'), xhigh: tr('更深'), max: tr('极限'), ultra: tr('超限') };
+/** Use the same model control names in both locales. Explanations stay localized. */
+export const EFFORT_LABEL: Record<EffortLevel, string> = {
+  low: tr('Low'), medium: tr('Medium'), high: tr('High'), xhigh: tr('XHigh'),
+  max: tr('Max'), ultra: tr('Ultra'), persistent: tr('Persistent'),
+};
 export const EFFORT_DESC: Record<EffortLevel, string> = {
   low: tr('最快，适合简单问答和小改动'),
   medium: tr('速度与质量兼顾'),
@@ -55,11 +58,12 @@ export const EFFORT_DESC: Record<EffortLevel, string> = {
   xhigh: tr('想得更久，适合难排查的问题'),
   max: tr('最长的思考，慢、费额度'),
   ultra: tr('最深推理，最慢'),
+  persistent: tr('持续工作并核验结果，可能消耗更多额度。可随时停止。'),
 };
 /** After the 智能程度 caption: the strength goes out as the model's own parameter, or through the prompt. */
 export const EFFORT_MODE_NOTE = { native: tr('（原生）'), prompt: tr('（通过提示词）') } as const;
 /** Tooltip of the prompt way. */
-export const EFFORT_PROMPT_TITLE = tr('这个模型没有思考强度参数，通过提示词告诉它想多深');
+export const EFFORT_PROMPT_TITLE = tr('这个模型通过提示词调整 {control}', { control: TERMS.effort });
 /** Label for an effort value; unknown / empty values fall back to the scale's name. */
 export function effortLabel(level: string | null | undefined): string {
   return level && level in EFFORT_LABEL ? EFFORT_LABEL[level as EffortLevel] : TERMS.effort;
@@ -73,11 +77,11 @@ export function effortTitle(level: string | null | undefined, note?: string): st
 export const ULTRACODE = {
   label: TERMS.ultracode,
   desc: tr('大任务用：它先拆成几块，分给几个子代理同时做，进度在 自动化 › 运行中 看。小问题别开，更慢、更费额度'),
-  title: tr('{ultracode}（ultracode）：给大任务用。打开后说一件大一点的事（比如「把登录模块重构一下，顺便补测试」），它会先拆成几块，分给几个子代理同时做，最后汇总给你；进度在 自动化 › 运行中 看。想得最深，更慢、更费额度。对整个对话生效，再点一次关掉', { ultracode: TERMS.ultracode }),
-  /** said once when it is switched on: what to do next */
-  on: tr('{ultracode}已打开：说一件大一点的事，它会拆开分给几个子代理同时做，进度在 自动化 › 运行中 看', { ultracode: TERMS.ultracode }),
+  title: tr('{ultracode}（ultracode）适合大任务。主代理按需分工，也可以自己绘制分工图。进度见「自动化 › 运行中」。整个对话生效，可能更慢、更费额度。', { ultracode: TERMS.ultracode }),
+  /** Accessible description of the inline switch, removed as soon as the mode is switched off. */
+  on: tr('{ultracode}已打开。主代理会根据任务决定是否分工。', { ultracode: TERMS.ultracode }),
   /** the composer's placeholder while it is on */
-  placeholder: tr('说一件大一点的事，比如「把登录模块重构一下，顺便补测试」——它会分给几个子代理同时做'),
+  placeholder: tr('描述共同目标…'),
 } as const;
 
 /**
@@ -86,7 +90,7 @@ export const ULTRACODE = {
  */
 export const WORKBENCH_SETTING_PATH = tr('设置 → 通知与窗口');
 /** One-time toast for people who knew the old screen and land on the simplified one (ui.simplifiedNotice). */
-export const SIMPLIFIED_NOTICE = tr('界面已简化；需要分屏 / 标签 / 面板图标栏可在 {WORKBENCH_SETTING_PATH} 打开「{workbench}」', { WORKBENCH_SETTING_PATH, workbench: TERMS.workbench });
+export const SIMPLIFIED_NOTICE = tr('需要分屏和标签时，在{WORKBENCH_SETTING_PATH}开启「{workbench}」', { WORKBENCH_SETTING_PATH, workbench: TERMS.workbench });
 
 /** The connection to the server is down (the main area's banner, the account row). */
 export const DISCONNECTED = tr('连接断开，正在重连…');

@@ -9,6 +9,8 @@ export * from './federation/types.js';
 import type { PeerEvent, PeerRequest, SessionPeer } from './federation/types.js';
 import type { OrchestraEvent, OrchestraRequest } from './orchestra/types.js';
 export * from './orchestra/types.js';
+export { checkCommand } from './harness/presets.js';
+export { runSummary, mergeHostUpdate, type HostUpdate } from './orchestra/live.js';
 import type { BackgroundEvent, BackgroundRequest } from './background/types.js';
 import type { CharactersEvent, CharactersRequest } from './characters/core/types.js';
 export * from './background/types.js';
@@ -35,7 +37,8 @@ export interface MemoryItem {
   sourceSession?: string; sourceAgent?: string; pinned: boolean; hits: number; createdAt: number; updatedAt: number;
 }
 
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
 
 /** One entry of an agent's model picker. `value` is what gets sent back as the model id. */
 export interface ModelInfo {
@@ -222,7 +225,7 @@ export interface Provider {
    * Thinking-strength levels the model list declares (official DeepSeek: `effort.supported_levels` /
    * `default_level`), only the five we know, in order. Pulled with the list, replaced with it.
    */
-  modelEfforts?: Record<string, { levels: Exclude<EffortLevel, 'ultra'>[]; default?: Exclude<EffortLevel, 'ultra'> }>;
+  modelEfforts?: Record<string, { levels: Exclude<EffortLevel, 'ultra' | 'persistent'>[]; default?: Exclude<EffortLevel, 'ultra' | 'persistent'> }>;
   /**
    * learned: models whose native thinking-strength parameter this endpoint refused (the engine's `cw_capability`):
    * their next conversations get the strength through the prompt. 保存后重新检测 clears it.
@@ -249,6 +252,10 @@ export interface Provider {
   cacheShim?: boolean;
   /** openai: inside the shim, gpt-* chat/completions → /v1/responses (default on; false = keep chat/completions). */
   responsesApi?: boolean;
+  /** Responses is the only usable generation endpoint. Do not retry a failed call as Chat. */
+  responsesOnly?: boolean;
+  /** The tested Responses route returned SSE. Use streaming even for local, single-answer clients. */
+  responsesStream?: boolean;
   /** anthropic: 1-hour cache TTL — ENABLE_PROMPT_CACHING_1H for the official binary, ttl '1h' on gateway-translated requests. */
   cache1h?: boolean;
   /** openai: Anthropic-style cache_control markers on gateway-translated requests (Bailian explicit cache, OpenRouter anthropic/*). */
@@ -276,7 +283,7 @@ export interface ModelRefreshResult { id: string; name: string; ok: boolean; cou
 export interface CompactSource { value?: number; source: 'settings' | 'env' | 'none' }
 
 /** Multi-agent (phase 5): built-in kinds plus user-defined ACP agents (`acp:<id>`). */
-export type AgentKind = 'claude' | 'codex' | 'opencode' | 'gemini' | 'qwen' | 'kimi' | 'cursor' | 'dsh' | /** claude.ai data export (stage F4), read-only */ 'claudeai' | /** Antigravity's own files, read-only (library/antigravity-source.ts) */ 'antigravity' | `acp:${string}`;
+export type AgentKind = 'claude' | 'codex' | 'opencode' | 'agy' | 'gemini' | 'qwen' | 'kimi' | 'cursor' | 'dsh' | /** claude.ai data export (stage F4), read-only */ 'claudeai' | /** Antigravity's own files, read-only (library/antigravity-source.ts) */ 'antigravity' | `acp:${string}`;
 
 /**
  * Session library ids (shared by server/src/library/ids.ts and the web client): Claude keeps its bare
@@ -348,6 +355,8 @@ export interface WebSearchAnswer { engine: string; results: WebSearchResult[]; w
 /** A model as an agent reported it (Codex `model/list`). */
 export interface ReportedModel {
   value: string;
+  /** Codex model/list is authoritative, including an explicit empty list. */
+  supportedEffortLevels?: EffortLevel[];
   displayName: string;
   description?: string;
   isDefault?: boolean;
@@ -500,6 +509,8 @@ export interface PermissionRequestEvent {
   suggestions?: unknown[];
   blockedPath?: string;
   decisionReason?: string;
+  /** ACP accepts an option id or cancellation only. There is no free-text reason. */
+  acp?: { allowOnce: boolean };
 }
 
 export type PermissionResponse =
@@ -535,6 +546,8 @@ export interface SessionInfoSnapshot {
   model?: string;
   effort?: EffortLevel | null;
   permissionMode?: PermissionMode;
+  /** A runtime can expose a smaller set of permission modes for this account. */
+  permissionModes?: PermissionMode[];
   tools?: string[];
   slashCommands?: SlashCommandInfo[];
   skills?: string[];
@@ -783,12 +796,14 @@ export type ClientRequest =
   | { kind: 'mcp.health'; cwd?: string }
   | { kind: 'secrets.status' }
   | { kind: 'secrets.migrate' } // re-protect every provider key with the platform scheme
+  | { kind: 'ledger.activity' }
   | { kind: 'ledger.list'; days?: number; sessionId?: string }
   | { kind: 'ledger.export'; days?: number } // CSV path
   | { kind: 'schedules.history'; id?: string; limit?: number }
   | { kind: 'schedules.templates' }
   | { kind: 'agents.list'; refresh?: boolean }
   /** Codex's own ChatGPT sign-in, done by its app-server (agents/codex-login.ts) */
+  | { kind: 'agents.pi.status'; check?: boolean }
   | { kind: 'agents.codex.account' }
   | { kind: 'agents.codex.login.begin'; device?: boolean }
   | { kind: 'agents.codex.login.status'; id: string }
@@ -963,9 +978,15 @@ export type ClientRequest =
   /** goes away in T2 (server) / T12 (UI) of the chat-first redesign */
   | { kind: 'bots.generate'; text: string; cwd: string }
   /** answers the BotStatus, with its threadId */
-  | { kind: 'bots.start'; name: string; avatar?: string; templateId?: string; cwd: string }
+  | { kind: 'bots.start'; name: string; avatar?: string; templateId?: string; cwd: string; persona?: string }
+  | { kind: 'bots.rooms.list' }
+  | { kind: 'bots.rooms.get'; id: string }
+  | { kind: 'bots.rooms.save'; id?: string; draft: BotRoomDraft; expectedRevision?: number; forgetNotes?: string[] }
+  | { kind: 'bots.rooms.send'; id: string; message: BotRoomSend }
+  | { kind: 'bots.rooms.stop'; id: string }
+  | { kind: 'bots.rooms.delete'; id: string }
   /** answers { sessionId } */
-  | { kind: 'bots.thread.open'; id: string }
+  | { kind: 'bots.thread.open'; id: string; draftOnly?: boolean }
   | { kind: 'bots.thread.seen'; id: string }
   /** answers BotTimelineEntry[], oldest first */
   | { kind: 'bots.timeline.list'; id: string; before?: number; limit?: number }
@@ -1038,6 +1059,7 @@ export type ServerEvent =
   | CharactersEvent
   // ---- 值班 Bot ----
   | { kind: 'bots.changed'; bots: BotStatus[] }
+  | { kind: 'bots.room'; id: string; room: BotRoomSummary | null; added?: BotRoomMessage[] }
   | { kind: 'bots.run'; run: BotRun }
   | { kind: 'bots.inbox'; item: InboxItem }
   | { kind: 'bots.timeline'; entry: BotTimelineEntry }
@@ -1082,7 +1104,10 @@ export interface McpHealth { name: string; status: 'connected' | 'failed' | 'nee
 export interface RegistryServer { name: string; description: string; repo?: string; install?: { transport: 'stdio' | 'http' | 'sse'; command?: string; args?: string[]; url?: string; env?: string[] }; kind: 'npm' | 'pypi' | 'remote' | 'other' }
 export interface SecretsStatus { scheme: 'dpapi' | 'keychain' | 'plain'; total: number; protected: number }
 /** One model call as seen from the runner (per `result` / assistant message). */
-export interface LedgerEntry { ts: number; sessionId: string; model: string; durationMs: number; apiMs?: number; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd: number; ok: boolean; error?: string; turns?: number; providerId?: string; kind?: 'gateway'; gateway?: GatewayLedgerInfo; /** cost not known (non-Claude model, gateway / shim call): costUsd is 0 but must not read as $0 */ costUnknown?: boolean }
+/** Local civil day number (UTC ordinal of the server's local calendar date). Input includes cache reads and writes. */
+export interface ActivityRow { day: number; sessionId: string; model: string; turns: number; input: number; read: number; output: number }
+export interface ActivitySnapshot { today: number; rows: ActivityRow[] }
+export interface LedgerEntry { ts: number; sessionId: string; model: string; durationMs: number; apiMs?: number; firstTokenMs?: number; elapsedMs?: number; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd: number; ok: boolean; error?: string; turns?: number; providerId?: string; kind?: 'gateway'; gateway?: GatewayLedgerInfo; /** cost not known (non-Claude model, gateway / shim call): costUsd is 0 but must not read as $0 */ costUnknown?: boolean }
 export interface ScheduleRun { id: string; scheduleId: string; at: number; sessionId?: string; ok: boolean; durationMs?: number; summary?: string; error?: string; /** run for a time missed while the app was closed / asleep */ catchUp?: boolean }
 
 // ---- 值班 Bot（spec 2026-10-30-duty-bots-design） ----
@@ -1110,12 +1135,14 @@ export interface Routine {
 }
 export interface BotBudget { dailyUsd?: number; weeklyUsd?: number; explorePct?: number }
 /** A bot conversation's role: its own conversation, a routine run, or generator / kickoff work */
-export type BotRole = 'thread' | 'run' | 'internal';
+export type BotRole = 'thread' | 'run' | 'internal' | 'room';
 export interface Bot {
   /** avatar format: `shape:<0-11>|color:<0-9>|seed:<n>` (a generated SVG); `char:<id>` is reserved for batch B (a cafe character) */
   id: string; name: string; avatar?: string; charter: BotCharter;
   /** 职位: one line under the name */
   title?: string;
+  /** User-defined personality, distinct from its job or the permission policy. */
+  persona?: string;
   /** server-owned: the bot's own conversation */
   threadId?: string;
   notify?: boolean; pinned?: boolean; hidden?: boolean; cwd: string; tier: BotTier; providerId?: string; model?: string;
@@ -1126,6 +1153,8 @@ export interface Bot {
 export type RunTrigger = 'cron' | 'manual' | 'dispatch' | 'resume';
 export interface BotRun {
   id: string; botId: string; routineId: string; at: number; trigger: RunTrigger;
+  /** Team discussion turns share the scheduled-work budget but never dispatch reports or retry as routines. */
+  roomId?: string;
   skipped?: boolean; sessionId?: string; ok?: boolean; endedAt?: number; durationMs?: number;
   costUsd?: number; toolCalls?: number; usedScript?: boolean;
   /** costUsd is an estimate: the model had no known price, its tokens were counted at a Sonnet-class price */
@@ -1156,8 +1185,8 @@ export interface InboxItem {
   done?: { at: number; answer: InboxAnswer['answer']; note?: string };
 }
 export interface InboxAnswer { id: string; answer: 'approve' | 'approve_scope' | 'reject' | 'archive' | 'send' | 'adopt'; scope?: PolicyScope }
-export interface BotLoad { running: number; queued: number; todayUsd: number; weekEstimateUsd: number; concurrency: number }
-export interface BotStatus extends Bot { state: 'idle' | 'running' | 'queued' | 'paused' | 'attention'; todayUsd: number; weekUsd: number; pendingInbox: number; trust: Record<string, { approvals: number; lastAt: number }>;
+export interface BotLoad { running: number; queued: number; todayUsd: number; todayEstimated?: boolean; weekEstimateUsd: number; concurrency: number }
+export interface BotStatus extends Bot { state: 'idle' | 'running' | 'queued' | 'paused' | 'attention'; todayUsd: number; weekUsd: number; todayEstimated?: boolean; weekEstimated?: boolean; pendingInbox: number; trust: Record<string, { approvals: number; lastAt: number }>;
   /** the last line of its own conversation */
   lastLine?: { text: string; at: number };
   /** entries in its conversation / timeline the user has not seen */
@@ -1166,8 +1195,45 @@ export interface BotStatus extends Bot { state: 'idle' | 'running' | 'queued' | 
   activity?: string;
   error?: { reason: string; next?: string };
   /** what its own conversation has cost */
-  threadUsd?: number;
+  threadUsd?: number; threadEstimated?: boolean;
 }
+export { roomChanges } from './bots/room-evidence.js';
+export type BotRoomMode = 'relay' | 'roundtable' | 'direct';
+export interface BotRoomDraft {
+  name: string; members: string[]; lead: string; brief?: string;
+  /** Defaults to enabled. Omitted edits preserve the room's setting. */
+  notesEnabled?: boolean;
+  /** Opt-in tool-free API discussion. Never fall back to a CLI/account login. */
+  apiOnly?: boolean;
+}
+export interface BotRoomSend {
+  text: string; mode: BotRoomMode;
+  /** A single earlier public message in this room. Never accept a client-provided author or quote body. */
+  replyTo?: string;
+  /** Resolved IDs from the person's mention chips, never names inferred from a quoted transcript. */
+  to: string[];
+}
+export interface BotRoomMessage {
+  id: string; round: string; at: number; kind: 'user' | 'reply' | 'summary' | 'notice' | 'error';
+  text: string; from?: string; name?: string; to?: string[]; mode?: BotRoomMode; replyTo?: string[];
+  /** Verbatim echo on a closing turn. Keep its usage and provenance, but do not present it as a decision. */
+  repeatOf?: string;
+  /** Public usage only. Never include provider secrets, native sessions or personal working notes. */
+  usage?: { model?: string; durationMs: number; costUsd?: number; costEstimated?: boolean; tokens?: number;
+    /** Total input includes cache reads and writes. An absent counter is unknown, never a miss. */
+    inputTokens?: number; cacheRead?: number; cacheWrite?: number };
+  /** A link may have been declined by the per-round budget or a member's pause. */
+  skipped?: boolean;
+}
+export interface BotRoomSummary extends BotRoomDraft {
+  /** Member IDs only. Individual notes do not belong in a snapshot or a push. */
+  noteOwners?: string[];
+  id: string; updatedAt: number; revision: number; last?: string;
+  active?: { round: string; mode: BotRoomMode; speaking: string[]; waiting: string[]; count: number; limit: number; stopping?: boolean };
+  interrupted?: boolean;
+}
+export interface BotRoom extends BotRoomSummary { messages: BotRoomMessage[] }
+
 export type BotTimelineKind = 'system' | 'run' | 'approval' | 'draft' | 'proposal';
 export interface BotTimelineEntry {
   id: string; botId: string; at: number; kind: BotTimelineKind;
@@ -1183,6 +1249,11 @@ export interface BotDraft { bot: Omit<Bot, 'id' | 'createdAt' | 'updatedAt'> }
 export type BotGenerated = BotDraft['bot'] & { clamped?: string[] };
 
 export type WireDown = { type: 'reply'; reply: ReplyEnvelope } | { type: 'event'; event: ServerEvent };
+/** Only on display-v1 sockets that requested frames. Peers, tunnels and raw SDK clients use WireDown unchanged. */
+export interface DisplayFrame {
+  type: 'display';
+  events: Extract<ServerEvent, { kind: 'session.event' }>[];
+}
 export type WireUp = { type: 'request'; request: RequestEnvelope };
 
 // ---------- model gateway (sub-project 4) ----------

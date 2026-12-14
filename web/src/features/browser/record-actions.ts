@@ -4,8 +4,9 @@
 import { useStore } from '@/store';
 import { desktop } from '@/desktop';
 import { uploadAttachment } from '@/model/attachments';
-import { onRecorded, recordingTarget, startRecording, stopRecording } from '@/features/recording/recorder';
+import { onRecorded, recordingTarget, startCapture, stopRecording } from '@/features/recording/recorder';
 import { agentTab, guestOf } from './state';
+import { pauseSleepWhile } from './tab-sleep';
 
 export const RECORD_KEY = 'browser.recordActions';
 const PREFIX = 'browser:';
@@ -19,12 +20,13 @@ export async function maybeRecordActions(sid: string): Promise<void> {
   let wc: number;
   try { wc = el.getWebContentsId(); } catch { return; /* not attached yet */ }
   const pick = { kind: 'guest' as const, webContentsId: wc };
-  if (!(await desktop.chooseCapture(pick).catch(() => false))) return;
-  await startRecording(PREFIX + sid, pick, { countdown: false });
+  await startCapture(PREFIX + sid, pick, 'video', false);
 }
 
 /** Installed with the browser host: stop at the end of the turn, keep the video. */
 export function installRecordActions(): () => void {
+  // a page being recorded must keep its page: no tab is put to sleep while any recording runs (tab-sleep.ts)
+  const offPause = pauseSleepWhile(() => !!recordingTarget());
   const offStore = useStore.subscribe((s) => {
     const target = recordingTarget();
     if (!target?.startsWith(PREFIX)) return;
@@ -43,5 +45,5 @@ export function installRecordActions(): () => void {
       } catch (e: any) { st.toast(String(e?.message ?? e)); }
     })();
   });
-  return () => { offStore(); offRec(); };
+  return () => { offStore(); offRec(); offPause(); };
 }

@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { GitService } from '../git/service.js';
+import { OrchestraService, type OrchDeps } from './service.js';
+import type { OrchRun } from './types.js';
 import { canonicalPath, gitAdapter } from './git.js';
 
 let tmp: string;
@@ -50,6 +52,57 @@ afterEach(() => { try { fs.rmSync(tmp, { recursive: true, force: true, maxRetrie
 
 // real git processes: slow on Windows under a parallel test run
 const SLOW = { timeout: 60_000 };
+
+describe('restored compare on a real repository', SLOW, () => {
+  it.each(['same', 'edited', 'switched', 'base moved', 'committed'])('merges only an unchanged reviewed revision (%s)', async (scenario) => {
+    const dir = path.join(tmp, 'runs');
+    fs.mkdirSync(dir);
+    const wt = path.join(tmp, 'branch');
+    const branch = 'cw/check/claude';
+    const baseHead = await g.head(repo);
+    await g.worktreeAdd(repo, wt, branch, 'main');
+    write(path.join(wt, 'answer.md'), 'accepted\n');
+    await g.commitAll(wt, 'proposal');
+    const head = await g.head(wt);
+    const run: OrchRun = {
+      id: 'check', workflowId: 'w', name: 'review', input: '', cwd: repo, startedAt: Date.now(),
+      state: 'waiting', baseBranch: 'main',
+      workflow: [{ id: 'pick', title: 'review', agents: ['claude', 'codex'], kind: 'compare', dependsOn: [], prompt: 'x' }],
+      nodes: { pick: { state: 'waiting', sessionIds: [], baseHead, candidates: [
+        { agent: 'claude', state: 'done', worktree: { agent: 'claude', path: wt, branch }, head, output: 'ready' },
+        { agent: 'codex', state: 'failed' },
+      ] } },
+    };
+    write(path.join(dir, 'check.json'), JSON.stringify(run));
+    let opened = 0;
+    const service = new OrchestraService({
+      dir, git: g, maxParallel: () => 1, sessionState: () => undefined, open() { opened++; throw new Error('unexpected agent'); },
+    } as unknown as OrchDeps);
+    if (scenario === 'edited' || scenario === 'committed') write(path.join(wt, 'answer.md'), 'manual edit\n');
+    if (scenario === 'committed') await g.commitAll(wt, 'extra');
+    if (scenario === 'switched') git(wt, 'checkout', '-q', '-b', 'different');
+    if (scenario === 'base moved') { write(path.join(repo, 'note.md'), 'new\n'); await g.commitAll(repo, 'base moved'); }
+    const before = await g.head(repo);
+    const candidate = await g.head(wt);
+    await service.init();
+    const final = await service.pick('check', 'pick', 'claude');
+    await service.shutdown();
+    expect(opened).toBe(0);
+    if (scenario === 'same') {
+      expect(final.state).toBe('done');
+      expect(git(repo, 'rev-parse', 'HEAD^2')).toBe(head);
+      expect(fs.readFileSync(path.join(repo, 'answer.md'), 'utf8')).toBe('accepted\n');
+    } else {
+      expect(final.nodes.pick.state).toBe('waiting');
+      expect(final.nodes.pick.error).toContain('已保留');
+      expect(await g.head(repo)).toBe(before);
+      expect(await g.head(wt)).toBe(candidate);
+      expect(git(wt, 'diff', '--cached', '--name-only')).toBe('');
+      expect(exists(path.join(repo, 'answer.md'))).toBe(false);
+      if (scenario === 'edited') expect(fs.readFileSync(path.join(wt, 'answer.md'), 'utf8')).toBe('manual edit\n');
+    }
+  });
+});
 
 describe('merge preflight (C1)', SLOW, () => {
   it("refuses while the user has their own merge in progress — and leaves that merge alone", async () => {

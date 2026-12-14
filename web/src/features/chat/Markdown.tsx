@@ -6,13 +6,18 @@ import { useStore } from '@/store';
 import { usePaneCtx } from '@/store/paneContext';
 import { followLink, routeLink } from './link-route';
 import { arrive, rehypeStreamFade, settledCuts, type FadeState } from './stream-fade';
+import { packBlanks, restoreCodeBlanks, type PackedMarkdown } from './markdown-blanks';
 import { reducedMotion } from './Fold';
 import { localImagePath } from './local-image';
 import { fileUrl } from '@/features/editor/preview';
 
 export { DiffView } from './DiffView';
 
-const MATH_RE = /\$\$[\s\S]+?\$\$|\\\(|\\\[|^\s*\$[^$\n]+\$\s*$/m;
+// `[ \t]*`, not `\s*`: with the `m` flag `^\s*` ran over every following newline from every line start, quadratic in a
+// run of blank lines — a proxied model's reply of 2 million "\n" (2026-12-07) hung the renderer at 100% CPU for good
+export const MATH_RE = /\$\$[\s\S]+?\$\$|\\\(|\\\[|^[ \t]*\$[^$\n]+\$[ \t]*$/m;
+
+export { squeezeBlankRuns } from './markdown-blanks';
 type MathPlugins = { remark: any; rehype: any } | null;
 let mathCache: MathPlugins = null;
 let mathPromise: Promise<MathPlugins> | null = null;
@@ -22,6 +27,7 @@ function loadMath(): Promise<MathPlugins> {
   return mathPromise;
 }
 
+const StreamingCtx = createContext(false);
 /** Only the conversation's own view provides this; a code block elsewhere gets no 运行 button. */
 const CodeRunCtx = createContext<CodeRunContext | undefined>(undefined);
 
@@ -59,7 +65,7 @@ const components: Components = {
     const lang = /language-([\w+-]+)/.exec(props.className ?? '')?.[1];
     const code = typeof props.children === 'string' ? props.children : Array.isArray(props.children) ? props.children.join('') : '';
     const run = useContext(CodeRunCtx);
-    return <CodeBlock code={code} lang={lang} streaming={(props as any)['data-streaming']} maxLines={400} run={run} />;
+    return <CodeBlock code={code} lang={lang} streaming={useContext(StreamingCtx)} maxLines={400} run={run} />;
   },
   code({ className, children, ...rest }: ComponentProps<'code'>) {
     return <code className={className} {...rest}>{children}</code>;
@@ -89,20 +95,23 @@ const components: Components = {
  * whole. While a long one streams, the blocks that stopped changing are parsed once each (memo) and only the last
  * one again per frame: a long thinking parsed whole for every frame was most of a frame (2026-10-19, DeepSeek).
  */
-export const Markdown = memo(function Markdown({ text, streaming, run }: { text: string; streaming?: boolean; run?: CodeRunContext }) {
-  const cuts = streaming && text.length > 2000 ? settledCuts(text) : [];
+export const Markdown = memo(function Markdown({ text: raw, streaming, run }: { text: string; streaming?: boolean; run?: CodeRunContext }) {
+  const packed = useMemo(() => packBlanks(raw), [raw]);
+  const { text, gaps } = packed;
+  // Restoring code uses offsets in the whole compact source.
+  const cuts = streaming && !gaps.length && text.length > 2000 ? settledCuts(text) : [];
   return (
     <div className="md" data-streaming={streaming || undefined}>
       <CodeRunCtx.Provider value={run}>
         {cuts.length
           ? [0, ...cuts].map((at, i) => <MarkdownBody key={i} text={text.slice(at, cuts[i] ?? text.length)} streaming={i === cuts.length} />)
-          : <MarkdownBody text={text} streaming={streaming} />}
+          : <MarkdownBody text={text} streaming={streaming} packed={gaps.length ? packed : undefined} />}
       </CodeRunCtx.Provider>
     </div>
   );
 });
 
-const MarkdownBody = memo(function MarkdownBody({ text, streaming }: { text: string; streaming?: boolean }) {
+const MarkdownBody = memo(function MarkdownBody({ text, streaming, packed }: { text: string; streaming?: boolean; packed?: PackedMarkdown }) {
   const needMath = useMemo(() => MATH_RE.test(text), [text]);
   const [math, setMath] = useState<MathPlugins>(mathCache);
   useEffect(() => {
@@ -113,11 +122,17 @@ const MarkdownBody = memo(function MarkdownBody({ text, streaming }: { text: str
   const fade = useRef<FadeState | null>(null);
   const fades = !!streaming && !reducedMotion();
   fade.current = fades ? arrive(fade.current, text, performance.now()) : null;
-  const remark = useMemo(() => (needMath && math ? [remarkGfm, [math.remark, { singleDollarTextMath: false }]] : [remarkGfm]), [needMath, math]);
+  const remark = useMemo(() => [
+    ...(packed ? [[restoreCodeBlanks, packed]] : []),
+    remarkGfm,
+    ...(needMath && math ? [[math.remark, { singleDollarTextMath: false }]] : []),
+  ], [packed, needMath, math]);
   const rehype = useMemo(() => [...(needMath && math ? [[math.rehype, { throwOnError: false, strict: false }]] : []), ...(fades ? [[rehypeStreamFade, fade]] : [])], [needMath, math, fades]);
   return (
-    <ReactMarkdown remarkPlugins={remark as any} rehypePlugins={rehype as any} components={components} urlTransform={urlTransform}>
-      {text}
-    </ReactMarkdown>
+    <StreamingCtx.Provider value={!!streaming}>
+      <ReactMarkdown remarkPlugins={remark as any} rehypePlugins={rehype as any} components={components} urlTransform={urlTransform}>
+        {text}
+      </ReactMarkdown>
+    </StreamingCtx.Provider>
   );
 });

@@ -159,7 +159,9 @@ try {
   await A.req({ kind: 'session.send', params: { sessionId: psid, text: 'please use a tool' } });
   const perm = await A.waitEvent((e) => e.kind === 'permission.request' && e.request.sessionId === psid, 60000).catch(() => null);
   check('A: the remote permission request arrives prefixed', !!perm && perm.request.requestId.startsWith(`peer_${peerId}~`), perm?.request.requestId);
-  const onB = B.events.find((e) => e.kind === 'permission.request' && e.request.sessionId === sidB);
+  // These arrive on independent sockets. A may observe the forwarded event before
+  // B's renderer has received its own copy, even though B sent both.
+  const onB = await B.waitEvent((e) => e.kind === 'permission.request' && e.request.sessionId === sidB, 5000).catch(() => null);
   check('B: the same request exists un-prefixed on B', !!onB && `peer_${peerId}~${onB.request.requestId}` === perm?.request.requestId);
   if (perm) await A.req({ kind: 'permission.respond', requestId: perm.request.requestId, response: { behavior: 'allow' } });
   const resolved = await A.waitEvent((e) => e.kind === 'permission.resolved' && e.requestId === perm?.request.requestId, 30000).catch(() => null);

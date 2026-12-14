@@ -145,3 +145,25 @@
 .fold-sec[open] > summary .fold-chev { transform: rotate(90deg); }
 .fold-sec > summary .cnt { color: var(--fg-3); font-size: 12px; flex-shrink: 0; }
 .fold-sec[open] > summary { margin-bottom: 4px; }
+
+/* The source stays identifiable, even when a long profile name would otherwise hide the model. */
+.mm-anchor:not(.sub-anchor) .mm-chip-label { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.mm-name, .mm-source { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mm-name { font-weight: 560; }
+.mm-source { flex-shrink: 2; max-width: 42%; color: var(--ink-3); font-size: var(--fs-meta); }
+.mm-glyph { display: inline-flex; align-items: center; flex: none; color: var(--ink-2); }
+.mm-glyph[data-agent="claude"] { color: var(--accent-text); }
+.mm-glyph:is([data-agent="agy"], [data-agent="gemini"]) { color: var(--blue); }
+.mm-row.active .mm-check { color: var(--accent-text); }
+.menu.mm.fixed .mm-head .t, .menu.mm.fixed .mm-hint { overflow: hidden; text-overflow: ellipsis; }
+.menu.mm.fixed .mm-hint { max-width: 46%; min-width: 0; }
+.menu.mm.fixed .mm-list { scroll-padding-block: 4px; }
+.menu.mm.fixed .mm-foot { flex-wrap: wrap; gap: 2px; }
+.menu.mm.fixed .mm-foot button { padding-inline: 6px; gap: 5px; }
+/* Four actions fit on a single desktop row. The phone sheet has room for all four labels. */
+.menu.mm.fixed .mm-foot.with-agents button:first-child { min-width: 30px; justify-content: center; }
+.menu.mm.fixed .mm-foot.with-agents .mm-refresh-text { display: none; }
+.menu.mm.fixed .mm-foot .grow { min-width: 0; }
+@container compose (max-width: 540px) {
+  .mm-anchor .mm-glyph { display: none; }
+}

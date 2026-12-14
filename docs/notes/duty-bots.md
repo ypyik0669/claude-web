@@ -1,5 +1,7 @@
 # 值班 Bot（2026-10-30）
 
+2026-12-12 更新见[独立性格、群聊协作和发言预算](studio-and-teams.md#让-bot-互相协作)。
+
 spec：`docs/superpowers/specs/2026-10-30-duty-bots-design.md`；一期的计划和各任务记录在 `.superpowers/sdd/2026-10-30-duty-bots-phase1/`。Bot = 住在电脑里、按例行（Routine）定时干活的 Claude 对话，动作过一道策略闸，要人拍板的事进收件箱。
 
 - **目录**：`<CLAUDE_WEB_DIR>/bots/`。每个 Bot 一个目录 `<id>/`：`bot.json`（章程、例行、策略、预算、输出）、`runs/index.jsonl`（每次运行一行，同 id 再追加一行、读时取最后一行）、`runs/<runId>.audit.jsonl`（这次运行每个工具调用的判定：级别、依据、规则、结果）、`state/<routineId>.json`（预检指纹、上次结论、检查点）、`state/<routineId>.checkpoint.md`（长任务的进度，Bot 自己写）、`trust.json`（批准次数）。根上：`inbox.json`、`scheduler.lock`(+`.take`)、`stop.request.json`、`held.json`（勿扰时段攒下的 IM 推送）。服务端代码 `server/src/bots/`，前端 `web/src/features/bots/`。

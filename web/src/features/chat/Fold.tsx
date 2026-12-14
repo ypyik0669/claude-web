@@ -53,12 +53,12 @@ export function useFold<T extends HTMLElement = HTMLDivElement>(open: boolean, a
  * A region that opens and shuts with its height animated. Its content is mounted when it opens and unmounted once it
  * has closed — a closed one costs nothing, and what was inside starts fresh the next time.
  */
-export function Fold({ open, animate = true, className, children }: { open: boolean; animate?: boolean; className?: string; children: ReactNode }) {
+export function Fold({ open, animate = true, className, children }: { open: boolean; animate?: boolean; className?: string; children: ReactNode | (() => ReactNode) }) {
   const { phase, ref } = useFold(open, animate);
   if (!foldShown(phase)) return null;
   return (
     <div ref={ref} className={clsx('fold-box', foldClass(phase), className)}>
-      <div className="fold-in">{children}</div>
+      <div className="fold-in">{typeof children === 'function' ? children() : children}</div>
     </div>
   );
 }

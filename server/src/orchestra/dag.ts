@@ -1,6 +1,7 @@
 // Pure workflow logic: validation, layering, prompt templates, judge verdicts. No I/O — unit tested.
 import type { AgentKind } from '../protocol.js';
 import type { NodeRun, OrchNode } from './types.js';
+import { briefOutputs, type BriefReceipt } from './brief.js';
 import { tr } from '../i18n/index.js';
 
 /** Upstream outputs longer than this are cut and followed by a `<session-ref>` (expanded into a briefing). */
@@ -113,7 +114,17 @@ export interface PromptContext { input: string; nodes: Record<string, Pick<Parti
  * An output over OUTPUT_LIMIT is cut and followed by a `<session-ref>` to the node's last session, which
  * the send path expands into a briefing (`expandSessionRefs`) — the full text never has to be inlined.
  */
-export function renderPrompt(tpl: string, ctx: PromptContext): string {
+export function renderPrompt(tpl: string, ctx: PromptContext, compact?: (summary:BriefReceipt)=>void): string {
+  let briefs: Map<string,string> | undefined;
+  if (compact) {
+    const outputs=new Map<string,string>();
+    for (const [,id] of tpl.matchAll(/\{\{\s*nodes\.([A-Za-z0-9_-]+)\.output\s*\}\}/g)) {
+      if (Object.hasOwn(ctx.nodes,id) && typeof ctx.nodes[id].output==='string') outputs.set(id,ctx.nodes[id].output!);
+    }
+    const {bodies,receipt}=briefOutputs(outputs, ctx.input+'\n'+tpl);
+    briefs=bodies;
+    if (receipt.sources) compact(receipt);
+  }
   return tpl.replace(/\{\{\s*(input|nodes\.([A-Za-z0-9_-]+)\.(output|approval))\s*\}\}/g, (_m, all: string, id?: string, field?: string) => {
     if (all === 'input') return defuseRefs(ctx.input ?? '');
     const n = id ? ctx.nodes[id] : undefined;
@@ -123,6 +134,7 @@ export function renderPrompt(tpl: string, ctx: PromptContext): string {
       const verdict = n.approval.decision === 'approve' ? tr('通过') : tr('驳回');
       return n.approval.comment ? `${verdict}：${defuseRefs(n.approval.comment)}` : verdict;
     }
+    if (id && briefs?.has(id)) return defuseRefs(briefs.get(id)!);
     const out = defuseRefs(n.output ?? '');
     if (out.length <= OUTPUT_LIMIT) return out;
     const sid = n.sessionIds?.[n.sessionIds.length - 1];
@@ -147,7 +159,7 @@ export function agentSlug(a: string): string {
 }
 
 /** The ids of every node downstream of `id` (transitively). */
-export function downstreamOf(nodes: OrchNode[], id: string): Set<string> {
+export function downstreamOf(nodes: Pick<OrchNode,'id'|'dependsOn'>[], id: string): Set<string> {
   const out = new Set<string>();
   const walk = (x: string) => { for (const n of nodes) if (n.dependsOn.includes(x) && !out.has(n.id)) { out.add(n.id); walk(n.id); } };
   walk(id);

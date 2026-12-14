@@ -3,13 +3,14 @@ import { createPortal } from 'react-dom';
 import type { AgentKind, EffortLevel } from '@shared';
 import { useStore } from '@/store';
 import { ago, clsx } from '@/util';
-import { AGENT_ICONS, Icon } from '@/ui/icons';
-import { EFFORT_DESC, EFFORT_LABEL, TERMS, ULTRACODE } from '@/ui/terms';
+import { AGENT_ICONS, Icon, type IconName } from '@/ui/icons';
+import { TERMS } from '@/ui/terms';
+import { DepthScale, type Ladder } from './DepthScale';
 import { buildModelMenu, filterMenu, foldMenu, pushRecent, recentKey, type AgentSource, type ModelMenuItem, type ModelMenuSection } from './menu';
 import type { RelaySetup } from '../../../../server/src/models/relay-setup';
 import { refreshAllModels, useGatewayStatus, useRefreshRun } from './data';
 import { fmtWindow } from '@/features/info/info-model';
-import { placeMenu, samePlacement, withOrigin, type Placement } from './place';
+import { fitHorizontal, placeMenu, samePlacement, withOrigin, type Placement } from './place';
 import { MODEL_MENU_ID, PHONE_SHEET_ID, SUBAGENT_MENU_ID } from '@/features/composer/ids';
 import './models.css';
 import { ErrorBoundary } from '@/ui/ErrorBoundary';
@@ -18,6 +19,8 @@ import { imeComposing } from '@/ui/ime';
 import { useMenuMotion } from '@/ui/menu-motion';
 import { ActionSheet, useSheetMenu } from '@/ui/ActionSheet';
 import { tr } from '@/i18n';
+import { resumeDraft } from '@/features/composer/return-focus';
+import { displayModelId, splitChipLabel } from './presentation';
 import { Switch } from '@/ui/Switch';
 import { openCodexLogin } from '@/features/settings/CodexLoginDialog';
 
@@ -26,6 +29,8 @@ export function agoText(t: number): string {
   const a = ago(t);
   return /^\d+ (分钟|小时|天)$/.test(a) ? tr('{a}前', { a }) : a;
 }
+
+const agentIcon = (kind: string): IconName => AGENT_ICONS[kind] ?? (kind === 'agy' ? 'gemini' : 'agent');
 
 export interface ModelMenuProps {
   agent: AgentKind;
@@ -60,7 +65,7 @@ export interface ModelMenuProps {
    */
   subagentRow?: { label: string; onOpen: () => void };
   /** a row opening the 强度 chip's menu (phase 6 §4: the official menu has Effort › in it) */
-  effortRow?: { label: string; onOpen: () => void };
+  effortRow?: { label: string; onOpen: () => void; control?: EffortSeg };
   /**
    * A phone's 「模型 · 强度」 sheet (redesign 2026-11 #phone 输入框下面): the five levels right in it, between the models
    * and the subagents' row — on a phone the level rides on the model chip, there is no chip of its own to open.
@@ -70,12 +75,11 @@ export interface ModelMenuProps {
   fast?: { on: boolean; note?: string; onToggle: (on: boolean) => void };
 }
 
-export interface EffortSeg {
-  levels: EffortLevel[];
+export interface EffortSeg extends Ladder {
+  /** Plain model name, without the level appended to the phone chip. */
+  modelLabel?: string;
   /** null: 深度编排 is on (no level is the chosen one) or nothing picked */
   value: EffortLevel | null;
-  defaultLevel?: EffortLevel;
-  onChange: (l: EffortLevel) => void;
   ultracode?: { on: boolean; onChange: (on: boolean) => void; disabled?: boolean };
   disabled?: boolean;
 }
@@ -110,6 +114,15 @@ export function ModelMenu(p: ModelMenuProps) {
   const engine = useStore((s) => s.engine);
   const refresh = useRefreshRun();
   const [q, setQ] = useState('');
+  // A bottom-anchored max-content popover would move the search field under the pointer
+  // with every keystroke. Reserve exactly its open size until the query is cleared.
+  const searchSize = useRef<{ width: number; height: number } | null>(null);
+  const query = (value: string) => {
+    const el = box.current;
+    if (!q && value && el && !sheet) searchSize.current = { width: el.offsetWidth, height: el.offsetHeight };
+    if (!value) searchSize.current = null;
+    setQ(value);
+  };
   const [active, setActive] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -151,9 +164,9 @@ export function ModelMenu(p: ModelMenuProps) {
       return;
     }
     // layout numbers, not the bounding box: while it scales in, the box on screen is smaller than the menu
-    const left = el.offsetLeft, right = left + el.offsetWidth, vw = window.innerWidth;
+    const vw = window.innerWidth;
     const a = p.anchor?.current?.getBoundingClientRect();
-    const moved = left < 8 && pos.right !== undefined ? { ...pos, right: undefined, left: 8 } : right > vw - 8 && pos.left !== undefined ? { ...pos, left: undefined, right: 8 } : null;
+    const moved = fitHorizontal(pos, el.offsetWidth, vw);
     if (moved) setPos(a ? withOrigin(moved, a, vw) : moved);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pos]);
@@ -193,6 +206,7 @@ export function ModelMenu(p: ModelMenuProps) {
     if (!typed.current) { typed.current = true; return; }
     setActive(0);
     if (list.current) list.current.scrollTop = 0;
+    if (sheet && box.current) box.current.scrollTop = 0;
   }, [q]);
   useEffect(() => {
     if (!keyNav.current) return;
@@ -216,6 +230,7 @@ export function ModelMenu(p: ModelMenuProps) {
   const pick = async (it: ModelMenuItem) => {
     if (it.unavailable) return;
     p.onClose();
+    if (!sheet) resumeDraft(p.anchor?.current);
     // recorded only once the pick went through (a confirm dialog may still say no, a switch may fail)
     const done = await p.onPick(it);
     if (done === false || sub) return; // the subagents' model is not a recent pick of the main one
@@ -233,7 +248,12 @@ export function ModelMenu(p: ModelMenuProps) {
     else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((i) => (flat.length ? (i - 1 + flat.length) % flat.length : 0)); }
     // Enter picks only from the search box: on a focused star (or the footer buttons) it is that button's click
     else if (e.key === 'Enter' && e.target === input.current) { e.preventDefault(); const x = flat[active]; if (x) void pick(x.it); }
-    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); p.onClose(); }
+    else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      p.onClose();
+      if (!sheet) p.anchor?.current?.querySelector('button')?.focus({ preventScroll: true });
+    }
     // 1–9 with nothing typed yet: that row, like the official menu's numbers (a search starting with a digit is rare)
     else if (/^[1-9]$/.test(e.key) && !q && e.target === input.current && !e.altKey && !e.ctrlKey && !e.metaKey) { const x = flat[Number(e.key) - 1]; if (x) { e.preventDefault(); void pick(x.it); } }
   };
@@ -242,17 +262,17 @@ export function ModelMenu(p: ModelMenuProps) {
   const portal = !!p.anchor;
   if (portal && !pos && !sheet) return null; // measured in the layout effect before the first paint
   const body = (
-    <div ref={box} className={clsx('menu mm', portal ? 'fixed' : [p.placement === 'down' ? 'down' : 'up', p.align === 'left' ? 'left' : 'right'].join(' '))} style={pos ?? undefined} role="dialog" aria-label={sub ? tr('子代理用的模型') : tr('选择模型')} onKeyDown={onKey} {...motion}>
-      {sheet && !sub && p.effortSeg && <div className="mm-sheet-h">{tr('模型和思考强度')}</div>}
+    <div ref={box} className={clsx('menu mm', portal ? 'fixed' : [p.placement === 'down' ? 'down' : 'up', p.align === 'left' ? 'left' : 'right'].join(' '))} style={pos && !sheet ? { ...pos, ...searchSize.current } : undefined} role="dialog" aria-label={sub ? tr('子代理用的模型') : tr('选择模型')} onKeyDown={onKey} {...motion}>
+      {sheet && !sub && p.effortSeg && <div className="mm-sheet-h">{tr('模型和 {control}', { control: TERMS.effort })}</div>}
       <div className="mm-search">
         <Icon name="search" size={13} />
-        <input ref={input} value={q} onChange={(e) => setQ(e.target.value)} placeholder={tr('搜索模型或供应商…')} aria-label={tr('搜索模型')} role="combobox" aria-expanded aria-controls="mm-list" aria-activedescendant={flat[active] ? `mm-opt-${active}` : undefined} />
-        {q && <button className="icon-btn xs" aria-label={tr('清除')} onClick={() => { setQ(''); input.current?.focus(); }}><Icon name="close" size={11} /></button>}
+        <input ref={input} value={q} onChange={(e) => query(e.target.value)} placeholder={tr('搜索模型或供应商…')} aria-label={tr('搜索模型')} role="combobox" aria-expanded aria-controls="mm-list" aria-activedescendant={flat[active] ? `mm-opt-${active}` : undefined} />
+        {q && <button className="icon-btn xs" aria-label={tr('清除')} onClick={() => { query(''); input.current?.focus(); }}><Icon name="close" size={11} /></button>}
       </div>
       {p.lockProvider && p.lockNote && <div className="mm-note">{p.lockNote}</div>}
       <div ref={list} className="mm-list" id="mm-list" role="listbox">
         {p.subagent && !q && (
-          <div role="option" aria-selected={false} data-id={SUBAGENT_MENU_ID.same} className={clsx('mm-row', 'mm-same', p.subagent.same && 'cur')} onClick={() => { p.onClose(); p.subagent!.onSame(); }} title={p.subagent.sameTitle ?? tr('子代理和主对话用同一个模型（Claude Code 的默认做法）')}>
+          <div role="option" aria-selected={false} data-id={SUBAGENT_MENU_ID.same} className={clsx('mm-row', 'mm-same', p.subagent.same && 'cur')} onClick={() => { p.onClose(); if (!sheet) resumeDraft(p.anchor?.current); p.subagent!.onSame(); }} title={p.subagent.sameTitle ?? tr('子代理和主对话用同一个模型（Claude Code 的默认做法）')}>
             <span className="mm-check">{p.subagent.same && <Icon name="check" size={12} />}</span>
             <span className="mm-label"><span className="m">{p.subagent.sameLabel ?? tr('跟主模型一样')}</span></span>
           </div>
@@ -261,10 +281,15 @@ export function ModelMenu(p: ModelMenuProps) {
           <div key={s.id} className={clsx('mm-sec', s.kind === 'agent' && 'agent')} data-sec={s.id}>
             {s.kind === 'agent' && shown.sections[si - 1]?.kind !== 'agent' && <div className="mm-group">{TERMS.agents}</div>}
             <div className="mm-head">
-              <Icon name={s.kind === 'favorites' ? 'star' : s.kind === 'recent' ? 'refresh' : s.kind === 'builtin' ? AGENT_ICONS[p.agent] ?? 'agent' : s.kind === 'agent' ? AGENT_ICONS[s.agent ?? ''] ?? 'agent' : s.providerType === 'gateway' ? 'gateway' : s.providerType === 'claude-account' ? AGENT_ICONS.claude ?? 'cloud' : 'cloud'} size={11} />
+              <Icon name={s.kind === 'favorites' ? 'star' : s.kind === 'recent' ? 'refresh' : s.kind === 'builtin' ? agentIcon(p.agent) : s.kind === 'agent' ? agentIcon(s.agent ?? '') : s.providerType === 'gateway' ? 'gateway' : s.providerType === 'claude-account' ? AGENT_ICONS.claude ?? 'cloud' : 'cloud'} size={11} />
               <span className="t">{s.title}</span>
               {s.providerType && <span className="ty">{s.providerType === 'claude-account' ? tr('Claude 账号') : s.providerType}</span>}
-              {s.unavailable && <span className="err off" title={s.unavailable}>{s.unavailable}</span>}
+              {s.unavailable && s.agent !== 'agy' && <span className="err off" title={s.unavailable}>{s.unavailable}</span>}
+              {((s.kind === 'builtin' && p.agent === 'agy') || s.agent === 'agy') && !p.lockProvider && (
+                <button type="button" className="mm-headlink" data-id={MODEL_MENU_ID.agySettings} onClick={() => { p.onClose(); useStore.getState().openSettings({ section: 'agents', reveal: 'agent.agy' }); }}>
+                  {s.unavailable ? tr('安装指南') : tr('登录与设置')}
+                </button>
+              )}
               {s.kind === 'provider' && !s.error && !s.unavailable && <span className="meta">{s.count ? tr('{count} 个模型', { count: s.count }) : tr('未拉取')}{s.modelsAt ? ` · ${agoText(s.modelsAt)}` : ''}</span>}
               {s.error && !s.unavailable && <span className="err" title={s.error}>{tr('拉取失败：{error}', { error: s.error })}</span>}
               {/* Codex on its own login: sign in / switch accounts without a terminal (its models follow the account) */}
@@ -273,12 +298,13 @@ export function ModelMenu(p: ModelMenuProps) {
               )}
             </div>
             {s.items.map((it) => {
-              const own = it.providerId === 'claude' || sub;
+              const source = it.providerId !== 'claude' && (s.kind === 'favorites' || s.kind === 'recent');
+              const display = displayModelId(it.display);
               if (it.unavailable) {
                 return (
                   <div key={`${s.id}:${it.key}:${it.isDefault ? 'd' : ''}`} role="option" aria-disabled className={clsx('mm-row', 'off', it.current && 'cur')} title={`${it.label} — ${it.unavailable}`}>
                     <span className="mm-check">{it.current && <Icon name="check" size={12} />}</span>
-                    <span className="mm-label">{!own && <span className="p">{it.providerName} / </span>}<span className="m">{it.display}</span>{it.window && <span className="mm-win">{fmtWindow(it.window)}</span>}</span>
+                    <span className="mm-label">{source && <span className="p">{it.providerName} · </span>}<span className="m">{display}</span>{it.window && <span className="mm-win">{fmtWindow(it.window)}</span>}</span>
                   </div>
                 );
               }
@@ -288,8 +314,8 @@ export function ModelMenu(p: ModelMenuProps) {
                 <div key={`${s.id}:${it.key}:${it.isDefault ? 'd' : ''}`} id={`mm-opt-${i}`} data-idx={i} role="option" aria-selected={i === active} className={clsx('mm-row', i === active && 'active', it.current && 'cur')} onMouseMove={() => i !== active && setActive(i)} onClick={() => void pick(it)} title={it.label}>
                   <span className="mm-check">{it.current && <Icon name="check" size={12} />}</span>
                   <span className="mm-label">
-                    {!own && <span className="p">{it.providerName} / </span>}
-                    <span className="m">{it.display}</span>
+                    {source && <span className="p">{it.providerName} · </span>}
+                    <span className="m">{display}</span>
                     {it.window && <span className="mm-win">{fmtWindow(it.window)}</span>}
                   </span>
                   {it.profileDefault && !sub && <span className="badge">{tr('默认')}</span>}
@@ -313,7 +339,7 @@ export function ModelMenu(p: ModelMenuProps) {
             )}
           </div>
         ))}
-        {!flat.length && <div className="mm-empty">{q ? tr('没有匹配「{q}」的模型', { q }) : tr('没有可选的模型')}</div>}
+        {!shown.sections.some((s) => s.items.length) && <div className="mm-empty">{q ? tr('没有匹配「{q}」的模型', { q }) : tr('没有可选的模型')}</div>}
         {!q && !p.lockProvider && (
           <button type="button" className="mm-add" data-id={MODEL_MENU_ID.addProvider} onClick={() => { p.onClose(); useStore.getState().openSettings({ section: 'providers' }); }} title={tr('加一个中转 / 自己的 API key（Anthropic、OpenAI、Gemini、Grok 兼容）')}>
             <Icon name="plus" size={12} /> {tr('添加供应商…')}
@@ -328,23 +354,7 @@ export function ModelMenu(p: ModelMenuProps) {
       )}
       {p.effortSeg && !p.subagent && (p.effortSeg.levels.length > 0 || p.effortSeg.ultracode) && (
         <div className="mm-effort" role="group" aria-label={TERMS.effort} data-id={PHONE_SHEET_ID.effortSeg}>
-          <div className="mm-effort-h">{TERMS.effort}</div>
-          {p.effortSeg.levels.length > 0 && (
-            <div className="mm-seg" role="radiogroup" aria-label={TERMS.effort}>
-              {p.effortSeg.levels.map((l) => {
-                const on = (p.effortSeg!.value ?? (p.effortSeg!.ultracode?.on ? null : p.effortSeg!.defaultLevel)) === l;
-                return <button key={l} type="button" role="radio" aria-checked={on} data-level={l} className={clsx(on && 'on')} disabled={p.effortSeg!.disabled} title={EFFORT_DESC[l]} onClick={() => { if (!on) p.effortSeg!.onChange(l); }}>{EFFORT_LABEL[l]}</button>;
-              })}
-            </div>
-          )}
-          {p.effortSeg.ultracode && (
-            <button type="button" className="mm-subrow mm-ultra-row" role="menuitemcheckbox" aria-checked={p.effortSeg.ultracode.on} disabled={p.effortSeg.ultracode.disabled} title={ULTRACODE.title} onClick={() => p.effortSeg!.ultracode!.onChange(!p.effortSeg!.ultracode!.on)}>
-              <Icon name="bolt" size={13} />
-              <span className="l">{ULTRACODE.label}</span>
-              <span className="v">{ULTRACODE.desc}</span>
-              <span className={clsx('toggle sm', p.effortSeg.ultracode.on && 'on')} aria-hidden />
-            </button>
-          )}
+          <div className="mm-seg"><DepthScale phone model={p.effortSeg.modelLabel} ladder={p.effortSeg} swarm={p.effortSeg.ultracode} /></div>
         </div>
       )}
       {p.subagentRow && !p.subagent && (
@@ -363,6 +373,7 @@ export function ModelMenu(p: ModelMenuProps) {
           <Icon name="chevronRight" size={12} />
         </button>
       )}
+      {p.effortRow?.control && !p.subagent && !p.effortSeg && <DepthScale small ladder={p.effortRow.control} />}
       {p.fast && !p.subagent && (
         <button type="button" className="mm-subrow mm-fast" data-id={MODEL_MENU_ID.fast} role="menuitemcheckbox" aria-checked={p.fast.on} disabled={!!p.fast.note && !p.fast.on} title={p.fast.note || tr('同一个模型，回答得更快，按更高的价格计费')} onClick={() => p.fast!.onToggle(!p.fast!.on)}>
           <Icon name="bolt" size={13} />
@@ -371,10 +382,10 @@ export function ModelMenu(p: ModelMenuProps) {
           <span className={clsx('toggle sm', p.fast.on && 'on')} aria-hidden />
         </button>
       )}
-      <div className="mm-foot">
-        <button data-id={MODEL_MENU_ID.refresh} onClick={() => void refreshAllModels()} disabled={refresh.running} title={tr('拉取每个供应商的模型列表（/v1/models，只列模型，不花 token）')}>
+      <div className={clsx('mm-foot', p.otherAgents && !p.lockProvider && 'with-agents')}>
+        <button data-id={MODEL_MENU_ID.refresh} onClick={() => void refreshAllModels()} disabled={refresh.running} aria-label={refresh.running ? undefined : tr('刷新全部模型')} title={tr('拉取每个供应商的模型列表（/v1/models，只列模型，不花 token）')}>
           {refresh.running ? <span className="spinner" /> : <Icon name="refresh" size={13} />}
-          {refresh.running ? tr('刷新中 {done}/{total}', { done: refresh.done, total: refresh.total }) : tr('刷新全部模型')}
+          {refresh.running ? tr('刷新中 {done}/{total}', { done: refresh.done, total: refresh.total }) : <span className="mm-refresh-text">{tr('刷新全部模型')}</span>}
         </button>
         <span className="grow" />
         {p.otherAgents && !p.lockProvider && (
@@ -400,15 +411,23 @@ export function ModelMenu(p: ModelMenuProps) {
  * A composer chip that opens the menu, named after the model (想多深 is the chip next to it, EffortChip). `busy`
  * shows a spinner while a profile switch restarts the session.
  */
-export function ModelChip(p: Omit<ModelMenuProps, 'onClose'> & { label: string; title?: string; busy?: boolean; disabled?: boolean }) {
+export function ModelChip(p: Omit<ModelMenuProps, 'onClose'> & { label: string; title?: string; busy?: boolean; disabled?: boolean; openSignal?: number }) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLSpanElement>(null);
-  const { label, title, busy, disabled, ...menu } = p;
+  const { label, title, busy, disabled, openSignal, ...menu } = p;
+  const seen = useRef(openSignal);
+  useEffect(() => {
+    if (openSignal === seen.current) return;
+    seen.current = openSignal;
+    if (openSignal && !disabled) setOpen(true);
+  }, [openSignal, disabled]);
+  const { source, title: model } = splitChipLabel(label, !!p.current.providerId && p.current.providerId !== 'claude');
+  const glyph = agentIcon(p.agent);
   return (
     <span ref={anchor} className="mm-anchor">
       <button type="button" className={clsx('chip', open && 'active')} title={title ?? label} disabled={disabled} aria-label={tr('模型：{label}', { label })} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        {busy && <span className="spinner" />}
-        <span className="mm-chip-label">{label}</span>
+        {busy ? <span className="spinner" /> : <span className="mm-glyph" data-agent={p.agent} aria-hidden><Icon name={glyph} size={15} /></span>}
+        <span className="mm-chip-label">{source && <span className="mm-source">{source}</span>}<span className="mm-name">{model}</span></span>
         <span className="caret"><Icon name="chevronDown" size={10} /></span>
       </button>
       {open && (

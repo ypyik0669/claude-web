@@ -25,6 +25,11 @@ html.phone :is(kbd, .kbd, [data-kbd]) { display: none !important; }
 .app.mobile .hub-switch::after { width: 27px; height: 27px; }
 .app.mobile .hub-switch.on::after { left: 22px; }
 
+/* A long Mac or Windows configuration path must not determine the entire details column. */
+.sp-layer.phone .sp-body .kv { grid-template-columns: max-content minmax(0, 1fr); }
+.sp-layer.phone .sp-body .kv > span { overflow-wrap: anywhere; white-space: normal; }
+.sp-layer.phone .modal.settings[data-section="account"] .sp-row > .ctl > button.btn { min-height: 44px; }
+
 /* ---- a tap lands on anything within 44px: the drawing stays its size, the target grows around it ---- */
 /* (zero specificity: anything already placed — an absolute ··· on a row — keeps its own position) */
 :where(.app.mobile) :where(.icon-btn, .sh-diff, .cb .plus, .cb .cchip, .cb .mm-anchor > .chip, .msg-actions button, .link, .sp-more-h, .turn-sum) { position: relative; }

@@ -123,6 +123,22 @@ describe('WsClient on an injected socket', () => {
     }
   });
 
+  it('unpacks display frames before the next event and leaves stale sockets out', () => {
+    const c = client();
+    c.connect();
+    const s = sockets[0];
+    s.open();
+    const events: ServerEvent[] = [];
+    c.on(e => events.push(e));
+    const pair = ['a', 'b'].map(sessionId => ({ kind: 'session.event', sessionId, message: { type: 'stream_event' } }));
+    const idle = { kind: 'session.state', sessionId: 'a', state: 'idle' };
+    s.down({ type: 'display', events: pair });
+    s.down({ type: 'event', event: idle });
+    s.drop();
+    s.down({ type: 'display', events: pair });
+    expect(events).toEqual([...pair, idle]);
+  });
+
   it('replies are routed to the promise with their id; an error reply rejects it; events go to the listeners', async () => {
     const c = client();
     c.connect();

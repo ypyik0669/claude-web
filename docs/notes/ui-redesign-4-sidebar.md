@@ -1,6 +1,8 @@
 # 界面改版 阶段 4：侧栏（2026-09-28）
 
-spec §5.1 / §4.2 / `mock-home.png`。全部在 `web/src/features/sidebar/`。
+spec §5.1 / §4.2 / `mock-home.png`。侧栏主体在 `web/src/features/sidebar/`。
+
+2026-12-13 更新见[玻璃项目文件夹](studio-and-teams.md#玻璃项目文件夹)。项目按分组显示时默认使用 `features/folders/Pocket.tsx`，保留下面的折叠、排序、筛选和快捷操作。项目标题旁可以切回紧凑列表。
 
 - **结构**：`Sidebar.tsx`（组合 + 筛选 / 多选状态）→ 三个导航：新对话 · 搜索（命令面板，默认搜对话）· 自动化（阶段 7 起是自动化页，不再是菜单：点一下打开上次看的 tab，定时任务 / 目标 / 编排 ≤ 2 次点击；`entries.ts` 的 `AUTOMATION` 就是页面 tab 的 id，`AUTOMATION_PANELS` 记着目标 / 编排在右侧面板里对应的面板；账户弹层的用量 / 配置中心是 `ACCOUNT_PANELS`，走 `showPanel()`，手机上是底部抽屉；账户菜单和自动化一样，真打开了东西才收起手机抽屉；`workbench/panel-entries.ts` 从这两张表算侧栏入口（`sidebarAutomation` / `accountMenu`），`panel-entries.test.ts` 断言两边 id 一致）→ `attention.tsx`「需要你」（不在滚动列表里，最高 32vh）→ 滚动列表：置顶 · 项目（`groups.tsx` 的 `Group`）· 其它文件夹（有项目时默认折叠、没有项目时默认展开：`sections.__other` 没设置 = 看有没有项目，用户折过 / 展开过就照他的（复审 M-6：没有项目时也能折叠，CLI 里几十个文件夹、几百个加入的 Codex 对话都在它下面）；折叠时**当前对话和运行中 / 等确认的对话仍列在标题下**（`.sb-kept`，同 `pageRows` 的 keep），标题里有在跑的就画 spinner 代替数量；**还没有项目时**（终审 §9 #5，`newcomer.ts`）项目的空状态是一句「把常用的文件夹设为项目：…」、没有第二个「打开文件夹」按钮（`projectsEmpty()`；连其它文件夹都没有时才是「还没有项目。打开一个文件夹…」+ 按钮），文件夹行上的「设为项目」常显成文字按钮（`makeProjectSpelled()`，`.sb-group.spelled`；有项目以后回到悬停出现的 + 图标））· 其它电脑 → `hint.tsx` 对话库发现的轻提示（终审 §9 #5：**入门清单完成或关掉之后才出**（`newcomer.ts` 的 `hintReady(checklist, now)`）——**或者清单第一次出现已经超过 3 天**（复审 M-7，`HINT_WAIT_MS`：清单只在首页，桌面版打开就是对话、从不回首页的人永远做不完它；清单的 `since` 在第一次读到时补写，老的已存清单也是那时才开始算），一句人话「把 Codex 里的对话也列在这里？」/「把 Codex 等工具里的对话也列在这里？」（`hintText()`，所有名字在 tooltip），按钮「列出来」/「选择…」不缩） → `account.tsx` 账户行。界面叫「项目」，数据仍是 workspace（meta.json 键不变）。
 - **行 = 标题 + 行尾一个状态**（`status.ts` 的纯函数 `rowStatus()`）：待确认（有权限请求，或列表里 `live:'waiting'`）> 提问（只有 AskUserQuestion）> 出错（`state:'error'`）> 运行中（spinner）> `+N −M`（`sessionDiffStat`；**只有本窗口加载过 transcript 的对话才有**，服务端不下发改动行数、协议不动）> 非 Claude 的 agent 名（灰字）> `shortAgo()` 相对时间。悬停时状态让位给 `···`，右键 = `···`。远端对话在状态前多一个灰字机器名（机器自己的分组里不显示）。分叉 / 子代理的父对话行首一个展开箭头（`childrenOf()`），取代「+N 子任务」徽标。原「运行中」分组没了（行尾 spinner）。

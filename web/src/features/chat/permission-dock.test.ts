@@ -16,6 +16,17 @@ describe('dockAction: Enter / send in the composer while a card sits above it', 
   const click = (p: PermissionRequestEvent | undefined, text: string, o: { attachments?: boolean; seen?: DockSeen | null } = {}) =>
     dockAction(p, { text, attachments: !!o.attachments, seen: o.seen === undefined && p ? settled(p) : o.seen, now: T });
 
+  it('ACP only takes a choice: typing queues a real message and Enter cannot make a permanent grant', () => {
+    const one = req('Bash', {}, { acp: { allowOnce: true } });
+    const none = req('Bash', {}, { acp: { allowOnce: false } });
+    expect(enter(one, '')).toBe('primary');
+    expect(enter(one, '下一条')).toBe('send');
+    expect(click(one, '有文件', { attachments: true })).toBe('send');
+    expect(enter(none, '', { ctrl: true })).toBe('ignore');
+    expect(enter(none, '')).toBe('ignore');
+    expect(dockStatus(none)).not.toContain('Enter');
+    expect(dockPlaceholder(one, 'Agent')).toContain('排队');
+  });
   it('no card → a normal send', () => {
     expect(enter(undefined, 'hi')).toBe('send');
     expect(click(undefined, 'hi')).toBe('send');

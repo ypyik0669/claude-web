@@ -112,7 +112,10 @@ describe('BotService', { timeout: 30_000 }, () => {
       await s2.runNow(b.id, 'r1');
       await until(() => runs.some((r) => r.endedAt));
       expect(runs.at(-1)).toMatchObject({ ok: true, costUsd: 3, costEstimated: true });
-      expect(s2.get(b.id).todayUsd).toBe(3);
+      expect(s2.get(b.id)).toMatchObject({ todayUsd: 3, todayEstimated: true, weekEstimated: true });
+      expect(s2.load()).toMatchObject({ todayUsd: 3, todayEstimated: true });
+      await s2.shutdown();
+      expect(fs.readFileSync(path.join(s2root, b.id, 'timeline.jsonl'), 'utf8')).toContain(runs.at(-1).id);
     } finally { await s2.shutdown(); fs.rmSync(s2root, { recursive: true, force: true }); }
   });
 
@@ -315,6 +318,20 @@ describe('BotService', { timeout: 30_000 }, () => {
     await until(() => runs.some((r) => r.endedAt && r.error));
     expect(svc.load().running).toBe(0);
     await until(() => !fs.existsSync(path.join(root, 'stop.request.json')));
+  });
+
+  it('honors a stop even if the OS misses the watch event and releases its fallback once idle', async () => {
+    pool.hang = true;
+    const b = await svc.create(draft({ routines: [rt('r1')] }));
+    await svc.runNow(b.id, 'r1');
+    await until(() => (svc as any).scheduler.isRunning(b.id) && pool.runners.size > 0);
+    (svc as any).watcher.close();
+    expect((svc as any).stopFallback).toBeDefined();
+    // A different process only has the file channel.
+    fs.writeFileSync(path.join(root, 'stop.request.json'), JSON.stringify({ botIds: [b.id], at: Date.now(), by: 0 }));
+    await until(() => svc.load().running === 0);
+    expect((svc as any).stopFallback).toBeUndefined();
+    expect(fs.existsSync(path.join(root, 'stop.request.json'))).toBe(false);
   });
 
   it('quitting a server not on duty leaves the runs of the one on duty alone (no stop request)', async () => {
@@ -531,6 +548,18 @@ describe('BotService', { timeout: 30_000 }, () => {
       expect(pool.get(sessionId).sent[0]).toContain(b.routines[0].name);
       expect((await svc.threadOpen(b.id)).sessionId).toBe(sessionId);
       expect(pool.get(sessionId).sent).toHaveLength(1);
+    });
+
+    it('opens a team handoff as an unsent private draft with the normal gate and no kickoff', async () => {
+      const b = await svc.create(draft({ persona: 'quiet' }));
+      const { sessionId } = await svc.threadOpen(b.id, true);
+      expect(pool.get(sessionId).params).toMatchObject({ gated: true, botId: b.id, botRole: 'thread' });
+      expect((await svc.threadOpen(b.id)).sessionId).toBe(sessionId);
+      expect(pool.get(sessionId).sent).toEqual([]);
+      const persona = 'talk ' + 'x'.repeat(1300) + ' last words';
+      await svc.update(b.id, { persona });
+      expect(svc.threads.withEvents(sessionId, 'hi')).toContain('last words');
+      expect(svc.threads.withEvents(sessionId, 'more')).not.toContain('last words');
     });
 
     it('a thread approval answered with approve_scope adds the rule, resumes nothing, and goes on in the thread', async () => {

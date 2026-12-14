@@ -117,6 +117,54 @@ describe('process isolation', () => {
   }, 20_000);
 });
 
+describe('built-in plugin root', () => {
+  it('scans the builtin root first (its folder name wins), flags it, materializes its skills on enable, and cannot remove it', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cw-plugins-'));
+    tmp.push(root);
+    const builtin = path.join(root, 'builtin');
+    const user = path.join(root, 'user');
+    const skillsDir = path.join(root, 'skills');
+    // the built-in plugin: id p1, one skill; the user's folder with the same name is shadowed
+    const bdir = path.join(builtin, 'p');
+    await fs.mkdir(path.join(bdir, 'skills', 's1'), { recursive: true });
+    await fs.writeFile(path.join(bdir, 'plugin.json'), manifest({ name: 'Built-in P1' }), 'utf8');
+    await fs.writeFile(path.join(bdir, 'index.js'), 'exports.requestBefore = async (p) => p;', 'utf8');
+    await fs.writeFile(path.join(bdir, 'skills', 's1', 'SKILL.md'), '# s1\nbuiltin copy', 'utf8');
+    const udir = path.join(user, 'p');
+    await fs.mkdir(udir, { recursive: true });
+    await fs.writeFile(path.join(udir, 'plugin.json'), manifest({ name: 'User P1' }), 'utf8');
+    await fs.writeFile(path.join(udir, 'index.js'), 'exports.requestBefore = async (p) => p;', 'utf8');
+
+    const svc = new PluginService({ meta: fakeMeta(), dir: user, builtinDir: builtin, skillsDir, isolation: 'permission' });
+    await svc.init();
+    const view = svc.list().plugins.find((v) => v.id === 'p1')!;
+    expect(view.builtin).toBe(true);
+    expect(view.name).toBe('Built-in P1');
+
+    await svc.enable('p1', true);
+    expect(await fs.readFile(path.join(skillsDir, 's1', 'SKILL.md'), 'utf8')).toContain('builtin copy');
+
+    // the user's own skill of the same name wins: enable never overwrites it
+    await fs.writeFile(path.join(skillsDir, 's1', 'SKILL.md'), 'mine', 'utf8');
+    await svc.disable('p1');
+    await svc.enable('p1', true);
+    expect(await fs.readFile(path.join(skillsDir, 's1', 'SKILL.md'), 'utf8')).toBe('mine');
+
+    await expect(svc.remove('p1')).rejects.toThrow(/内置插件/);
+    svc.stop();
+  }, 20_000);
+
+  it('a plugin service without a builtinDir behaves exactly as before', async () => {
+    const root = await mkPlugin({ 'plugin.json': manifest(), 'index.js': 'exports.requestBefore = async (p) => p;' });
+    const svc = new PluginService({ meta: fakeMeta(), dir: root });
+    await svc.init();
+    expect(svc.list().plugins[0].builtin).toBeUndefined();
+    await svc.remove('p1');
+    expect(svc.list().plugins).toHaveLength(0);
+    svc.stop();
+  }, 20_000);
+});
+
 describe('approval covers the code', () => {
   let svc: PluginService | null = null;
   afterEach(() => { svc?.stop(); svc = null; });

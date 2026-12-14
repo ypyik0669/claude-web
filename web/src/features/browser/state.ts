@@ -2,15 +2,18 @@
 // of its own — the panel draws it, the host (host.ts) drives it for an Agent, and `openInBrowser` is how the rest of
 // the app opens a page in it.
 import { create } from 'zustand';
-import { viewable } from './url';
+import { loadable, viewable } from './url';
 import { tr } from '@/i18n';
 import type { ViewportId } from './viewport';
 
 export interface BrowserTab {
   id: string;
   /** the address its page was created with; '' = a new tab: its own page (search box, recent sites), no web page yet.
-   *  Set once — the page moves on by being told to load, never by this changing (a <webview> reloads when its `src` is set again). */
+   *  Set once — the page moves on by being told to load, never by this changing (a <webview> reloads when its `src` is set again);
+   *  only a tab put to sleep, which has no page, gets the address it was at as the one its next page is made with. */
   src: string;
+  /** put to sleep (tab-sleep.ts): no page now — it is made again at `src` when the tab comes to the front or a tool needs it */
+  asleep?: boolean;
   /** where the page is now (the address field) */
   url: string;
   /** the web app only (no <webview>): what its <iframe> shows — an iframe does not say where it went */
@@ -107,6 +110,21 @@ export function newTab(o: { url?: string; agent?: string; partition?: string; fr
   return tab.id;
 }
 
+/** Follow the real opener's profile even when settings changed since it was created. A background
+ *  pop-up must neither take focus nor silently redirect the next browser tool. Stale events are ignored. */
+export function openPopup(p: { id: number; url: string; background?: boolean }): string | undefined {
+  if (!Number.isSafeInteger(p?.id) || typeof p.url !== 'string' || !/^https?:\/\//i.test(p.url) || !loadable(p.url)) return;
+  const parentId = tabOfGuest(p.id);
+  const parent = parentId && tabOf(parentId);
+  if (!parent || parent.asleep) return;
+  return newTab({
+    url: p.url,
+    agent: parent.agent,
+    partition: parent.partition,
+    front: !p.background && useBrowser.getState().active === parent.id && (!parent.agent || isTakenOver(parent.agent)),
+  });
+}
+
 /** Close a tab; the one after it (else before it) comes to the front. The browser always has a tab: closing the last opens a new one. */
 export function closeTab(id: string): void {
   useBrowser.setState((s) => {
@@ -198,6 +216,9 @@ export interface WebviewEl extends HTMLElement {
   /** the request's id; the answer arrives as `found-in-page` */
   findInPage?(text: string, o?: { forward?: boolean; findNext?: boolean; matchCase?: boolean }): number;
   stopFindInPage?(action: 'clearSelection' | 'keepSelection' | 'activateSelection'): void;
+  /** tab-sleep.ts: a page playing sound, or with DevTools open, is not put to sleep */
+  isCurrentlyAudible?(): boolean;
+  isDevToolsOpened?(): boolean;
 }
 
 interface Live { el: WebviewEl; ready: boolean }

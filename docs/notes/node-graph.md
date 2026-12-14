@@ -45,6 +45,8 @@ spec：`docs/superpowers/specs/2026-10-24-desktop-parity-design.md` 的 D 节；
 
 **嵌在会滚的地方**（对话回复、编排面板，`embedded`，review D5）：点过 / 聚焦过这张图之后滚轮才缩放，之前滚轮留给页面。
 
+**编排右栏与手机**（2026-12-13） 编排把 `orchestraLayout` 传给 `useColumnFit`。画布测量和实际渲染使用同一组卡宽、列距、行距和内边距。列居中对齐，三列图在常用右栏里可按 100% 展示，较窄的卡片把图标移到副标题旁并允许标题分两行。栏宽不足 384px 或处于手机模式时，默认按 `layers` 的依赖层级展开大按钮，也可以查看可缩放的连线图。对话与后台沿用各自的间距。
+
 **高度跟宽度走**（review D4 / D5，`useColumnFit` + `viewport.ts` 的 `fitHeight`）：先按栏宽定比例（对话 `chatFit`：(宽 − 32) / 图宽，夹在 60%–100%；编排 `ORCH_FIT`：50%–100%），再按这个比例定高度（对话 200–560，编排 160–420），所以卡片下面没有空带。有标题 / 状态标签时适应窗口在上面留 56px（标签不压卡片），下面留 44px 给缩放按钮。比例到了下限还放不下就从左上角开始（`start`），自己平移。没被用户动过时，尺寸一变就重新适应。卡片点击用 pointerup 判断（移动不到 4px 才算点），拖动的结尾不会误选。拖动结果和选择都不保存（spec 说的「不保存」）。
 
 ## 全屏查看（GitHub issue #17，2026-11-19）
@@ -67,7 +69,7 @@ spec：`docs/superpowers/specs/2026-10-24-desktop-parity-design.md` 的 D 节；
 - 共用外框的纯逻辑叫 `viewer-esc.ts`，别叫 `viewer.ts`：和 `Viewer.tsx` 只差大小写，Windows 不分大小写，`import './Viewer'` 可能解析到 `viewer.ts`。
 - 懒加载：后台面板和编排都在 boot 包里，所以组件 + CSS 是单独的 chunk（`LazyNodeGraph`）。boot 的上限 1 900 000 字节现在由 `web/vite.config.ts` 的 `boot-chunk-size` 插件在构建时拦、`shell/assets.test.ts` 再查一遍（`web/dist/index.html` 是手机壳的，原来的首屏检查看不到 boot；review X1，修完 1 761 095 B）。`NodegraphBlock` / `MermaidBlock` 自己已经是懒加载的，直接 import `NodeGraph`。
 - `ui/` 里不能碰 store，减少动效只能读 `ui/input-intent` 的 `reducedMotion`（加 MutationObserver 跟着变）。
-- 后台 / 编排每秒用新的 graph 对象重画（时间在走）：重新适应窗口只看卡片 id 拼成的 `nodeKey`，并且用户缩放 / 平移过就不再自动适应；拖过的偏移也按 id 保留。
+- 后台 / 编排每秒用新的 graph 对象重画（时间在走）：重新适应窗口看卡片 id 拼成的 `nodeKey`、可视区域和布局的宽高，并且用户缩放 / 平移过就不再自动适应；拖过的偏移也按 id 保留。
 - 隐藏的面板量出来是 0×0：等有尺寸才适应窗口。
 - `.ng` 是 `overflow: clip`，不是 hidden：hidden 仍是滚动容器，焦点落到画面外的卡片时浏览器会把它滚过去，之后平移和指针位置就对不上了（review D6）。
 - 坏 JSON 不 `console.warn`（ui-smoke 遇到 warning 就算失败），只在代码下面显示「这张图格式有误」和出错的位置。

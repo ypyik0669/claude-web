@@ -700,10 +700,19 @@ describe('an agent’s context figure (system/cw_context, a turn end’s context
     expect(c.contextUsage).toMatchObject({ totalTokens: 30_000, percentage: 15 });
   });
 
-  it('Codex’s own compaction is the usual 「上下文已自动压缩」 line', () => {
+  it('retains the token count for Codex automatic compaction', () => {
     const c = createConversation();
     applyMessage(c, { type: 'system', subtype: 'compact_boundary', uuid: 'cb1', compact_metadata: { trigger: 'auto', pre_tokens: 245_000 } });
     expect(c.items).toMatchObject([{ kind: 'system', subtype: 'compact', text: '上下文已自动压缩（245K tok）' }]);
+  });
+
+  it('keeps small counts exact and never treats a missing post count as freeing all tokens', () => {
+    const c = createConversation();
+    const event = { type: 'system', subtype: 'compact_boundary', uuid: 'boundary', compact_metadata: { trigger: 'auto', pre_tokens: 483, post_tokens: null } };
+    applyMessage(c, event);
+    applyMessage(c, event);
+    applyMessage(c, { ...event, uuid: 'later' });
+    expect(c.items).toMatchObject([{ text: '上下文已自动压缩（483 tok）' }, { text: '上下文已自动压缩（483 tok）' }]);
   });
 });
 

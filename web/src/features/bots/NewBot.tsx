@@ -12,6 +12,7 @@ import { clsx } from '@/util';
 import { tr } from '@/i18n';
 import { BotAvatar } from './BotAvatar';
 import { avatarOf, avatarString, COLORS, SHAPES, type AvatarFace } from './avatar-model';
+import { PersonaChoices } from './Persona';
 import { startBot, useBots } from './state';
 
 const baseName = (p: string) => p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
@@ -45,6 +46,7 @@ export function NewBot() {
   const [picked, setPicked] = useState('');
   const cwd = picked || activeCwd || home;
   const [name, setName] = useState('');
+  const [persona, setPersona] = useState('');
   // null: the face follows the name until one is picked
   const [own, setOwn] = useState<AvatarFace | null>(null);
   const face = useMemo(() => own ?? avatarOf(name.trim() || '?'), [own, name]);
@@ -56,9 +58,9 @@ export function NewBot() {
     setBusy(true);
     // a template with no name typed and no face picked: the template's name and its face
     const avatar = avatarString(own ?? avatarOf(n));
-    const made = await startBot({ name: n, avatar, templateId: t?.id, cwd });
+    const made = await startBot({ name: n, avatar, templateId: t?.id, cwd, persona: persona.trim() || undefined });
     setBusy(false);
-    if (made) { setName(''); setOwn(null); }
+    if (made) { setName(''); setPersona(''); setOwn(null); }
   };
   const pick = async () => { const p = await pickFolder({ start: cwd || undefined }); if (p) setPicked(p); };
 
@@ -96,6 +98,11 @@ export function NewBot() {
             onKeyDown={(e) => { if (imeComposing(e.nativeEvent)) return; if (e.key === 'Enter') { e.preventDefault(); void start(); } }}
           />
         </label>
+        <div className="bn-name">
+          <span>{tr('性格与说话方式')}</span>
+          <PersonaChoices value={persona} onPick={setPersona} />
+          <textarea className="field bot-voice" rows={2} maxLength={1600} aria-label={tr('性格与说话方式')} value={persona} onChange={(e) => setPersona(e.target.value)} placeholder={tr('任选一个示例再改，或直接写下你想要的个性')} />
+        </div>
         <div className="bn-row">
           <button type="button" className="chip bn-cwd" title={cwd || tr('选择工作目录')} onClick={() => void pick()}><Icon name="folder" size={12} /><span className="l">{cwd ? baseName(cwd) : tr('选择工作目录')}</span></button>
           <span className="grow" />

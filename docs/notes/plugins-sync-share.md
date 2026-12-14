@@ -61,3 +61,9 @@ WS：`plugins.list / reload / enable / disable / remove`（remove 只删插件�
 - **插件系统级隔离**：Node 权限模型（`--permission`；读只限插件目录，写只限 `.data/<id>` + 声明的路径），子进程 / worker 默认关，要 manifest 声明 + 用户批准（批准对话框和插件列表会列出「启动别的程序」「开后台线程」，启动程序算危险项）。内存默认 256 MB（32–1024），启动后降到低于正常的 CPU 优先级。Windows 上再多要原生模块。**打包后的 Electron 44（Node 24.19）验过**：`--permission` 在，写数据目录 ok，写外面 / 读家目录 / 起子进程都是 `ERR_ACCESS_DENIED`。
 - **共享密钥的重试时间**：以前一律回「本地午夜」——周 / 月额度的调用方每晚白跑一趟，日额度其实按 UTC 午夜重置，非 UTC 时区差几小时。现在 `share/limits.ts` 的 `quotaRetryAfter`：日 = 下一个 UTC 午夜，周 = 下一个本地周一，月 = 下月 1 号，几个都用完取最晚的。
 - **签名远程目录**：不内置官方地址。用户填 https 地址 + Ed25519 公钥后立刻取、验签，超过 24 小时后台再取；签名不对保留上一份好的；关掉立刻不算。模型中心 → 设置里有「远程模型目录」和「导出到 OpenTelemetry」两块。
+
+### 内置插件根（照着开场动画的做法）
+
+- `PluginService` 的 deps 多了 `builtinDir`（index.ts：`CLAUDE_WEB_PLUGINS` || 仓库 `plugins/`）和 `skillsDir`（`~/.claude/skills`）。`reload()` 先扫内置根再扫用户根；同名文件夹以内置为准（openings 的规则），但**加载失败的文件夹不占名字**——内置的坏了，用户的副本还露得出来（比 openings 多一步宽容）。内置的执行插件带 `builtin: true`：列表里标「内置」、没有删除按钮，`remove` 也抛。watcher 覆盖两个根，codeChanged 语义不变。
+- 打包：`plugins/` 进 electron-builder 的 extraResources；desktop 的 server-host 只在 `app.isPackaged` 时给 `CLAUDE_WEB_PLUGINS`（sidecars / engines 同款），从源码跑靠 server 自己的 fallback（`__dirname/../../plugins`，dist 和 tsx 两条路都对）。
+- **skill 物化**：插件被启用（真正 turn-on 那一刻，不是重新批准）时，它 `skills/` 下每个有 SKILL.md 的子文件夹拷进 `skillsDir/<name>`；**已存在的同名不覆盖**（用户自己的优先）；失败进 warnings，不弄坏启用。坑：物化之后改仓库里的 skill 不会刷新（分不清「用户改过」和「旧拷贝」）——要更新就删掉同名文件夹再启用一次。dsh-purge 用 override-state.json（seedHash）解决这个，我们还没走到那一步。

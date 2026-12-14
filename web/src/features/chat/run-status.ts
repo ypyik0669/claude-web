@@ -4,6 +4,7 @@ import type { Conversation } from '@/model/conversation';
 import { basename } from '@/util';
 import { tr } from '@/i18n';
 import { processOf, type Process } from '@themes';
+import { commandPreview } from './step-command';
 
 /** A tool call in a few words: its verb, its argument, and what kind of tool it is (the registry's category). */
 export type StepLabeler = (name: string, input: Record<string, unknown>) => { verb?: string; arg?: string; category?: string } | null;
@@ -38,6 +39,11 @@ export function runStatus(c: Conversation, state: string, label: StepLabeler): R
     kind = 'tool';
     text = l?.verb || rt.name;
     target = l?.arg ? (l.category === 'read' || l.category === 'edit' ? basename(l.arg) : l.arg) : '';
+    if (l?.category === 'cmd' && target && typeof rt.input.command === 'string') {
+      const preview = commandPreview(target);
+      if (preview.kind === 'read') text = tr('读取文件:');
+      target = preview.target;
+    }
   } else { kind = 'thinking'; text = tr('思考中'); }
 
   // how much of this turn is behind us

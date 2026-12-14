@@ -16,6 +16,7 @@ import { allowScope, routineOf, ruleOf, untilPassed } from './shape.js';
 import { callKey } from './policy/gate.js';
 import type { ApprovedCall } from './types.js';
 import { tr } from '../i18n/index.js';
+import { roomStopped, runRoomTurn, type RoomAnswer, type RoomTask } from './room-turn.js';
 import { bootTime } from './server-lock.js';
 
 export interface SchedulerDeps extends PipelineDeps {
@@ -31,7 +32,8 @@ export type ResumeInfo = NonNullable<RunOptions['resume']>;
  * resume: the conversation to go on with; `approved` is filled when the job starts and takes the conversation's
  * pending approvals from `<bot>/resumes.json` (a retry_up retry reuses them)
  */
-interface Job { botId: string; routineId: string; trigger: RunTrigger; resume?: { sessionId: string; approved?: ApprovedCall[] }; retried?: boolean }
+interface RoomJob { task: RoomTask; finish(answer: RoomAnswer): void }
+interface Job { room?: RoomJob; botId: string; routineId: string; trigger: RunTrigger; resume?: { sessionId: string; approved?: ApprovedCall[] }; retried?: boolean }
 interface Slot { job: Job; ctl: AbortController; done: Promise<void> }
 interface Lease { pid: number; host: string; at: number; instance?: string }
 
@@ -105,6 +107,7 @@ export class BotScheduler extends EventEmitter {
     liveInstances.delete(this.instance);
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    this.stopDiscussions();
     this.queue = []; this.nextTick = [];
     if (this.holding) { this.holding = false; try { if (this.readLease()?.instance === this.instance) fs.rmSync(this.lockFile, { force: true }); } catch { /* gone */ } }
   }
@@ -179,6 +182,7 @@ export class BotScheduler extends EventEmitter {
       return true;
     }
     if (!v && this.holding) {
+      this.stopDiscussions();
       this.queue = []; this.nextTick = [];
       // confirmed lost — the lease names another instance and is fresh (not just a refresh we failed to write): nothing
       // of ours may keep running beside the new holder's, so every run in flight is aborted (recorded as stopped)
@@ -204,6 +208,7 @@ export class BotScheduler extends EventEmitter {
       for (const r of this.d.store.runs(bot.id, 2000)) {
         if (r.endedAt || r.skipped) continue;
         await this.d.store.addRun({ ...r, ok: false, error: r.handoff ? r.error : tr('中断（服务重启）'), endedAt: now });
+        if (r.roomId) continue;
         const routine = bot.routines.find((x) => x.id === r.routineId);
         if (!routine?.enabled || bot.paused || this.nextTick.some((j) => j.botId === bot.id && j.routineId === routine.id)) continue;
         if (routine.onFail === 'resume') this.nextTick.push({ botId: bot.id, routineId: routine.id, trigger: 'resume', retried: true });
@@ -251,27 +256,38 @@ export class BotScheduler extends EventEmitter {
    * A run's cost is the conversation's ledger total so far (costOf), so a resumed run's number includes the runs
    * before it in that conversation: each run counts only what it added.
    */
-  private costSince(botId: string, since: number) {
+  spend(botId: string, now = Date.now()) {
     const runs = [...this.d.store.runs(botId, 2000)].sort((a, b) => a.at - b.at);
     const seen = new Map<string, number>();
-    let sum = 0;
+    const today = new Date(now).setHours(0, 0, 0, 0);
+    const week = now - 7 * DAY;
+    let todayUsd = 0, weekUsd = 0, todayEstimated = false, weekEstimated = false;
     for (const r of runs) {
       const c = r.costUsd ?? 0;
       let add = c;
-      if (r.sessionId) { const before = seen.get(r.sessionId) ?? 0; add = Math.max(0, c - before); seen.set(r.sessionId, Math.max(before, c)); }
-      if (r.at >= since) sum += add;
+      if (r.sessionId) {
+        const before = seen.get(r.sessionId) ?? 0;
+        add = Math.max(0, c - before);
+        seen.set(r.sessionId, Math.max(before, c));
+      }
+      if (!add || r.at < week) continue;
+      weekUsd += add;
+      weekEstimated ||= !!r.costEstimated;
+      if (r.at >= today) { todayUsd += add; todayEstimated ||= !!r.costEstimated; }
     }
-    return sum;
+    return { todayUsd, weekUsd, ...(todayEstimated ? { todayEstimated } : {}), ...(weekEstimated ? { weekEstimated } : {}) };
   }
-  todayUsd(botId: string, now = Date.now()) { const d = new Date(now); d.setHours(0, 0, 0, 0); return this.costSince(botId, d.getTime()); }
-  weekUsd(botId: string, now = Date.now()) { return this.costSince(botId, now - 7 * DAY); }
+  todayUsd(botId: string, now = Date.now()) { return this.spend(botId, now).todayUsd; }
+  weekUsd(botId: string, now = Date.now()) { return this.spend(botId, now).weekUsd; }
 
   load(): BotLoad {
-    const bots = this.d.store.list();
+    const now = Date.now();
+    const costs = this.d.store.list().map((b) => this.spend(b.id, now));
     return {
       running: this.running.size, queued: this.queue.length,
-      todayUsd: bots.reduce((a, b) => a + this.todayUsd(b.id), 0),
-      weekEstimateUsd: bots.reduce((a, b) => a + this.weekUsd(b.id), 0),
+      todayUsd: costs.reduce((a, b) => a + b.todayUsd, 0),
+      ...(costs.some((b) => b.todayEstimated) ? { todayEstimated: true } : {}),
+      weekEstimateUsd: costs.reduce((a, b) => a + b.weekUsd, 0),
       concurrency: this.d.concurrency(),
     };
   }
@@ -347,6 +363,55 @@ export class BotScheduler extends EventEmitter {
     if (!busy || j.trigger === 'resume') this.queue.push(j);
   }
 
+  /** Discussion and routine jobs share slots, the per-bot lock and spend caps. A room stop cancels just its
+   *  waiting and active speakers. A bot/global stop also cancels the coordinator between waves. */
+  discuss(task: RoomTask, signal: AbortSignal): Promise<RoomAnswer> {
+    if (!this.holding || signal.aborted) return Promise.resolve(roomStopped());
+    return new Promise((resolve) => {
+      const finish = (answer: RoomAnswer) => { signal.removeEventListener('abort', abort); resolve(answer); };
+      const job: Job = { botId: task.botId, routineId: 'room:' + task.roomId, trigger: 'dispatch', room: { task, finish } };
+      const abort = () => {
+        const i = this.queue.indexOf(job);
+        if (i >= 0) { this.queue.splice(i, 1); finish(roomStopped()); this.emit('load', this.load()); }
+        const s = this.running.get(task.botId);
+        if (s?.job === job) s.ctl.abort();
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      this.queue.push(job);
+      this.pump();
+    });
+  }
+
+  private stopDiscussions(id?: string) {
+    this.emit('stopDiscussions', id);
+    for (const job of this.queue) if (job.room && (!id || id === job.botId)) job.room.finish(roomStopped());
+    for (const s of this.running.values()) if (s.job.room && (!id || id === s.job.botId)) s.ctl.abort();
+  }
+
+  private async speak(room: RoomJob, signal: AbortSignal): Promise<undefined> {
+    // API discussions share the global execution pool with autonomous graphs.
+    // Recheck membership, pause state and today's budget AFTER the queue wait.
+    let leave: (() => void) | undefined;
+    try {
+      if (room.task.apiOnly) leave = await this.d.discussionSlots?.acquire('room:' + room.task.roomId, signal);
+      const bot = this.d.store.get(room.task.botId);
+      if (!bot || bot.hidden) room.finish({ error: tr('该成员已退出讨论') });
+      else if (signal.aborted) room.finish(roomStopped());
+      else if (bot.paused) room.finish({ error: tr('Bot 已暂停，这次没有运行') });
+      else if (this.overBudget(bot, this.d.now?.() ?? Date.now())) room.finish({ error: tr('预算用完') });
+      else {
+        room.task.started();
+        this.emit('bots');
+        room.finish(await runRoomTurn(this.d, bot.model ? bot : { ...bot, model: this.d.modelFor?.(bot) }, room.task, signal));
+      }
+    } catch {
+      room.finish(signal.aborted ? roomStopped() : { error: tr('群聊成员启动失败，请检查模型来源') });
+    } finally {
+      leave?.();
+    }
+    return undefined;
+  }
+
   private pump() {
     if (!this.holding) return;
     for (let i = 0; i < this.queue.length && this.running.size < this.d.concurrency();) {
@@ -356,10 +421,11 @@ export class BotScheduler extends EventEmitter {
       const ctl = new AbortController();
       const slot: Slot = { job, ctl, done: Promise.resolve() };
       this.running.set(job.botId, slot);
-      slot.done = this.exec(job, ctl.signal)
+      slot.done = (job.room ? this.speak(job.room, ctl.signal) : this.exec(job, ctl.signal))
         .catch((e) => { console.warn(`[bots] run of ${job.botId}/${job.routineId} failed:`, e); return undefined; })
         .then((run) => {
           this.running.delete(job.botId);
+          if (job.room) this.emit('bots');
           if (run) this.afterRun(job, run, ctl.signal.aborted);
           this.emit('load', this.load());
           this.pump();
@@ -448,6 +514,7 @@ export class BotScheduler extends EventEmitter {
    * and close its open approvals and approved steps waiting to resume — a later approve doesn't start a stopped bot again.
    */
   async stopBot(botId: string) {
+    this.stopDiscussions(botId);
     this.queue = this.queue.filter((j) => j.botId !== botId);
     this.nextTick = this.nextTick.filter((j) => j.botId !== botId);
     const s = this.running.get(botId);
@@ -463,6 +530,7 @@ export class BotScheduler extends EventEmitter {
    */
   async stopAll(o: { hard?: boolean } = {}) {
     this.epoch++;
+    this.stopDiscussions();
     this.queue = []; this.nextTick = [];
     const slots = [...this.running.values()];
     for (const s of slots) s.ctl.abort(o.hard ? undefined : HANDOFF);

@@ -13,23 +13,23 @@
    ============================================================ */
 :root {
   /* dark (default block): the shell (--bg-1) sits darker than the panel, so the panel reads as a lit card */
-  --bg: #1b1a18;
-  --bg-1: #12110f;
-  --bg-2: #252321;
-  --bg-3: #302f2c;
-  --bg-elev: #272623;
-  --line: #2c2b28;
-  --line-1: #3b3a36;
-  --fg: #eeedea;
-  --fg-1: #c4c2be;
-  --fg-2: #a5a39e;
-  --fg-3: #868480;       /* ≥ 3:1 on every surface incl. menus: placeholders, timestamps, key hints */
-  --accent: #f5914f;
-  --accent-text: #f9a56e;
-  --accent-fg: #1b1a18;
-  --primary: #eeedea;    /* primary button, send, switch "on": ink, not orange */
-  --primary-fg: #1b1a18;
-  --user-bg: #252321;
+  --bg: #19161c;
+  --bg-1: #131116;
+  --bg-2: #242027;
+  --bg-3: #302932;
+  --bg-elev: #221f26;
+  --line: #302a32;
+  --line-1: #453b44;
+  --fg: #f7f0ef;
+  --fg-1: #d7cdd0;
+  --fg-2: #b5a8b1;
+  --fg-3: #9b8d99;       /* ≥ 3:1 on every surface incl. menus: placeholders, timestamps, key hints */
+  --accent: #ff836c;
+  --accent-text: #ff9d86;
+  --accent-fg: #19161c;
+  --primary: #f7f0ef;    /* primary button, send, switch "on": ink, not orange */
+  --primary-fg: #19161c;
+  --user-bg: #242027;
   --green: #69d98d;
   --red: #ff8179;
   --yellow: #f0c464;
@@ -53,23 +53,23 @@
 }
 :root[data-theme='light'] {
   /* warm paper: a tinted shell, a near-white panel; state colours ≥ 4.5:1 on --bg, --bg-1, --bg-2 and --bg-elev */
-  --bg: #fefdfc;
-  --bg-1: #f7f6f2;
-  --bg-2: #f0eeea;
-  --bg-3: #e6e4df;
+  --bg: #fffdfb;
+  --bg-1: #f8f4f2;
+  --bg-2: #f4eeeb;
+  --bg-3: #ece4e2;
   --bg-elev: #ffffff;
   --line: #ebe9e4;
   --line-1: #dbd8d2;
-  --fg: #1c1917;
+  --fg: #291e26;
   --fg-1: #47433f;
   --fg-2: #67625f;
   --fg-3: #7f7b77;
-  --accent: #eb7f3b;
-  --accent-text: #a94900;
-  --accent-fg: #1c1917;
-  --primary: #1c1917;
-  --primary-fg: #fefdfc;
-  --user-bg: #f0eeea;
+  --accent: #eb674f;
+  --accent-text: #ae3e2e;
+  --accent-fg: #291e26;
+  --primary: #291e26;
+  --primary-fg: #fffdfb;
+  --user-bg: #f4eeeb;
   --green: #12773d;
   --red: #be2a27;
   --yellow: #8a5d0b;

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { clsx } from '@/util';
-import { placeMenu, samePlacement, withOrigin, type Placement } from '@/features/models/place';
+import { fitHorizontal, placeMenu, samePlacement, withOrigin, type Placement } from '@/features/models/place';
 import { fieldStep, menuKey } from './dir-menu';
 import { useMenuClaim } from '@/ui/menus';
 import { imeComposing } from '@/ui/ime';
@@ -76,9 +76,9 @@ export function Popover({ anchor, onClose, prefer = 'up', align = 'left', classN
     if (!pos || !el) return;
     if (need.current === undefined) { need.current = el.scrollHeight; placeRef.current?.(); return; }
     // layout numbers, not the bounding box: while it scales in, the box on screen is smaller than the menu
-    const left = el.offsetLeft, right = left + el.offsetWidth, vw = window.innerWidth;
+    const vw = window.innerWidth;
     const a = anchor.current?.getBoundingClientRect();
-    const moved = left < 8 && pos.right !== undefined ? { ...pos, right: undefined, left: 8 } : right > vw - 8 && pos.left !== undefined ? { ...pos, left: undefined, right: 8 } : null;
+    const moved = fitHorizontal(pos, el.offsetWidth, vw);
     if (moved) setPos(a ? withOrigin(moved, a, vw) : moved);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pos]);

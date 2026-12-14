@@ -1,5 +1,16 @@
 # 思考强度 / 深度编排 / 自动判断在所有模型上（2026-10-08）
 
+## 2026-12-14 · Effort 与 Persistent
+
+固定档位统一显示英文 Low、Medium、High、XHigh、Max、Ultra，各模型只显示自己支持的部分。Persistent 是独立的 ∞ 开关。开关在桌面 Effort、模型菜单和手机面板共享同一组模型能力，关闭时优先回到当前界面记住的档位，缺少记录时回到该模型的默认档。点选任一固定档可以直接退出。Swarm 与 Persistent 互斥。
+
+- `/persistent` 开启，`/persistent off` 退出。带正文时只把正文作为任务发送，单独切换不产生模型请求。命令使用当前会话，`/goal` 仍保留独立目标管理功能。运行中请用停止按钮中断当前请求。
+- **Codex** 的 `model/list` 会分页。以客户端报出的具体模型档位为准。`turn/start` 接受 `effort: 'persistent'` 时由 Codex 负责持续执行。模型切到不支持的型号要显式恢复固定值，传 null 可能沿用上次设置。只在匹配的会话、来源、模型且仅走 Responses 时去掉客户端的 `disabled` 占位值，保留其他 reasoning 字段。
+- **通过 Claude Web 使用 GPT** 时，`gptPersistence` 区分两种路径。符合条件的官方 GPT-6.3 Astra 前台流式请求通过垫片发送实验 persistent 参数和 clock，省略固定强度。分流、强制工具、辅助建议和其它来源不会得到这组参数。官方说明见 [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)。24 小时是请求期限。
+- **其它兼容 GPT 来源** 在 ccb 前台对话中使用 `runtime/persistent.ts` 的本机检查。UserPromptSubmit 只为本轮附加说明。Stop 遇到明确的未完成承诺或已有工具进展可以再核对一次。后续既要有新增进展，也要仍有未完成事项。每轮最多三次，过期、用户停止、权限拒绝、等待用户、已有后台任务等情况都不强制继续。Bot、受执行图管理的步骤与子代理各自服从原控制器。该开关不创建定时任务，也不提升文件或命令权限。
+
+## 既有档位和引擎转换
+
 spec：`docs/superpowers/specs/2026-10-08-own-engine-uniform-capabilities-design.md`。翻译都在引擎里做（fork 的 `CLAUDE-WEB.md` 有文件表），claude-web 只告诉引擎每个模型能做什么、收下被拒的记录。
 
 - **每个供应商、每个模型都有「智能程度」和「深度编排」**：能发原生参数的发参数，不能的走提示词（每轮跟着用户消息附一条 system-reminder「Reasoning depth: …」——一轮里的工具调用之后不再附；不压输出长度）。每种接口发什么在 fork 的 `src/services/api/effortPlan.ts`：Claude（含 Fable）`output_config.effort` + 4.6 起 `thinking:{type:'adaptive'}`（更早的发预算）；Claude 格式端点上会推理的别家模型（DeepSeek `/anthropic` 之类）发思考预算；OpenAI chat `reasoning_effort`（DeepSeek 一类同时 `thinking:{type:'enabled'}`）；Responses `reasoning.effort`；Gemini 3 `thinkingLevel`、2.5 `thinkingBudget`；Grok（grok-3-mini）`reasoning_effort`。

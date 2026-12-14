@@ -615,12 +615,56 @@ input.field:focus-visible, select.field:focus-visible, textarea.field:focus-visi
 .att-chip .ic { font-size: 13px; }
 .att-chip button { background: none; border: 0; color: var(--ink-4); cursor: pointer; padding: 0 0 0 4px; }
 /* 录屏: the keyframes that go with it, previewed under the chip, each removable */
-.att-rec-wrap { display: inline-flex; flex-direction: column; gap: 4px; max-width: 100%; }
-.att-rec-note { font-size: 11px; color: var(--ink-4); display: inline-flex; align-items: center; gap: 4px; }
-.att-rec-frames { display: flex; flex-wrap: wrap; gap: 4px; }
-.att-rec-frame { position: relative; display: inline-block; }
-.att-rec-frame img { display: block; height: 40px; width: auto; max-width: 72px; object-fit: cover; border-radius: 4px; border: 1px solid var(--line); }
-.att-rec-frame button { position: absolute; top: -5px; right: -5px; width: 16px; height: 16px; padding: 0; border-radius: 50%; border: 0; background: var(--ink-2); color: var(--bg); cursor: pointer; display: grid; place-items: center; }
+.att-rec-wrap { display: inline-flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: 100%; }
+.att-rec-head { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; max-width: 100%; }
+.att-rec-act { color: var(--blue); font-size: 12px; padding: 2px; min-height: 28px; cursor: pointer; }
+.att-rec-act:hover { text-decoration: underline; text-underline-offset: 3px; }
+.att-chip.att-rec { padding: 0 2px 0 6px; gap: 0; }
+.att-rec .att-rec-play, .att-rec .att-rec-remove { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; padding: 2px 4px; }
+.att-rec .att-rec-play { color: var(--ink-2); }
+.att-rec .att-rec-play:hover { color: var(--blue); }
+.att-rec .att-rec-remove { min-width: 28px; }
+.rec-viewer .viewer-stage { padding: 12px; color: var(--viewer-ink); }
+.rec-viewer video { max-height: 100%; max-width: 100%; cursor: pointer; border-radius: var(--r-md); }
+.rec-viewer .viewer-stage [role="alert"] { max-width: 38ch; text-align: center; }
+.rec-controls {
+  display: flex; align-items: center; justify-content: center; gap: 10px; padding: 8px 12px max(8px, env(safe-area-inset-bottom, 0px));
+  color: var(--viewer-ink); background: var(--viewer-bar); font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.rec-controls .btn { height: 36px; padding: 0; color: var(--viewer-ink); border-radius: var(--r-md); font: inherit; }
+.rec-controls .btn:hover { background: var(--viewer-hover); }
+.rec-toggle { width: 36px; }
+.rec-rate { width: 52px; }
+.rec-seek { min-width: 30px; height: 30px; flex: 1; max-width: 620px; margin: 0; cursor: pointer; accent-color: var(--viewer-ink); color-scheme: dark; }
+.rec-time { white-space: nowrap; }
+@media (max-width: 480px), (pointer: coarse) {
+  .rec-controls { gap: 6px; padding-inline: 6px; }
+  .rec-controls .btn, .rec-seek { height: 44px; }
+  .rec-toggle { width: 44px; }
+}
+.att-rec-note { font-size: 12px; color: var(--ink-3); display: inline-flex; align-items: center; gap: 4px; }
+.att-rec-frames {
+  display: flex; gap: 9px; max-width: 100%; padding: 7px 6px 3px 3px; overflow-x: auto;
+  overscroll-behavior-inline: contain; scrollbar-width: thin; scroll-padding-inline: 6px;
+}
+.att-rec-frame { position: relative; display: inline-block; flex: none; }
+.att-rec-zoom { display: block; padding: 0; border-radius: 5px; cursor: zoom-in; }
+.att-rec-frame img { display: block; height: 54px; width: auto; min-width: 42px; max-width: 92px; object-fit: contain; border-radius: 5px; background: var(--surface-2); border: var(--hairline) solid var(--edge-strong); }
+.att-rec-frame .att-rec-drop {
+  position: absolute; top: -5px; right: -5px; width: 22px; height: 22px; padding: 0; border-radius: 50%; cursor: pointer;
+  border: var(--hairline) solid var(--edge-strong); background: var(--surface-1); color: var(--ink-2);
+  box-shadow: var(--shadow); display: grid; place-items: center;
+}
+@media (hover: hover) and (pointer: fine) {
+  .att-rec-frame:not(:hover, :focus-within) .att-rec-drop { opacity: 0; pointer-events: none; }
+}
+.att-rec-frame .att-rec-drop:hover, .att-rec-frame .att-rec-drop:focus-visible { background: var(--err); color: #fff; border-color: var(--err); }
+@media (pointer: coarse) {
+  .att-rec-frame .att-rec-drop { width: 28px; height: 28px; }
+  .att-rec-act, .att-rec .att-rec-play, .att-rec .att-rec-remove { min-height: 40px; }
+  .att-rec .att-rec-remove { min-width: 40px; }
+  .attach .att-chip.att-rec { height: auto; }
+}
 .att-chip button:hover { color: var(--err); }
 .attach { flex-wrap: wrap; align-items: center; }
 .attach .att-chip { height: 28px; }
@@ -1564,7 +1608,7 @@ html[data-density='compact'] .sb-row.sess { height: 28px; padding: 0 10px 0 var(
 .sb-row .pip.err { background: var(--err); }
 .sb-row .pip::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: inherit; animation: pip-ping 1.8s var(--ease-out) infinite; }
 @keyframes pip-ping { from { transform: scale(1); opacity: 0.55; } 70%, to { transform: scale(2.8); opacity: 0; } }
-.sb-row.orch .orch-ic { color: var(--ink-3); flex: none; margin-left: -2px; }
+.sb-row.orch-wait .orch-ic { color: var(--ink-3); flex: none; margin-left: -2px; }
 .sb-row.offline .st { color: var(--ink-5); }
 .sb-more { display: flex; align-items: center; gap: 12px; height: 28px; padding: 0 10px 0 34px; }
 .sb-group.sb-sec .sb-more { padding-left: 10px; }
@@ -2361,10 +2405,8 @@ html.desktop.mac .app.no-sidebar .workbench:not(.gb) .over-head { padding-left: 
   .app.mobile .over-head { padding: 0 var(--sp-2); }
   .app.mobile .over-tabs, .app.mobile .over-desc { padding-left: var(--sp-3); padding-right: var(--sp-3); }
   .app.mobile .over-body.narrow { padding: 0 var(--sp-3) var(--sp-5); }
-  /* 编排: the workflow list above the graph (side by side leaves the graph a sliver) */
-  .app.mobile .over-page .orch { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .app.mobile .over-page .orch-side { border-right: 0; border-bottom: var(--hairline) solid var(--edge-default); max-height: 38%; }
-  .app.mobile .over-page .orch-list { flex-basis: auto; max-height: 120px; }
+  .app.mobile .orch-browse, .app.mobile .orch .orch-foot .btn { min-height:44px; }
+  .app.mobile .orch-row .icon-btn { opacity:1; }
 }
 @container (max-width: 420px) {
   .perm .actions .btn.primary { flex: 1 1 100%; }
@@ -2543,22 +2585,45 @@ html.desktop.mac .app.no-sidebar .workbench:not(.gb) .over-head { padding-left: 
 .theme-sw .pv.split::after { content: ''; position: absolute; inset: 0; background: var(--sw-bg2); clip-path: polygon(100% 0, 100% 100%, 0 100%); }
 
 /* ---- 接一个模型: quick connect (first run, the dialog, settings) ---- */
-.qc { display: flex; flex-direction: column; gap: var(--sp-3); margin-top: var(--sp-2); }
+.qc { display: flex; flex-direction: column; gap: var(--sp-3); margin-top: var(--sp-2); container: quick-connect / inline-size; }
+.qc .qc-fmt .segmented.sp-seg { flex: 1; min-width: 0; }
+.qc .qc-fmt .segmented.sp-seg > button { padding-inline: 4px; }
+.qc .qc-err { overflow-wrap: anywhere; }
+@container quick-connect (max-width: 464px) {
+  .qc-fmt { flex-direction: column; }
+  .qc .qc-fmt .qc-l { align-self: flex-start; width: auto; }
+  .qc .qc-fmt .segmented.sp-seg { width: 100%; }
+  .qc .qc-hint { margin-inline-start: 0; }
+  .qc .qc-fmt .segmented.sp-seg > button { min-height: 40px; }
+}
+@container quick-connect (max-width: 356px) {
+  .qc .qc-fmt .segmented.sp-seg { display: grid; grid-template-columns: 1fr 1fr; grid-auto-flow: row; border-radius: var(--r-row); }
+  .qc .qc-fmt .segmented::before { display: none; }
+  .qc .qc-fmt .segmented > button[aria-checked="true"] { background: var(--surface-elev); box-shadow: var(--elev-1); }
+}
 .qc-presets { display: flex; flex-wrap: wrap; gap: 6px; }
 .qc-preset { height: 28px; padding: 0 12px; border-radius: var(--r-pill); border: var(--hairline) solid var(--edge-default); background: var(--surface-0); color: var(--ink-2); font-size: var(--fs-sm); cursor: pointer; }
 .qc-preset:hover:not(.on):not(:disabled) { color: var(--ink-1); border-color: var(--edge-strong); }
 .qc-preset.on { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
 .qc-preset:disabled:not(.on) { opacity: 0.5; cursor: default; }
 .qc-f, .modal label.qc-f { display: flex; align-items: center; gap: var(--sp-3); margin: 0; font-size: var(--fs-base); color: var(--ink-2); }
-.qc-l { flex: none; width: 64px; color: var(--ink-3); font-size: var(--fs-sm); }
+.qc-l { flex: none; width: 72px; color: var(--ink-3); font-size: var(--fs-sm); }
 .qc-f .field, .modal .qc-f input { flex: 1; min-width: 0; width: auto; }
-.qc-hint { margin-left: calc(64px + var(--sp-3)); font-size: var(--fs-sm); color: var(--ink-3); line-height: 1.5; }
+.qc-hint { margin-left: calc(72px + var(--sp-3)); font-size: var(--fs-sm); color: var(--ink-3); line-height: 1.5; }
 .qc-hint a { color: var(--info); display: inline-flex; align-items: center; gap: 3px; text-decoration: none; }
 .qc-hint a:hover { text-decoration: underline; }
 .qc-status { min-height: 20px; display: flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--ink-3); }
 .qc-status .spin { width: 12px; height: 12px; border-radius: 50%; border: 1.6px solid var(--edge-default); border-top-color: var(--ink-2); animation: spin 0.9s linear infinite; flex: none; }
 .qc-err { color: var(--err); line-height: 1.5; }
 .qc-actions { display: flex; gap: var(--sp-2); }
+.qc-status:empty { display: none; }
+.qc-actions.with-cancel { justify-content: end; flex-wrap: wrap; margin-top: var(--sp-2); }
+.qc-actions.with-cancel .primary { order: 1; min-width: 76px; }
+.qc-actions.with-cancel [data-qc="force"] { order: -1; margin-inline-end: auto; }
+@container quick-connect (max-width: 464px) {
+  .qc-actions.with-cancel .btn { min-height: 42px; }
+  .qc-actions.with-cancel [data-qc="force"] { flex-basis: 100%; }
+}
 .qc-existing { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: var(--sp-2) 0; }
 .qc-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-4); }
 .qc-foot .grow { flex: 1; }

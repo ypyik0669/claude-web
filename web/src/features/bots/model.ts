@@ -18,6 +18,11 @@ export function usd(n: number): string {
   return `$${(Number.isFinite(n) ? Math.max(0, n) : 0).toFixed(2)}`;
 }
 
+/** Match the graph: budget estimates are different from an invoice, even if they round below a cent. */
+export const budgetCost = (amount: number, estimated?: boolean) =>
+  (estimated ? '≈' : '') + (amount > 0 && amount < .01 ? '$' + amount.toFixed(4) : usd(amount));
+export const estimateHint = () => tr('含估算金额。模型没有提供价格时，按 Sonnet 单价估算预算占用，实际费用以服务方账单为准。');
+
 /** a run's cost; an estimate (the model had no known price, its tokens were counted at a Sonnet-class price) says 约 */
 export function runCost(run: Pick<BotRun, 'costUsd' | 'costEstimated'>): string {
   const n = usd(run.costUsd ?? 0);

@@ -29,6 +29,28 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build:all
+      - name: Check the compiled gateway, task runtime and display stream
+        run: node scripts/harness-runtime.mjs > harness-runtime.json
+      - name: Autonomous tasks and independent review (offline)
+        run: |
+          node --import tsx --test scripts/harness-relay.test.mjs
+          node --test scripts/lib/linux-cpu.test.cjs
+          node scripts/harness-smoke.cjs --room
+          node scripts/harness-smoke.cjs --offline
+          node scripts/persistent-smoke.cjs
+          node --import tsx scripts/harness-quality.mjs --extended --out harness-quality.json
+          node --import tsx scripts/harness-quality.mjs --transfer --out harness-transfer.json
+      - name: Measure local work on each platform (no model or credentials)
+        run: |
+          node scripts/harness-bench.mjs --out harness-performance.json
+          node --expose-gc scripts/harness-history.mjs --out harness-history.json
+          node --import tsx scripts/context-bench.mjs --out harness-context.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harness-${{ matrix.os }}
+          path: harness-*.json
+          if-no-files-found: error
+          retention-days: 14
       - run: npm run build:site
         env:
           SITE_MEDIA: off # the recordings are the deploy's business; a PR check does not download them

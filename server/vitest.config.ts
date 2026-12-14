@@ -1,3 +1,4 @@
+import { fixtureSecrets } from '../scripts/lib/test-keychain.cjs';
 import { defineConfig } from 'vitest/config';
 
 /**
@@ -6,9 +7,13 @@ import { defineConfig } from 'vitest/config';
  * nothing wrong, so they run as their own group after everything else (sequence.groupOrder).
  */
 const REAL_TIME = [
+  // The plugin suite waits up to five seconds for a real directory change notification (macOS FSEvents).
+  'src/plugins/plugins.test.ts',
   'src/remote/anywhere/core/relay-link.test.ts',
   'src/remote/anywhere/core/signal.test.ts',
   'src/remote/anywhere/core/p2p.test.ts',
+  // Native peers have a real 10s ICE deadline too, independent of Vitest's test timeout.
+  'src/remote/anywhere/rtc.test.ts',
 ];
 
 // Many suites spawn real processes (mock agents via cmd.exe / node shims, fake CLIs) and tear them
@@ -18,7 +23,7 @@ const REAL_TIME = [
 export default defineConfig({
   test: {
     // the suites assert the Chinese texts (the interface's key language); a machine in English must not change them
-    env: { CLAUDE_WEB_SYSTEM_LANG: 'zh-CN' },
+    env: { CLAUDE_WEB_SYSTEM_LANG: 'zh-CN', CW_TEST_SECRETS: '1', ...fixtureSecrets() },
     // 2026-11-21: on a busy machine the source scans (packaging, grants) took 35–40 s next to the full run and the
     // 1400-path git test past its own 120 s — a different one each run, all passing alone
     testTimeout: 90_000,

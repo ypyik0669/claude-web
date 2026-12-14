@@ -110,7 +110,7 @@ export function ConvMenu(p: ConvMenuProps) {
   const keepAwake = desktop && !remote && <KeepAwakeRow sessionId={s.sessionId} />;
   const background = <button data-act="background" onClick={act(() => openBackground(s.sessionId))}><Icon name="tasks" size={14} /> <span className="grow">{tr('后台任务')}</span>{bgRunning > 0 && <span className="menu-value">{bgRunning}</span>}</button>;
   // the ring's card (or a phone's sheet of the numbers) — also when there is no ring yet (an agent that reports no context)
-  const usage = <button data-act="usage" onClick={act(() => { if (tile.wb !== 'live') patch({ wb: 'live' }); requestAnimationFrame(() => showUsageCard(tile.id)); })}><Icon name="usage" size={14} /> {tr('本对话用量')}</button>;
+  const usage = <button data-act="usage" onClick={act(() => { if (tile.wb !== 'live') patch({ wb: 'live' }); requestAnimationFrame(() => showUsageCard(tile.id, tile.sessionId ?? undefined)); })}><Icon name="usage" size={14} /> {tr('本对话用量')}</button>;
   const pin = !gone && <button data-act="pin" onClick={act(() => st().setSessionMeta(s.sessionId, { pinned: !meta?.pinned }))}><Icon name="pin" size={14} /> {meta?.pinned ? tr('取消置顶') : tr('置顶')}</button>;
   const explorer = !remote && !phone && <button data-act="explorer" onClick={act(() => ws.request({ kind: 'shell.open', path: s.cwd }))}><Icon name="folder" size={14} /> {tr('在资源管理器打开')}</button>;
   const vscode = !remote && !phone && <button data-act="vscode" onClick={act(() => ws.request({ kind: 'shell.open', path: s.cwd, app: 'code' }))}><Icon name="keyboard" size={14} /> {tr('在 VS Code 打开')}</button>;

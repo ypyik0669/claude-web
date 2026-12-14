@@ -1,9 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { codexConfigHint } from './codex-config-hint.js';
-import { modelLabel, modelsFor } from '../models/catalog.js';
+import { effortLevels, modelsFor } from '../models/catalog.js';
 import { randomUUID } from 'node:crypto';
 import type { AgentKind, AttachmentRef, EffortLevel, OpenSessionParams, PermissionMode, PermissionRequestEvent, PermissionResponse, ReportedModel, RunnerState, SessionInfoSnapshot } from '../protocol.js';
-import { codexReported } from './reported-models.js';
+import { codexModelPages, codexReported } from './reported-models.js';
 import { JsonRpcProcess } from './jsonrpc.js';
 import { insertCodexConfig } from '../memory/launcher.js';
 import { codexElicitationTool, codexWebToolsGiven, insertWebCodexConfig, isCodexToolApproval, isServerGatedCodexElicitation, type WebToolsGiven } from '../web/launcher.js';
@@ -21,11 +21,8 @@ interface PendingPerm { event: PermissionRequestEvent; resolve: (r: any) => void
 /** The answer to an MCP elicitation (codex app-server McpServerElicitationRequestResponse); nothing remembered. */
 const elicitationAnswer = (action: 'accept' | 'decline' | 'cancel') => ({ action, content: null, _meta: null });
 
-// Codex's own ladder, verbatim: low | medium | high | xhigh | max | ultra. `max` and `ultra` are real
-// members here (unlike Claude, where the top rung is a separate ultracode flag).
 /** How long a resume waits for the mirror to take in the Codex CLI's turns before going ahead anyway. */
 const MIRROR_SYNC_MS = 20_000;
-const EFFORT_MAP: Record<EffortLevel, string> = { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max', ultra: 'ultra' };
 
 /**
  * OpenAI Codex via `codex app-server` (JSON-RPC v2 over stdio): thread/start|resume → turn/start,
@@ -50,10 +47,9 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
   private queue: { text: string; images?: { mediaType: string; data: string }[]; compact?: boolean }[] = [];
   /** the turn in flight is the user's /compact (its 「上下文已压缩」 line says so) */
   private manualCompact = false;
-  /** compactions drawn already: `contextCompaction` item ids, and whether this turn had one (the deprecated
-   *  `thread/compacted` notification, sent beside the item by some versions, alone by older ones, is then a repeat) */
+  /** The same compaction may arrive on both protocols in either order. Only the item carries an id. */
   private compactionsSeen = new Set<string>();
-  private compactedThisTurn = false;
+  private legacyCompact = false;
   /** how full the context was when the compaction in progress began (its line's 「N tok」) */
   private compactFrom?: number;
   private closed = false;
@@ -123,14 +119,15 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
   }
 
   private async start(params: OpenSessionParams) {
-    // a thread to resume: the mirror first takes in what the Codex CLI wrote to it meanwhile (alongside the app-server
-    // starting; bounded, a slow read must not hold the conversation up)
-    const prior = params.sessionId ? await this.transcripts.head(this.sessionId).catch(() => null) : null;
-    const synced = prior?.nativeSessionId && this.hooks.beforeResume
-      ? Promise.race([this.hooks.beforeResume().catch(() => {}), new Promise((r) => setTimeout(r, MIRROR_SYNC_MS).unref?.())])
-      : Promise.resolve();
-    void synced.then(() => this.markMirrorReady());
     try {
+      await this.transcripts.ensure({ agent: this.kind, cwd: this.cwd, title: '', createdAt: Date.now(), sessionId: this.sessionId, model: this.model });
+      // A resume takes the CLI's own turns first, alongside app-server startup. Bound the wait.
+      const prior = params.sessionId ? await this.transcripts.head(this.sessionId).catch(() => null) : null;
+      const synced = prior?.nativeSessionId && this.hooks.beforeResume
+        ? Promise.race([this.hooks.beforeResume().catch(() => {}), new Promise((r) => setTimeout(r, MIRROR_SYNC_MS).unref?.())])
+        : Promise.resolve();
+      void synced.then(() => this.markMirrorReady());
+      if (this.closed) return;
       // the shared memory store and 联网 (web search + the built-in browser), injected as `-c` overrides so
       // ~/.codex/config.toml is never touched
       const args = insertWebCodexConfig(insertCodexConfig(this.launch.args, { cwd: this.cwd, sessionId: this.sessionId, agent: this.kind }), { sessionId: this.sessionId });
@@ -148,7 +145,6 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
       await rpc.request('initialize', { clientInfo: { name: 'claude-web', title: 'Claude Web', version: '0.1.0' }, capabilities: null }, 60_000);
       rpc.notify('initialized', {});
       const pol = this.policy();
-      if (!(await this.transcripts.exists(this.sessionId))) await this.transcripts.create({ agent: this.kind, cwd: this.cwd, title: '', createdAt: Date.now(), sessionId: this.sessionId, model: this.model });
       const head = await this.transcripts.head(this.sessionId);
       let thread: any = null;
       if (params.sessionId && head?.nativeSessionId) {
@@ -171,9 +167,11 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
       this.threadId = thread.id;
       let rawModels: any[] = [];
       try {
-        const ml = await rpc.request('model/list', {}, 30_000);
-        rawModels = ml?.data ?? [];
-        const reported = (ml?.data ?? []).filter((m: any) => !m.hidden).map((m: any) => ({ value: m.model, displayName: m.displayName ?? modelLabel('codex', m.model), description: m.description ?? '', supportsEffort: (m.supportedReasoningEfforts ?? []).length > 0, supportedEffortLevels: (m.supportedReasoningEfforts ?? []).map((e: any) => e.reasoningEffort ?? e).filter((e: any) => typeof e === 'string') }));
+        rawModels = await codexModelPages(rpc, 30_000);
+        const reported = codexReported(rawModels).map(({ value, displayName, description, supportedEffortLevels }) => {
+          const levels = supportedEffortLevels ?? effortLevels('codex', value);
+          return { value, displayName, description: description ?? '', supportsEffort: levels.length > 0, supportedEffortLevels: levels };
+        });
         this.info.models = reported.length ? reported : modelsFor('codex');
       } catch { /* optional */ }
       // (not for a gateway profile: the models behind the gateway are never in the ChatGPT account's list)
@@ -188,11 +186,14 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
         this.model = pick; this.synth.setModel(pick); this.info.model = pick;
         await this.transcripts.patchHead(this.sessionId, { model: pick });
       }
+      this.checkPersistence();
+      if (this.closed) return;
       this.push(this.synth.init({ cwd: this.cwd, permissionMode: this.permissionMode, version: 'codex', agent: this.kind }));
       this.setState('idle');
       this.emit('info', this.info);
       this.flush();
     } catch (e: any) {
+      if (this.closed) return;
       const tail = this.rpc?.stderrTail ?? '';
       // its configuration could not be read: what is wrong and how to fix it, not the raw log
       const hint = codexConfigHint(e.message, tail);
@@ -202,7 +203,13 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
 
   private onNotification(method: string, p: any) {
     switch (method) {
-      case 'turn/started': this.turnId = p?.turn?.id ?? null; this.compactedThisTurn = false; break;
+      case 'turn/started':
+        if (p?.threadId && p.threadId !== this.threadId) break;
+        this.turnId = p?.turn?.id ?? null;
+        this.compactionsSeen.clear();
+        this.legacyCompact = false;
+        if (!this.manualCompact) this.compactFrom = undefined;
+        break;
       case 'item/agentMessage/delta': this.pushAll(this.synth.delta('text', p.delta ?? '')); break;
       case 'account/rateLimits/updated': {
         const rl = p.rateLimits ?? {};
@@ -217,8 +224,11 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
       case 'warning': this.push(this.synth.systemNote(`Codex：${p.message ?? ''}`, 'warning')); break;
       case 'mcpServer/startupStatus/updated': if (p.status === 'failed') this.push(this.synth.systemNote(tr('Codex MCP「{name}」启动失败：{error}', { name: p.name, error: p.error ?? '' }), 'warning')); break;
       case 'item/reasoning/textDelta': case 'item/reasoning/summaryTextDelta': this.pushAll(this.synth.delta('thinking', p.delta ?? '')); break;
-      case 'item/started': this.onItem(p.item, false); break;
-      case 'item/completed': this.onItem(p.item, true); break;
+      case 'item/started':
+      case 'item/completed':
+        if (p.item?.type === 'contextCompaction' && !this.ownCompaction(p)) break;
+        this.onItem(p.item, method === 'item/completed');
+        break;
       case 'item/commandExecution/outputDelta': { const it = this.items.get(p.itemId); if (it) it.output += p.delta ?? ''; break; }
       // only this thread's: sub-agent threads report their own cumulative totals on the same connection. The context
       // figure goes to the composer's ring as each call reports it (not recorded: one line per model call)
@@ -228,7 +238,7 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
         break;
       }
       // deprecated beside the `contextCompaction` item, the only word of a compaction from older Codex versions
-      case 'thread/compacted': if (!p?.threadId || p.threadId === this.threadId) this.onCompacted(); break;
+      case 'thread/compacted': if (this.ownCompaction(p)) this.onCompacted(); break;
       case 'error': if (!p?.willRetry) this.push(this.synth.systemNote(tr('Codex 错误：{message}', { message: p?.error?.message ?? '' }), 'error')); break;
       case 'turn/completed': this.onTurnCompleted(p?.turn); break;
       case 'thread/name/updated': if (p?.name) void this.transcripts.patchHead(this.sessionId, { title: p.name }); break;
@@ -236,12 +246,18 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
     }
   }
 
+  private ownCompaction(p: { threadId?: string; turnId?: string } | undefined) {
+    return (!p?.threadId || p.threadId === this.threadId) && (!p?.turnId || !this.turnId || p.turnId === this.turnId);
+  }
+
   private onItem(item: any, completed: boolean) {
     if (item?.type === 'contextCompaction') {
       // its 「…（N tok）」 is how full the context was before: the summary call and the count after it arrive before the
       // item completes (real Codex 0.163: 36K for the summary call, then 27K, then the item — the context had been 46K)
+      const id = typeof item.id === 'string' ? item.id : undefined;
+      if (id && this.compactionsSeen.has(id)) return;
       if (!completed) this.compactFrom ??= this.usage.context()?.totalTokens;
-      else this.onCompacted(typeof item.id === 'string' ? item.id : undefined);
+      else this.onCompacted(id);
       return;
     }
     this.pushAll(codexItemMessages(this.synth, this.items, item, completed));
@@ -258,9 +274,19 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
    * 「上下文已压缩」 line a Claude conversation gets (it was silent: the ring stayed full and nothing said why).
    */
   private onCompacted(itemId?: string) {
-    if (itemId ? this.compactionsSeen.has(itemId) : this.compactedThisTurn) return;
-    if (itemId) this.compactionsSeen.add(itemId);
-    this.compactedThisTurn = true;
+    if (itemId) {
+      this.compactionsSeen.add(itemId);
+      // The old notification already announced this one. Claim that notice exactly once, so a
+      // second real compaction in a long turn still gets its own record, even at the same token count.
+      if (this.legacyCompact) {
+        this.legacyCompact = false;
+        this.compactFrom = undefined;
+        return;
+      }
+    } else {
+      if (this.legacyCompact || this.compactionsSeen.size) return;
+      this.legacyCompact = true;
+    }
     const pre = this.compactFrom ?? this.usage.context()?.totalTokens;
     this.compactFrom = undefined;
     this.push(this.synth.compactBoundary(this.manualCompact ? 'manual' : 'auto', pre));
@@ -268,7 +294,7 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
 
   private onTurnCompleted(turn: any) {
     const status = turn?.status;
-    const ok = status === 'completed' || status === 'interrupted';
+    const ok = status === 'completed';
     this.pushAll(this.synth.endTurn({ ok, error: turn?.error?.message, stopReason: status, usage: this.usage.turn(), context: this.ringFigure() }));
     this.turnActive = false;
     this.manualCompact = false;
@@ -372,7 +398,7 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
     const input: any[] = [{ type: 'text', text: next.text, text_elements: [] }];
     for (const im of next.images ?? []) input.push({ type: 'image', url: `data:${im.mediaType};base64,${im.data}` });
     const pol = this.policy();
-    this.rpc.request('turn/start', { threadId: this.threadId, input, model: this.model ?? null, effort: this.effort ? EFFORT_MAP[this.effort] : null, approvalPolicy: pol.approvalPolicy, sandboxPolicy: null }, 0).then((r) => { this.turnId = r?.turn?.id ?? this.turnId; }, (e) => {
+    this.rpc.request('turn/start', { threadId: this.threadId, input, model: this.model ?? null, effort: this.effort ?? null, approvalPolicy: pol.approvalPolicy, sandboxPolicy: null }, 0).then((r) => { this.turnId = r?.turn?.id ?? this.turnId; }, (e) => {
       this.pushAll(this.synth.endTurn({ ok: false, error: e.message }));
       this.turnActive = false;
       if (!this.closed && this.state !== 'error') { this.setState('idle'); this.flush(); }
@@ -385,8 +411,31 @@ export class CodexDriver extends EventEmitter implements AgentDriver {
     if (this.rpc && this.threadId && this.turnId) await this.rpc.request('turn/interrupt', { threadId: this.threadId, turnId: this.turnId }, 15_000).catch(() => {});
   }
   async setPermissionMode(mode: PermissionMode) { this.permissionMode = mode; this.info.permissionMode = mode; this.emit('info', this.info); }
-  async setModel(model: string) { this.model = model; this.synth.setModel(model); this.info.model = model; this.emit('info', this.info); await this.transcripts.patchHead(this.sessionId, { model }); }
-  async setEffort(effort: EffortLevel) { this.effort = effort; this.info.effort = effort; this.emit('info', this.info); }
+  private levels() {
+    return this.info.models?.find((m) => m.value === this.model)?.supportedEffortLevels ?? effortLevels('codex', this.model);
+  }
+  private checkPersistence() {
+    if (this.effort !== 'persistent') return;
+    const levels = this.levels();
+    if (levels.includes('persistent')) return;
+    // Null would leave the app-server's last effort active across a model switch.
+    this.effort = this.info.effort = levels.includes('medium') ? 'medium' : levels[0];
+    this.push(this.synth.systemNote(tr('当前 Codex 模型没有提供 Persistent，已退出该模式。'), 'warning'));
+  }
+  async setModel(model: string) {
+    this.model = model;
+    this.synth.setModel(model);
+    this.info.model = model;
+    this.checkPersistence();
+    this.emit('info', this.info);
+    await this.transcripts.patchHead(this.sessionId, { model });
+  }
+  async setEffort(effort: EffortLevel) {
+    if (!this.levels().includes(effort)) throw new Error(tr('这个模型不支持所选的 Effort 档位'));
+    this.effort = effort;
+    this.info.effort = effort;
+    this.emit('info', this.info);
+  }
   async close() {
     this.closed = true;
     await this.interrupt();

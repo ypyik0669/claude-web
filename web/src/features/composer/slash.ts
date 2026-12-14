@@ -10,6 +10,16 @@ import { normalizeCommands } from '../../../../server/src/runtime/slash-commands
 export type SlashGroupId = 'commands' | 'skills' | 'other';
 export const GROUP_ORDER: readonly SlashGroupId[] = ['commands', 'skills', 'other'];
 
+/** Only an entire "on"/"off" is a switch. Keep "on Windows …" and code indentation intact. */
+export function parsePersistent(text: string) {
+  const m = /^\/persistent(?=\s|$)/i.exec(text);
+  if (!m) return;
+  const rest = text.slice(m[0].length).replace(/^[ \t]*\r?\n|^[ \t]+/, '');
+  const flag = rest.trim().toLowerCase();
+  if (!flag || flag === 'on' || flag === 'off') return { enable: flag !== 'off', prompt: '' };
+  return { enable: true, prompt: rest };
+}
+
 export interface SlashItem {
   cmd: SlashCommandInfo;
   group: SlashGroupId;

@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { leftInside, MENU_ORIGIN, menuOrigin, placeMenu, samePlacement, withOrigin } from './place';
+import { fitHorizontal, leftInside, MENU_ORIGIN, menuOrigin, placeMenu, samePlacement, withOrigin } from './place';
+
+it('converges when rounding or a narrow viewport leaves no room for the second margin', () => {
+  for (const vw of [0, 15, 280, 359, 359.5, 700]) {
+    for (const width of [0, 221, 345, 408]) {
+      for (const anchor of [{ left: 470 }, { right: 8 }]) {
+        const pos = fitHorizontal({ ...anchor, maxHeight: 200 }, width, vw);
+        if (pos) {
+          expect(pos.left).toBeGreaterThanOrEqual(8);
+          expect(fitHorizontal(pos, width, vw)).toBeNull();
+        }
+      }
+    }
+  }
+  expect(fitHorizontal({ right: 10, maxHeight: 280 }, 346, 360)?.left).toBe(8);
+});
 
 const rect = (top: number, bottom: number, left = 600, right = 700) => ({ top, bottom, left, right });
 

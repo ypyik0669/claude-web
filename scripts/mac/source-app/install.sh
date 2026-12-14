@@ -43,6 +43,11 @@ rm -f "$res/Assets.car"
 plutil -remove CFBundleIconName "$new/Contents/Info.plist" 2> /dev/null || true
 
 plutil -replace CFBundleIdentifier -string com.claude-web.source-launcher "$new/Contents/Info.plist"
+# no place in the Dock (LSUIElement): it starts Electron as its own child, so that the Documents permission it was given
+# covers the app's reads, and macOS keeps an app that quit while a child app of its runs in the Dock as "running in the
+# background" — a second Claude Web icon next to the app's own. Its progress window and alerts still show (it activates
+# itself first: launcher.applescript).
+plutil -replace LSUIElement -bool true "$new/Contents/Info.plist"
 # osacompile signed it ad hoc and its files have changed since: sign again (Apple silicon runs nothing unsigned)
 codesign --force --deep --sign - "$new" 2> /dev/null
 codesign --verify --deep --strict "$new"

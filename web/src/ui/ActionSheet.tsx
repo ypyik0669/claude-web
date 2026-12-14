@@ -63,7 +63,7 @@ const SEAL = {
  * `tall`: up to 92% of the screen instead of 82%, and the menu scrolls inside itself (the model menu's list under its
  * search box, the project menu's folders).
  */
-export function ActionSheet({ onClose, tall, children }: { onClose: (refocus: boolean) => void; tall?: boolean; children: ReactNode }) {
+export function ActionSheet({ onClose, tall, closeLabel, children }: { onClose: (refocus: boolean) => void; tall?: boolean; closeLabel?: string; children: ReactNode }) {
   const layer = useRef<HTMLDivElement>(null);
   const scrim = useRef<HTMLDivElement>(null);
   const sheet = useRef<HTMLDivElement>(null);
@@ -165,7 +165,7 @@ export function ActionSheet({ onClose, tall, children }: { onClose: (refocus: bo
       <div ref={sheet} className={clsx('as-sheet', tall && 'tall')} onAnimationEnd={(e) => { if (e.target === e.currentTarget) setEntering(false); }}>
         <div className="as-grab" aria-hidden onPointerDown={grabDown} onPointerMove={grabMove} onPointerUp={(e) => grabEnd(e, false)} onPointerCancel={(e) => grabEnd(e, true)}><i /></div>
         <div ref={body} className="as-body">{children}</div>
-        <div className="as-foot"><button type="button" className="as-cancel" onClick={() => shut(true)}>{tr('取消')}</button></div>
+        <div className="as-foot"><button type="button" className="as-cancel" onClick={() => shut(true)}>{closeLabel ?? tr('取消')}</button></div>
       </div>
     </div>,
     document.body,

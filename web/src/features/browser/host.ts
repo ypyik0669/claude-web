@@ -15,6 +15,7 @@ import { desktop } from '@/desktop';
 import { loadable } from './url';
 import { tr } from '@/i18n';
 import { installRecordActions, maybeRecordActions } from './record-actions';
+import { sweepTabs, touchTab, wakeTab } from './tab-sleep';
 
 // the user's new pages are made in the profile 保留 Cookie gives them (state.ts cannot read the settings itself)
 setPartitionSource(() => partitionsFor(cookiesMode(useStore.getState().settings)).user);
@@ -25,6 +26,12 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 async function onScreen(tabId: string): Promise<void> {
   const laidOut = () => { const el = guestElOf(tabId); return !!el && el.offsetWidth > 0 && el.offsetHeight > 0; };
   if (!tabOf(tabId)?.src || laidOut()) return;
+  // a tab put to sleep (tab-sleep.ts) gets its page back where it is, behind the one the user looks at — not by
+  // being brought to the front
+  if (wakeTab(tabId)) {
+    for (let i = 0; i < 20 && !laidOut(); i++) await sleep(50);
+    if (laidOut()) return;
+  }
   showPanel('browser');
   frontTab(tabId);
   for (let i = 0; i < 30 && !laidOut(); i++) await sleep(50);
@@ -126,6 +133,8 @@ async function carryOutNow(c: BrowserCommand, signal: AbortSignal): Promise<Brow
 }
 
 async function inTab(id: string, op: BrowserCommand['op'], args: Record<string, unknown>, signal: AbortSignal): Promise<BrowserAnswer> {
+  // an Agent working in a tab keeps it awake (tab-sleep.ts): its idle time counts from the end of its last operation
+  touchTab(id);
   await onScreen(id);
   // mouse and keyboard by position go by what is drawn, and answer with a picture of it
   if (op === 'screenshot' || op === 'computer' || op === 'hover' || op === 'drag') await inFront(id);
@@ -135,6 +144,7 @@ async function inTab(id: string, op: BrowserCommand['op'], args: Record<string, 
     return await runOp(pageOf(id), op, args, { signal });
   } finally {
     patchTab(id, { busy: false });
+    touchTab(id);
   }
 }
 
@@ -224,8 +234,9 @@ export function installBrowserHost(): () => void {
 
 // for scripts/browser-smoke.cjs: drive an operation without a server in between, and look at the tabs
 // (`siteOf`: the host the server's site check would judge for the conversation's tab now — the scripts send it as `site`
-// the way the server does, service.ts gated)
+// the way the server does, service.ts gated; `sweepTabs(ms)`: put to sleep what would be due `ms` from now)
 (window as unknown as { __cwBrowser?: unknown }).__cwBrowser = {
   carryOut, state: useBrowser, canHost: hasWebview, checkPage: (tabId: string) => checkPage(pageOf(tabId)),
   siteOf: (sessionId: string) => { const t = agentTab(sessionId); return t ? hostOf(pageOf(t.id).url() || t.url) : ''; },
+  sweepTabs: (ms = 0) => sweepTabs(Date.now() + ms, desktop?.guestCanSleep),
 };

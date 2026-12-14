@@ -1,0 +1,146 @@
+/* One disclosure per batch, at the same optical left edge as a thinking block.
+   Only the open branch has a surface. Status is always text or an icon as well as colour. */
+.trail.activity {
+  --act-color: var(--accent-text);
+  --act-row: 34px;
+  --act-line: color-mix(in oklab, var(--ink-3) 33%, transparent);
+  --act-panel: color-mix(in oklab, var(--surface-2) 52%, var(--surface-0));
+  min-width: 0;
+  container: activity / inline-size;
+  border-radius: 15px;
+}
+/* Inserting hundreds of steps changes the turn's grid height. Anchoring just the
+   list still lets Chromium move the entire turn while the reader opens it. */
+.turn:has(.activity.expanded) { overflow-anchor: none; }
+.trail.activity[data-state="done"] { --act-color: var(--ok); }
+.trail.activity[data-state="failed"] { --act-color: var(--err); }
+.trail.activity[data-state="waiting"] { --act-color: var(--warn); }
+.trail.activity[data-state="stopped"] { --act-color: var(--ink-3); }
+.trail.activity.expanded {
+  background: var(--act-panel);
+  box-shadow: inset 0 0 0 var(--hairline) var(--edge-subtle);
+  padding: 4px 5px 5px;
+}
+.trail.activity.running.expanded {
+  background: linear-gradient(110deg, color-mix(in oklab, var(--act-color) 5%, transparent), transparent 53%), var(--act-panel);
+}
+.activity-head, .activity-toggle { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.activity-toggle {
+  padding: 4px 7px 4px 4px; border-radius: 10px; text-align: start;
+  font: inherit; min-height: 32px; max-width: 100%; color: var(--ink-3);
+}
+.activity.expanded .activity-toggle { flex: 1; min-height: 36px; }
+.activity-toggle:hover, .activity-head .tl-all:hover, .activity .tl.prior button:hover {
+  color: var(--ink-1); background: var(--layer-hover);
+}
+.activity-mark {
+  flex: none; display: grid; place-items: center; width: 22px; height: 22px; border-radius: 8px;
+  color: var(--act-color); background: color-mix(in oklab, var(--act-color) 12%, transparent);
+}
+.activity[data-state="done"] .activity-mark svg { stroke-width: 2.15; }
+.activity-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity.expanded .activity-label { color: var(--ink-1); font-weight: 550; }
+.activity-count, .activity-state, .activity-head .tl-all {
+  flex: none; font-size: var(--fs-meta); white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.activity-count { color: var(--ink-3); }
+.activity-state {
+  display: inline-flex; align-items: center; gap: 6px; border-radius: 30px;
+  padding: 2px 8px; line-height: 18px; margin-left: auto; color: var(--act-color);
+  background: color-mix(in oklab, var(--act-color) 9%, transparent);
+}
+.activity-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.activity-head .tl-all { color: var(--ink-3); min-height: 30px; padding: 0 8px; border-radius: 8px; }
+.activity-head .tl-all svg { display: none; }
+.activity-head .tl-all[aria-pressed="false"] svg { transform: rotate(180deg); }
+.activity .chev { flex: none; color: var(--ink-4); transition: transform 180ms var(--ease-out); }
+.activity-toggle[aria-expanded="true"] .chev, .activity .tool-head.open > .chev { transform: rotate(90deg); }
+
+/* A branch ends at the centre of its last row, even with a diff or a child list open. */
+.activity > .fold-box > .fold-in > .tl-rows {
+  background: var(--surface-0); padding: 6px 7px 6px 15px; border-radius: 11px;
+}
+.activity .tl-rows .tl { --branch: var(--act-line); position: relative; min-width: 0; padding-left: 19px; }
+.activity .tl-rows > .tl::before, .activity .tl-rows > .tl:not(:last-child)::after {
+  content: ''; position: absolute; pointer-events: none; left: 0; top: 0; border-left: 1px solid var(--act-line);
+}
+.activity .tl-rows > .tl::before {
+  width: 16px; height: calc(var(--act-row) / 2); border-bottom: 1px solid var(--branch); border-bottom-left-radius: 10px;
+}
+.activity .tl-rows > .tl:not(:last-child)::after { bottom: 0; }
+.activity .tl-rows > .tl.active { --branch: var(--accent-text); }
+.activity .tl-rows > .tl.waiting { --branch: var(--warn); }
+.activity .tl-rows > .tl.failed { --branch: var(--err); }
+.activity .tl-rows > .tl:is(.active,.waiting,.failed)::before { border-left-color: var(--branch); }
+.activity .tl.group > .fold-box > .fold-in > .tl-rows { margin-left: 14px; }
+.activity .tl.prior button, .trail.activity .tl > .tool-head {
+  height: var(--act-row); padding: 0 6px; margin: 0; gap: 9px; font-size: var(--fs-sm);
+  border-radius: 8px; min-width: 0; max-width: 100%;
+}
+.activity .tl.prior button { display: flex; align-items: center; color: var(--ink-3); font-size: var(--fs-meta); }
+.activity .tl.prior button span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.activity .tl > .tool-head .summary {
+  font-size: var(--fs-meta); line-height: 1.6; padding: 0; background: transparent; color: var(--ink-3);
+}
+.activity .tl > .tool-head .name, .activity .tl > .tool-head .verb, .activity .tl > .tool-head .st {
+  max-width: 44%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.activity .tl > .tool-head .verb { flex-shrink: 1; }
+.activity .tl > .tool-head .sgw.done { color: var(--ink-3); }
+.activity .tl > .tool-head .st.dur { color: var(--ink-3); }
+.activity .tl.active > .tool-head .name, .activity .tl.active > .tool-head .sgw { color: var(--accent-text); }
+.activity .sgw .spin {
+  width: 14px; height: 14px; border: 2px solid color-mix(in oklab, currentColor 22%, transparent);
+  border-top-color: currentColor; border-right-color: currentColor; animation-duration: .95s;
+}
+.activity .tl:is(.active, .open) > .tool-head .summary { color: var(--ink-1); }
+.activity .tl.active > .tool-head { background: color-mix(in oklab, var(--accent-text) 5%, transparent); }
+.activity .tl.waiting > .tool-head { background: color-mix(in oklab, var(--warn) 7%, transparent); }
+.activity .tl.failed > .tool-head { background: color-mix(in oklab, var(--err) 6%, transparent); }
+.activity .tl > .tool-head:hover, .activity .tl.open > .tool-head { background: var(--layer-hover); }
+.activity .tl > .fold-box .tool-out { margin: 4px 3px 10px 14px; padding: 0 0 0 14px; border-left: 1px solid var(--act-line); }
+.activity .tl > .tool-head .st:not(:last-of-type) { flex-shrink: 1; }
+.activity .tl > .tool-head .icon-btn { margin-inline: -3px; }
+.activity .tl.enter { animation: activity-in 230ms var(--ease-out) backwards; }
+@keyframes activity-in { from { opacity: 0; transform: translateY(4px); } }
+html[data-density='compact'] .trail.activity { --act-row: 29px; }
+.app.mobile .trail.activity { --act-row: 44px; }
+.app.mobile .activity-toggle, .app.mobile .activity-head .tl-all { min-height: 44px; }
+@container activity (max-width: 460px) {
+  .activity-head, .activity-toggle, .trail.activity .tl > .tool-head { gap: 6px; }
+  .activity-head .tl-all { min-width: 44px; display: grid; place-items: center; }
+  .activity-head .tl-all span { display: none; }
+  .activity-head .tl-all svg { display: block; }
+  .activity .tl > .tool-head .verb { display: none; }
+  .activity .tl-rows .tl { padding-left: 13px; }
+  .activity .tl-rows > .tl::before { width: 11px; }
+  .activity .tl > .fold-box .tool-out { margin-left: 0; padding-left: 6px; }
+  .activity .tl > .tool-head .st { max-width: 42%; }
+}
+@container activity (max-width: 355px) {
+  .activity-head { gap: 0; }
+  .activity-toggle { padding-right: 1px; }
+  .activity-head .tl-all { padding: 0; }
+  .activity-state { padding: 2px 6px; }
+  .activity .tl > .tool-head .st:not(:last-of-type) { display: none; }
+}
+/* A docked inspector can leave a much narrower column than the phone layout. */
+@container activity (max-width: 255px) {
+  .activity-state, .activity .tl > .tool-head .st { display: none; }
+  .activity-head .tl-all { min-width: 32px; }
+  .activity-toggle, .trail.activity .tl > .tool-head { gap: 4px; padding-inline: 3px; }
+  .activity .tl > .tool-head .name { max-width: 30%; }
+}
+@container activity (max-width: 165px) {
+  .activity-count, .activity .tl > .tool-head .chev, .activity .tl.prior button svg { display: none; }
+  .activity > .fold-box > .fold-in > .tl-rows { padding: 3px; }
+  .activity .tl-rows .tl { padding-left: 0; }
+  .activity .tl-rows > .tl::before, .activity .tl-rows > .tl::after { display: none; }
+  .activity .tl > .tool-head .name { flex-shrink: 1; }
+  .activity .tl > .tool-head .icon-btn { position: absolute; right: 5px; }
+  .activity .tl > .tool-head .icon-btn:is(:hover, :focus-visible) { background: var(--surface-2); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .activity .tl.enter, .activity .sgw .spin { animation: none; }
+  .activity .chev { transition: none; }
+}

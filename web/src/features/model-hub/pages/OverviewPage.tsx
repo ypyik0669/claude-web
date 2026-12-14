@@ -113,6 +113,7 @@ export function OverviewPage() {
   const accounts = useGateway((s) => s.accounts);
   const sources = useGateway((s) => s.sources);
   const catalog = useGateway((s) => s.catalog);
+  const addSource = () => openAddSource(undefined, () => { void useGateway.getState().load().catch(() => {}); });
   const status = useGateway((s) => s.status);
   const providers = useStore((s) => s.providers);
   const engine = useStore((s) => s.engine);
@@ -212,7 +213,7 @@ export function OverviewPage() {
           <span className="hub-guide-icon"><Icon name="gateway" size={22} /></span>
           <h3>{tr('先添加一个上游')}</h3>
           <p>{tr('概览会显示来源的健康、请求曲线和用量。接一个模型或登录一个账号就能开始。')}</p>
-          <button className="btn" onClick={() => openAddSource(undefined, () => { void useGateway.getState().load().catch(() => {}); })}><Icon name="plus" size={13} /> {tr('添加上游')}</button>
+          <button className="btn" data-id="available-sources" onClick={addSource}><Icon name="plus" size={13} /> {tr('添加上游')}</button>
         </div>
       </div>
     );
@@ -325,10 +326,10 @@ export function OverviewPage() {
                 <span className="k">{tr('运行时')}</span>
                 <span className="v">{engine ? `${engine.runtime}${engine.version ? ` ${engine.version}` : ''}` : '—'}</span>
               </button>
-              <button type="button" className="hub-intel-row" onClick={() => showHubPage('plugins')}>
-                <span className="hub-ic"><Icon name="puzzle" size={13} /></span>
+              <button type="button" className="hub-intel-row" data-id="available-sources" onClick={addSource}>
+                <span className="hub-ic"><Icon name="plus" size={13} /></span>
                 <span className="k">{tr('可添加的来源')}</span>
-                <span className="v">{catalog.length}</span>
+                <span className="v">{catalog.filter((c) => !c.retired).length}</span>
               </button>
             </div>
           </section>

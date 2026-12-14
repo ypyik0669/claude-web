@@ -29,6 +29,8 @@ export interface ResumeChoice { providerId?: string; model?: string; permissionM
 export function mergeResume(prev: ResumeChoice | undefined, patch: ResumeChoice): ResumeChoice {
   const next = { ...prev, ...patch };
   if (patch.effort !== undefined && patch.ultracode === undefined && next.ultracode) next.ultracode = false;
+  if (next.effort === 'persistent' && (next.ultracode ||
+      (patch.effort === undefined && (patch.model !== undefined || patch.providerId !== undefined)))) delete next.effort;
   return next;
 }
 
@@ -36,6 +38,12 @@ interface ResumeSource {
   info?: SessionInfoSnapshot;
   resume?: ResumeChoice;
   conv: { items: readonly unknown[] };
+}
+
+// The last live effort can sit in info even when the local edit only mentions
+// a provider. Resolve the same way for the caption and the outgoing WS request.
+function withLastEffort(o: ResumeSource) {
+  return mergeResume({ effort: o.info?.effort ?? undefined, ultracode: o.info?.ultracode }, o.resume ?? {});
 }
 
 /** The model of the last top-level answer (not a subagent's; Claude Code's `<synthetic>` error lines skipped). */
@@ -59,7 +67,7 @@ export function lastAssistantModel(items: readonly unknown[]): string | undefine
  * return it (re-review M-2).
  */
 export function resumeView(o: ResumeSource, meta: { providerId?: string; permissionMode?: PermissionMode } | undefined, defaultMode?: PermissionMode, serverMode?: PermissionMode): { providerId: string; model?: string; permissionMode: PermissionMode; effort?: EffortLevel; ultracode: boolean; lastModel?: string } {
-  const r = o.resume ?? {};
+  const r = withLastEffort(o);
   return {
     // live info knows the provider it ran on (none = the agent's own login); before that, the recorded one
     providerId: r.providerId ?? (o.info ? o.info.providerId || 'claude' : meta?.providerId ?? 'claude'),
@@ -69,8 +77,8 @@ export function resumeView(o: ResumeSource, meta: { providerId?: string; permiss
     // window's copy of the record and the default — a stale copy, or none for a conversation on another machine,
     // showed 每步询问 while the send ran in 完全放开 (2026-10-26 QA)
     permissionMode: r.permissionMode ?? o.info?.permissionMode ?? serverMode ?? meta?.permissionMode ?? defaultMode ?? 'default',
-    effort: r.effort ?? o.info?.effort ?? undefined,
-    ultracode: r.ultracode ?? !!o.info?.ultracode,
+    effort: r.effort,
+    ultracode: !!r.ultracode,
     lastModel: lastAssistantModel(o.conv.items),
   };
 }
@@ -84,12 +92,13 @@ export function resumeView(o: ResumeSource, meta: { providerId?: string; permiss
  */
 export function resumeParams(o: ResumeSource, meta?: { providerId?: string }): Pick<OpenSessionParams, 'providerId' | 'model' | 'effort' | 'permissionMode' | 'ultracode' | 'features'> {
   const out: Pick<OpenSessionParams, 'providerId' | 'model' | 'effort' | 'permissionMode' | 'ultracode' | 'features'> = { ...reopenSettings(o.info) };
-  const r = o.resume ?? {};
+  const r = withLastEffort(o);
   if (r.providerId) out.providerId = r.providerId;
   else if (o.info && !o.info.providerId && meta?.providerId && meta.providerId !== 'claude') out.providerId = 'claude';
   if (r.model !== undefined) { if (r.model) out.model = r.model; else delete out.model; }
   if (r.permissionMode) out.permissionMode = r.permissionMode;
   if (r.effort) out.effort = r.effort;
+  else delete out.effort;
   if (r.ultracode !== undefined) { if (r.ultracode) out.ultracode = true; else delete out.ultracode; }
   return out;
 }

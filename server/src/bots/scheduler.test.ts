@@ -92,6 +92,18 @@ describe('BotScheduler', { timeout: 30_000 }, () => {
     expect(s.todayUsd('a', now)).toBeCloseTo(1.75);
   });
 
+  it('flags only contributing cost estimates, keeping the today and rolling week windows separate', async () => {
+    await store.save(bot('a', [routine()]));
+    const now = Date.now(), yesterday = new Date(now).setHours(0, 0, 0, 0) - 1;
+    await store.addRun({ id: 'p', botId: 'a', routineId: 'r', at: yesterday, trigger: 'cron', sessionId: 'S', costUsd: 1, costEstimated: true });
+    await store.addRun({ id: 'q', botId: 'a', routineId: 'r', at: now, trigger: 'resume', sessionId: 'S', costUsd: 1, costEstimated: true });
+    const s = sched(deps());
+    expect(s.spend('a', now)).toEqual({ todayUsd: 0, weekUsd: 1, weekEstimated: true });
+    expect(s.load().todayEstimated).toBeFalsy();
+    await store.addRun({ id: 'r', botId: 'a', routineId: 'r', at: now, trigger: 'dispatch', sessionId: 'R', costUsd: .25, costEstimated: true });
+    expect(s.load()).toMatchObject({ todayUsd: .25, weekEstimateUsd: 1.25, todayEstimated: true });
+  });
+
   it("a routine past its end date is turned off (not run) and says so once; 'forever' and today's end run on", async () => {
     const now = new Date(2026, 10, 8, 9, 0).getTime(); // 2026-11-08 09:00 local
     await store.save(bot('a', [

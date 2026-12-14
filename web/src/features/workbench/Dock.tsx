@@ -3,6 +3,7 @@ import { OfficePanel } from '@/features/office/OfficePanel';
 import { hideSheet, useScopedSession, useStore } from '@/store';
 import { CORE_PANELS, PANELS, PANEL_ICONS, PANEL_TITLES, defaultDockPanel, dockView, workbenchOn, type DockTab, type PanelId } from '@/model/layout';
 import { clsx } from '@/util';
+import { ColumnResize } from '@/ui/ColumnResize';
 import { Icon } from '@/ui/icons';
 import { TERMS } from '@/ui/terms';
 import { TasksPanel } from '@/features/panels/TasksPanel';
@@ -202,7 +203,6 @@ export function Dock() {
   const reviewCount = useRightPanel((s) => s.reviewCount);
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const sbWidth = useStore((s) => s.layout.sidebar.width);
-  const drag = useRef<{ x0: number; w0: number; id: number } | null>(null);
   const row = useRef<HTMLDivElement>(null);
   const fixedRef = useRef<HTMLDivElement>(null);
   const ctlRef = useRef<HTMLSpanElement>(null);
@@ -335,20 +335,6 @@ export function Dock() {
     if (id === 'inspector') useStore.setState({ inspect: null });
     if (dock.tabs.includes(id)) dispatch({ t: 'dock.close', panel: id, workbench });
   };
-  const onDown = (e: React.PointerEvent) => {
-    if (min) return;
-    e.preventDefault();
-    drag.current = { x0: e.clientX, w0: dock.width, id: e.pointerId };
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-  };
-  const onMove = (e: React.PointerEvent) => {
-    if (!drag.current) return;
-    dispatch({ t: 'dock.set', patch: { width: Math.max(300, Math.min(960, drag.current.w0 - (e.clientX - drag.current.x0))) } });
-  };
-  const onUp = (e: React.PointerEvent) => {
-    if (drag.current) (e.currentTarget as HTMLElement).releasePointerCapture(drag.current.id);
-    drag.current = null;
-  };
   // clicking a tab while minimised restores the dock on that panel; a fixed tab not opened yet is mounted by `dock.show`
   const pick = (id: PanelId) => {
     if (id === 'inspector' && inspect && !dock.tabs.includes('inspector')) return dispatch({ t: 'dock.set', patch: min ? { minimized: false, active: id } : { active: id } });
@@ -388,7 +374,9 @@ export function Dock() {
 
   return (
     <div className={clsx('dock', min && 'min', !workbench && 'simple')} hidden={!shown}>
-      {!min && <div className="resizer" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp} onDoubleClick={() => dispatch({ t: 'dock.set', patch: { width: DOCK_DEFAULT_WIDTH } })} title={tr('拖动调整 · 双击复位')} />}
+      {!min && <ColumnResize panel="dock" width={dock.width} min={300} max={960} reset={DOCK_DEFAULT_WIDTH}
+        limit={(viewport) => panelColumnWidth({ dock: 960, viewport, sidebar: sidebarOpen ? sbWidth : 0 })}
+        change={(width) => dispatch({ t: 'dock.set', patch: { width } })} />}
       <div className={clsx('dock-tabs', stacked && 'stacked', simple && 'picked')} ref={row}>
         {simple ? (
           <span className="dock-fixed dock-picker" ref={fixedRef}><PanelPicker active={active} mounted={mounted} reviewCount={reviewCount} onPick={pick} onClose={close} /></span>

@@ -7,6 +7,7 @@ import { hasClaudeTranscript } from '../runtime/transcript-file.js';
 import { firstLine } from '../runtime/first-line.js';
 import type { AgentKind, SessionSummary } from '../protocol.js';
 import { tr } from '../i18n/index.js';
+import { AGENT_LABEL } from '../models/catalog.js';
 
 // `imported`: a pointer head created by LibraryService.prepareResume for a session that lives in the
 // agent's own store (Codex / OpenCode / ACP) — its history is always read back from the agent.
@@ -27,6 +28,26 @@ export class AgentTranscripts {
     await fs.writeFile(this.file(head.sessionId), JSON.stringify({ type: 'cw.meta', ...head }) + '\n', 'utf8');
   }
 
+  /**
+   * Register the head write synchronously: session.send can arrive before the agent process has
+   * finished starting. Its append and the first-title lookup must both wait for the head. Never
+   * truncate an existing mirror (including a native session id or an imported pointer).
+   */
+  ensure(head: Omit<Head, 'type'>) {
+    const { sessionId } = head;
+    const prev = this.writers.get(sessionId) ?? Promise.resolve();
+    const run = prev.then(async () => {
+      await fs.mkdir(this.dir, { recursive: true });
+      try {
+        await fs.writeFile(this.file(sessionId), JSON.stringify({ type: 'cw.meta', ...head }) + '\n', { flag: 'wx', mode: 0o600 });
+      } catch (e: any) {
+        if (e.code !== 'EEXIST') throw e;
+      }
+    });
+    this.writers.set(sessionId, run.catch(() => {}));
+    return run;
+  }
+
   append(sessionId: string, m: unknown) {
     const line = JSON.stringify({ ...(m as object), timestamp: (m as any).timestamp ?? new Date().toISOString() }) + '\n';
     const prev = this.writers.get(sessionId) ?? Promise.resolve();
@@ -36,6 +57,7 @@ export class AgentTranscripts {
   }
 
   async head(sessionId: string): Promise<Head | null> {
+    await this.writers.get(sessionId);
     return headOf(this.file(sessionId));
   }
 
@@ -55,6 +77,14 @@ export class AgentTranscripts {
 
   async exists(sessionId: string) { return !!(await fs.stat(this.file(sessionId)).catch(() => null)); }
 
+  /** Let a closing runner finish the last queued append before reopening or removing its history. */
+  async drain(sessionId: string) {
+    const pending = this.writers.get(sessionId);
+    if (!pending) return;
+    await pending;
+    if (this.writers.get(sessionId) === pending) this.writers.delete(sessionId);
+  }
+
   async load(sessionId: string): Promise<any[]> {
     await this.writers.get(sessionId); // a turn's last lines may still be queued when the client asks right after `result`
     const out: any[] = [];
@@ -66,7 +96,10 @@ export class AgentTranscripts {
     return out;
   }
 
-  async remove(sessionId: string) { await fs.rm(this.file(sessionId), { force: true }); }
+  async remove(sessionId: string) {
+    await this.drain(sessionId);
+    await fs.rm(this.file(sessionId), { force: true });
+  }
 
   private parked(sessionId: string, agent: AgentKind) { return `${this.file(sessionId)}.parked-${agent.replace(/[^A-Za-z0-9_-]/g, '~')}`; }
 
@@ -113,7 +146,7 @@ export class AgentTranscripts {
       const sessionId = name.slice(0, -6);
       const [head, st] = await Promise.all([this.head(sessionId), fs.stat(path.join(this.dir, name))]);
       if (!head) continue;
-      out.push({ head, summary: { sessionId, title: head.title || tr('{agent} 对话', { agent: head.agent }), cwd: head.cwd, lastModified: st.mtimeMs, createdAt: head.createdAt, agent: head.agent, firstPrompt: head.title } });
+      out.push({ head, summary: { sessionId, title: head.title || tr('{agent} 对话', { agent: AGENT_LABEL[head.agent] ?? head.agent }), cwd: head.cwd, lastModified: st.mtimeMs, createdAt: head.createdAt, agent: head.agent, firstPrompt: head.title } });
     }
     for (const [sessionId, { head, mtime }] of parked) {
       const asClaude: Head = { ...head, agent: 'claude', nativeSessionId: undefined };

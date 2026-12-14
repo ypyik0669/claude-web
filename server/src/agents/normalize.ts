@@ -1,3 +1,4 @@
+import { turnStop, stopMessage } from '../harness/outcome.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -108,14 +109,16 @@ export class MessageSynth {
       if (this.turnText) content.push({ type: 'text', text: this.turnText });
       if (content.length) out.push({ type: 'assistant', uuid: randomUUID(), session_id: this.sessionId, parent_tool_use_id: null, message: { id: this.turnMsgId, role: 'assistant', model: this.model, content, usage: o.usage ? { input_tokens: o.usage.input ?? 0, output_tokens: o.usage.output ?? 0, cache_read_input_tokens: o.usage.cacheRead ?? 0, cache_creation_input_tokens: o.usage.cacheWrite ?? 0 } : undefined }, ...ctx });
     }
-    const ok = o.ok !== false;
+    const stop = turnStop({ stop_reason: o.stopReason, is_error: o.ok === false });
+    const ok = stop === 'done';
     out.push({
       type: 'result',
       subtype: ok ? 'success' : 'error_during_execution',
       uuid: randomUUID(),
       session_id: this.sessionId,
       is_error: !ok,
-      result: ok ? this.turnText : o.error ?? '',
+      ...(o.stopReason ? { stop_reason: o.stopReason } : {}),
+      result: ok ? this.turnText : o.error || stopMessage(stop),
       duration_ms: Date.now() - this.turnStart,
       duration_api_ms: Date.now() - this.turnStart,
       num_turns: 1 + this.toolsInTurn,
@@ -124,7 +127,7 @@ export class MessageSynth {
       ...(o.costUsd === undefined ? { cost_unknown: true } : {}),
       usage: { input_tokens: o.usage?.input ?? 0, output_tokens: o.usage?.output ?? 0, cache_read_input_tokens: o.usage?.cacheRead ?? 0, cache_creation_input_tokens: o.usage?.cacheWrite ?? 0 },
       modelUsage: this.model ? { [this.model]: { inputTokens: o.usage?.input ?? 0, outputTokens: o.usage?.output ?? 0, costUSD: o.costUsd ?? 0 } } : {},
-      terminal_reason: ok ? 'completed' : 'api_error',
+      terminal_reason: ok ? 'completed' : stop === 'cancelled' ? 'cancelled' : 'api_error',
       permission_denials: [],
       ...ctx,
     });

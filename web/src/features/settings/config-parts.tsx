@@ -15,6 +15,7 @@ import { ImportDialog } from '@/features/providers/ImportDialog';
 import { REGION_BLOCKED, REGION_RE } from '@/features/providers/quick';
 import { contextWindowFor, contextWindowSource } from '../../../../server/src/models/context-window';
 import { tr } from '@/i18n';
+import { TERMS } from '@/ui/terms';
 import { Select } from '@/ui/Select';
 import { SwitchLine } from '@/ui/Switch';
 import { CompactAt } from './CompactAt';
@@ -199,16 +200,16 @@ export function ProviderProfiles() {
     if (!editing) return;
     setBusy(true);
     try {
-      const r: any = await ws.request({ kind: 'providers.probe', id: editing.id, provider: { type: editing.type, baseUrl: editing.baseUrl, apiKey: editing.apiKey, defaultModel: editing.defaultModel, modelMap: editing.modelMap, runtime: editing.runtime, cacheShim: editing.cacheShim, responsesApi: editing.responsesApi } });
+      const r: any = await ws.request({ kind: 'providers.probe', id: editing.id, provider: { type: editing.type, baseUrl: editing.baseUrl, apiKey: editing.apiKey, defaultModel: editing.defaultModel, modelMap: editing.modelMap, runtime: editing.runtime, cacheShim: editing.cacheShim, responsesApi: editing.responsesApi, responsesOnly: editing.responsesOnly, authStyle: editing.authStyle } });
       setProbe(r);
       // a new service's list just came in: pick the ones to use, then save (忍冬 2026-10-14)
       if (!editing.id && r.ok && (r.models?.length ?? 0) > 3 && !picked && !autoPicked.current) { autoPicked.current = true; setPicking(true); }
       if (r.chat?.switched) setEditing((e) => (e ? { ...e, runtime: 'claude' } : e));
       // the server already recorded what the /v1/responses check proved on the saved profile; keep the draft in step
       const rs = r.responses;
-      if (rs && editing.id) {
+      if (rs) {
         const missing = !rs.ok && [404, 405, 501].includes(rs.status ?? 0) && !/model/i.test(rs.error ?? '');
-        if (rs.ok) setEditing((e) => (e ? { ...e, noResponsesApi: null as any } : e));
+        if (rs.ok) setEditing((e) => (e ? { ...e, noResponsesApi: null as any, responsesOnly: r.responsesOnly, responsesStream: r.responsesStream } : e));
         else if (missing && r.chat?.ok) setEditing((e) => (e ? { ...e, noResponsesApi: true } : e));
       }
     } catch (e: any) { setProbe({ ok: false, models: [], error: e.message, ms: 0 }); }
@@ -306,8 +307,8 @@ export function ProviderProfiles() {
           <div key={p.id} className="row">
             <span className={clsx('dot', p.models?.length ? 'idle' : 'waiting')} title={p.models?.length ? tr('已测试 · {modelsCount} 个模型', { modelsCount: p.models.length }) : tr('未测试连接')} />
             <div className="grow">
-              <div title={p.runtime === 'claude' ? tr('这个端点只认官方 Claude Code 二进制（编辑里可以改）') : undefined}>{p.name} <span style={{ color: 'var(--fg-2)', fontSize: 12 }}>{PROVIDER_TYPES.find((t) => t.v === p.type)?.l}</span></div>
-              <div className="sub mono">{p.type === 'gateway' ? tr('组：{name}', { name: gwGroups.find((g) => g.id === p.gatewayGroupId)?.name ?? tr('（组已删除）') }) : <>{p.baseUrl || tr('（默认端点）')} · {p.apiKey || tr('无 key')}</>}{p.defaultModel ? ` · ${p.defaultModel}` : ''}</div>
+              <div title={p.runtime === 'claude' ? tr('这个端点只认官方 Claude Code 二进制（编辑里可以改）') : undefined}>{p.name} <span style={{ color: 'var(--fg-2)', fontSize: 12 }}>{p.type === 'openai' && p.responsesOnly ? p.responsesStream ? tr('Responses · 流式') : tr('Responses') : PROVIDER_TYPES.find((t) => t.v === p.type)?.l}</span></div>
+              <div className="sub mono">{p.type === 'gateway' ? tr('组：{name}', { name: gwGroups.find((g) => g.id === p.gatewayGroupId)?.name ?? tr('（组已删除）') }) : <>{p.baseUrl || tr('（默认端点）')} · {p.apiKey?.startsWith('…') ? tr('已保存密钥') : p.apiKey || tr('无 key')}</>}{p.defaultModel ? ` · ${p.defaultModel}` : ''}</div>
             </div>
             <button className={clsx('btn sm', def === p.id && 'primary')} onClick={() => setSetting('defaultProviderId', p.id)}>{def === p.id ? tr('默认') : tr('设为默认')}</button>
             <button className="btn sm ghost" onClick={() => startEdit(p)}>{tr('编辑')}</button>
@@ -320,7 +321,7 @@ export function ProviderProfiles() {
           <h5>{editing.id ? tr('编辑「{name}」', { name: editing.name }) : tr('新供应商')}</h5>
           <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
             <input className="field" style={{ flex: 1 }} placeholder={tr('名称，如 super-nb')} value={editing.name ?? ''} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
-            <Select className="field" value={editing.type} onValueChange={(value) => setEditing({ ...editing, type: String(value) as ProviderType })} aria-label={tr('类型')} options={PROVIDER_TYPES.map((t) => ({ value: t.v, label: t.l }))} />
+            <Select className="field" value={editing.type} onValueChange={(value) => setEditing({ ...editing, type: String(value) as ProviderType, responsesOnly: false, responsesStream: false, noResponsesApi: false })} aria-label={tr('类型')} options={PROVIDER_TYPES.map((t) => ({ value: t.v, label: t.l }))} />
           </div>
           {isGw && (
             <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 }}>
@@ -329,7 +330,7 @@ export function ProviderProfiles() {
             </div>
           )}
           {isGw && <div className="sub" style={{ marginBottom: 6 }}>{tr('地址与密钥在对话开始时由网关填入；Claude / Codex / Gemini 等 Agent 都能用这个供应商。组里有「只认官方二进制」的 Anthropic 成员时，Claude 对话默认也用官方二进制（下面的勾选优先）。Codex、Gemini CLI 即使登录了自己的账号，也会被强制走网关；Qwen Code 等其它 Agent 只注入环境变量，在 OAuth 登录状态下可能不走网关（先退出登录或改用 API Key 模式）。{gwGroupsCount}', { gwGroupsCount: !gwGroups.length && tr('还没有组：先去「设置 → 模型 → 路由」建一个。') })}</div>}
-          {!isGw && <input className="field" style={{ width: '100%', marginBottom: 6 }} placeholder={`Base URL · ${PROVIDER_TYPES.find((t) => t.v === editing.type)?.hint}`} value={editing.baseUrl ?? ''} onChange={(e) => setEditing({ ...editing, baseUrl: e.target.value })} />}
+          {!isGw && <input className="field" style={{ width: '100%', marginBottom: 6 }} placeholder={`Base URL · ${PROVIDER_TYPES.find((t) => t.v === editing.type)?.hint}`} value={editing.baseUrl ?? ''} onChange={(e) => setEditing({ ...editing, baseUrl: e.target.value, responsesOnly: false, responsesStream: false, noResponsesApi: false })} />}
           {!isGw && <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
             <input className="field" style={{ flex: 1 }} type={showKey ? 'text' : 'password'} placeholder={editing.id ? tr('API Key（留空保持 {apiKey}）', { apiKey: editing.apiKey || tr('现有值') }) : 'API Key'} value={editing.apiKey} onChange={(e) => setEditing({ ...editing, apiKey: e.target.value })} autoComplete="off" />
             <button className="icon-btn" onClick={() => setShowKey(!showKey)} aria-label={tr('显示密钥')}><Icon name="eye" size={14} /></button>
@@ -339,14 +340,14 @@ export function ProviderProfiles() {
           {probe && (
             <div style={{ fontSize: 13, marginBottom: 6, color: probe.ok ? 'var(--green)' : 'var(--red)' }}>
               {probe.models.length > 0 ? tr('模型列表 {modelsCount} 个', { modelsCount: probe.models.length }) : probe.ok ? tr('连接正常') : tr('失败{v}：{error}', { v: probe.status ? ` HTTP ${probe.status}` : '', error: probe.error })}
-              {probe.chat && (probe.chat.ok
+              {probe.chat && !(probe.responses?.ok && !probe.chat.ok) && (probe.chat.ok
                 ? tr(' · 对话测试通过（{model} · {v} · {ms}s）', { model: probe.chat.model, v: probe.chat.runtime === 'claude' ? tr('官方二进制') : probe.chat.runtime === 'api' ? tr('直连接口') : 'ccb', ms: (probe.chat.ms / 1000).toFixed(1) })
                 : tr(' · 对话测试失败：{error}', { error: probe.chat.error }))}
               {REGION_RE.test(`${probe.ok ? '' : probe.error ?? ''} ${probe.chat?.ok ? '' : probe.chat?.error ?? ''}`) && <div style={{ color: 'var(--fg-1)' }}>{REGION_BLOCKED}</div>}
               {probe.chat?.switched && <div style={{ color: 'var(--yellow)' }}>{tr('这个端点拒绝 ccb 的请求，已自动改为官方 Claude Code 二进制（ccb 专属功能在该供应商的对话里不可用）')}</div>}
               {probe.responses && (probe.responses.ok
-                ? <div style={{ color: 'var(--green)' }}>{tr('/v1/responses 通过（{model}，gpt-* 会经垫片走这条路）', { model: probe.responses.model })}</div>
-                : <div style={{ color: 'var(--yellow)' }}>{tr('/v1/responses 不可用：{error}{v}', { error: probe.responses.error, v: [404, 405, 501].includes(probe.responses.status ?? 0) && !/model/i.test(probe.responses.error ?? '') ? tr('（已记下，gpt-* 改走 chat/completions）') : tr('（没有记下：可能是模型或临时错误，对话里仍会先试 /v1/responses，失败这一次退回 chat/completions）') })}</div>)}
+                ? <div style={{ color: 'var(--green)' }}>{editing.responsesOnly ? tr('已连接 {model} · 仅使用 Responses', { model: probe.responses.model }) : tr('/v1/responses 通过（{model}，gpt-* 会经垫片走这条路）', { model: probe.responses.model })}</div>
+                : <div style={{ color: probe.ok ? 'var(--yellow)' : 'var(--red)' }}>{!probe.ok ? probe.responses.error : tr('/v1/responses 不可用：{error}{v}', { error: probe.responses.error, v: [404, 405, 501].includes(probe.responses.status ?? 0) && !/model/i.test(probe.responses.error ?? '') ? tr('（已记下，gpt-* 改走 chat/completions）') : tr('（没有记下：可能是模型或临时错误，对话里仍会先试 /v1/responses，失败这一次退回 chat/completions）') })}</div>)}
             </div>
           )}
           {!isGw && models.length > 1 && (
@@ -437,18 +438,26 @@ function CacheOptions({ editing, set }: { editing: Draft; set: (d: Draft) => voi
   const promptOnly = editing.promptEffortModels ?? [];
   const learned = [
     editing.noPromptCacheKey && tr('端点不接受 prompt_cache_key，已停发'),
+    editing.responsesOnly && tr('只使用 Responses，不再重试 Chat Completions'),
+    editing.responsesStream && tr('Responses 使用流式传输'),
     editing.noResponsesApi && tr('端点没有 /v1/responses，gpt-* 改走 chat/completions'),
     editing.noCacheRetention && tr('端点不接受 prompt_cache_retention，已停发'),
-    promptOnly.length > 0 && tr('{promptOnlyCount} 个模型不接受智能程度参数，改用提示词（{promptOnly}{v}）', { promptOnlyCount: promptOnly.length, promptOnly: promptOnly.slice(0, 3).join('、'), v: promptOnly.length > 3 ? tr(' 等') : '' }),
+    promptOnly.length > 0 && tr('{promptOnlyCount} 个模型通过提示词调整 {control}（{promptOnly}{v}）', { control: TERMS.effort, promptOnlyCount: promptOnly.length, promptOnly: promptOnly.slice(0, 3).join('、'), v: promptOnly.length > 3 ? tr(' 等') : '' }),
   ].filter(Boolean);
   return (
     <>
-      {oai && (
+      {editing.type === 'openai' && editing.responsesOnly && (
+        <SwitchLine on title={tr('此来源需要本机转换接口。关闭后恢复自动选择。')}
+          onChange={() => set({ ...editing, responsesOnly: false, responsesStream: false, noResponsesApi: false })}>
+          {tr('仅使用 Responses')}
+        </SwitchLine>
+      )}
+      {oai && !editing.responsesOnly && (
         <SwitchLine title={tr('Claude 对话经本机缓存垫片访问这个端点：补 prompt_cache_key 与会话亲和头（session affinity：中转按它把同一对话路由到同一渠道），把只报在顶层的命中数（DeepSeek / Kimi）补到 ccb 读的字段里，每次调用记账本')} on={shimOn} onChange={(on) => set({ ...editing, cacheShim: on ? (null as any) : false })}>
           {tr('缓存优化（经本机垫片补上缓存键、让同一对话走同一渠道，修正命中统计；关掉 = 直连）')}
         </SwitchLine>
       )}
-      {editing.type === 'openai' && shimOn && (
+      {editing.type === 'openai' && shimOn && !editing.responsesOnly && (
         <SwitchLine title={tr('new-api 类中转默认只对 /v1/responses + prompt_cache_key 做会话亲和（Codex 规则），chat/completions 每次随机渠道；端点没有这个接口时自动退回并记住')} on={editing.responsesApi !== false} onChange={(on) => set({ ...editing, responsesApi: on ? (null as any) : false })}>
           {tr('gpt-* 模型改走 /v1/responses（对 new-api 类中转命中率更高）')}
         </SwitchLine>
@@ -472,7 +481,7 @@ function CacheOptions({ editing, set }: { editing: Draft; set: (d: Draft) => voi
       {learned.length > 0 && (
         <div className="sub" style={{ margin: '2px 0 6px' }}>
           {tr('自动记下：{learned}', { learned: learned.join('；') })}
-          <button className="btn sm ghost" onClick={() => set({ ...editing, noPromptCacheKey: null as any, noResponsesApi: null as any, noCacheRetention: null as any, promptEffortModels: null as any })}>{tr('保存后重新检测')}</button>
+          <button className="btn sm ghost" onClick={() => set({ ...editing, noPromptCacheKey: null as any, noResponsesApi: null as any, responsesOnly: null as any, responsesStream: null as any, noCacheRetention: null as any, promptEffortModels: null as any })}>{tr('保存后重新检测')}</button>
         </div>
       )}
     </>

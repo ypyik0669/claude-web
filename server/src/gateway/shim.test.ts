@@ -1,11 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { MetaStore } from '../meta/store.js';
-import { GatewayService } from './service.js';
+import { GatewayService, type GatewayPluginHooks } from './service.js';
+import * as catalog from '../models/catalog.js';
 import { providerEnv, ProviderService } from '../providers/service.js';
 import type { LedgerEntry, Provider } from '../protocol.js';
 
@@ -60,6 +61,24 @@ async function post(pid: string, sid: string, body: string, headers: Record<stri
   return { status: r.status, headers: r.headers, text: await r.text() };
 }
 
+// A fake of the gateway's plugin seam (index.ts assigns `gateway.plugins` the same way — after GatewayService was
+// built, so the shim's getter must bind late). `transform` is what a plugin returning a changed body looks like;
+// no transform → the payload back unchanged (what PluginService does on a skip: timeout / error).
+function fakeHooks(transform?: (payload: any) => any, throws = false): GatewayPluginHooks & { calls: { hook: string; payload: any }[] } {
+  const calls: { hook: string; payload: any }[] = [];
+  return {
+    calls,
+    hasHook: (hook: 'request-before' | 'response-after') => hook === 'request-before',
+    async runHook<T>(hook: 'request-before' | 'response-after', payload: T): Promise<T> {
+      calls.push({ hook, payload: JSON.parse(JSON.stringify(payload)) });
+      if (throws) throw new Error('plugin exploded');
+      return (transform ? transform(payload) : payload) as T;
+    },
+  };
+}
+/** A request hook in one field: an extra key in the body the upstream receives. */
+const overlay = (payload: any) => ({ ...payload, body: { ...(payload.body as object), overlay: true } });
+
 beforeAll(async () => {
   U = await fake();
   meta = new MetaStore(path.join(dir, 'meta.json'));
@@ -68,7 +87,11 @@ beforeAll(async () => {
   await mk('gpt', {});
   await mk('grok', { type: 'grok', baseUrl: U.url });
   await mk('ant', { type: 'anthropic', baseUrl: U.url });
-  gw = new GatewayService({ meta, member: (id) => meta.provider(id) ?? null, ledger: { record: (e) => ledger.push(e) } });
+  gw = new GatewayService({
+    meta, member: (id) => meta.provider(id) ?? null, ledger: { record: (e) => ledger.push(e) },
+    persistentFor: (sid, pid, model) => pid !== 'gpt' || model !== 'gpt-6.3-astra' ? undefined
+      : sid === 'native' ? 'codex' : sid === 'hosted' ? 'claude' : undefined,
+  });
   const handler = (req: http.IncomingMessage, res: http.ServerResponse) => { if (!gw.handle(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'))) res.writeHead(418).end(); };
   srv = http.createServer(handler);
   remoteSrv = http.createServer(handler);
@@ -90,7 +113,7 @@ beforeEach(() => {
   U.hits.length = 0;
   ledger.length = 0;
   U.handler.fn = dsStream;
-  for (const id of ['ds', 'gpt', 'grok']) { const p = meta.provider(id)!; delete p.noPromptCacheKey; delete p.noResponsesApi; delete p.responsesApi; delete p.noCacheRetention; }
+  for (const id of ['ds', 'gpt', 'grok']) { const p = meta.provider(id)!; delete p.noPromptCacheKey; delete p.noResponsesApi; delete p.responsesApi; delete p.noCacheRetention; delete p.responsesStream; delete p.responsesOnly; }
 });
 
 describe('cache shim: chat/completions passthrough', () => {
@@ -220,6 +243,81 @@ describe('cache shim: chat/completions passthrough', () => {
 });
 
 describe('cache shim: gpt-* via /v1/responses', () => {
+  it('sends one hosted clock instead of fixed effort only for the foreground stream on a supported endpoint', async () => {
+    U.handler.fn = responsesStream;
+    const normal = chatBody('gpt-6.3-astra', { reasoning_effort: 'high' });
+    // A real loopback relay is not an official endpoint, even with an exact model match.
+    await post('gpt', 'hosted', normal);
+    const support = vi.spyOn(catalog, 'gptPersistence').mockReturnValue('hosted');
+    try {
+      await post('gpt', 'hosted', normal);
+      await post('gpt', 'another-session', normal);
+      await post('gpt', 'hosted', chatBody('gpt-6.3-astra', { tool_choice: 'required', reasoning_effort: 'low' }));
+      await post('gpt', 'hosted', normal.replace('"stream":true', '"stream":false'));
+      const bodies = U.hits.map(h => JSON.parse(h.body));
+      expect(bodies.map(b => b.reasoning)).toEqual([
+        { effort: 'high' }, { experimental: { persistent: { deadline: '24h' } } },
+        { effort: 'high' }, { effort: 'low' }, { effort: 'high' },
+      ]);
+      expect(bodies.map(b => b.tools.map((t: { type: string }) => t.type))).toEqual([
+        ['function'], ['function', 'clock'], ['function'], ['function'], ['function'],
+      ]);
+      U.handler.fn = (_q, res) => res.writeHead(404).end('Missing');
+      expect((await post('gpt', 'hosted', normal)).status).toBe(404);
+      expect(U.hits.map(h => h.url)).toEqual(Array(6).fill('/v1/responses'));
+    } finally { support.mockRestore(); }
+  });
+  it('finishes a translated response without waiting for a lingering upstream socket', async () => {
+    let expired = false;
+    U.handler.fn = (_q, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(rsse({ type: 'response.completed', response: { status: 'completed',
+        output: [{ type: 'message', content: [{ type: 'output_text', text: 'final snapshot' }] }],
+      } }));
+      const timer = setTimeout(() => { expired = true; res.end(); }, 2000);
+      res.once('close', () => clearTimeout(timer));
+    };
+    const r = await post('gpt', 'lingering', chatBody('gpt-6.3-astra'));
+    expect(expired).toBe(false);
+    expect(r.text).toContain('final snapshot');
+    expect(r.text.match(/\[DONE\]/g)).toHaveLength(1);
+    expect(ledger[0]).toMatchObject({ ok: true, gateway: { outbound: 'responses' } });
+  });
+  it('carries the exact ticket number through SSE collection, a JSON client and the following turn', async () => {
+    Object.assign(meta.provider('gpt')!, { responsesOnly: true, responsesStream: true });
+    const item = { type: 'function_call', call_id: 'case1', name: 'FindTicket', arguments: '{"id":9007199254740993}' };
+    U.handler.fn = (_q, res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(
+      rsse({ type: 'response.output_item.done', output_index: 0, item }) +
+      rsse({ type: 'response.completed', response: { status: 'completed' } }),
+    );
+    const messages: any[] = [{ role: 'user', content: 'Find the test ticket' }];
+    const request = () => post('gpt', 'ticket', JSON.stringify({
+      model: 'gpt-6.3-astra', messages, stream: false,
+      tools: [{ type: 'function', function: { name: item.name, parameters: { type: 'object' } } }],
+    }));
+    const reply = await request();
+    expect(reply.status).toBe(200);
+    const assistant = JSON.parse(reply.text).choices[0].message;
+    expect(assistant.tool_calls[0].function.arguments).toBe(item.arguments);
+    messages.push(assistant, { role: 'tool', tool_call_id: item.call_id, content: 'found' });
+    U.handler.fn = responsesStream;
+    expect((await request()).status).toBe(200);
+    expect(U.hits.map(h => h.url)).toEqual(['/v1/responses', '/v1/responses']);
+    expect(JSON.parse(U.hits[1].body)).toMatchObject({ stream: true, input: expect.arrayContaining([item]) });
+  });
+  it('keeps a stream-only profile on Responses even for a non-streaming check and a non-GPT alias', async () => {
+    Object.assign(meta.provider('gpt')!, { responsesOnly: true, responsesStream: true });
+    U.handler.fn = (_q, res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end(rsse({
+      type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'streamed' }] }], usage: { input_tokens: 7, output_tokens: 2 } },
+    }));
+    const r = await post('gpt', 'streamed', chatBody('alias').replace('"stream":true', '"stream":false'));
+    expect(JSON.parse(r.text).choices[0].message.content).toBe('streamed');
+    expect(JSON.parse(U.hits[0].body).stream).toBe(true);
+    expect(ledger[0]).toMatchObject({ input: 7, output: 2, gateway: { outbound: 'responses' } });
+    U.handler.fn = (_q, res) => res.writeHead(502).end('unavailable');
+    expect((await post('gpt', 'streamed', chatBody('gpt-6.3-astra'))).status).toBe(502);
+    expect(U.hits.map(h => h.url)).toEqual(['/v1/responses', '/v1/responses']);
+  });
   it('chat/completions → Responses (store:false, prompt_cache_key), answered back as chat.completion.chunk', async () => {
     U.handler.fn = responsesStream;
     const r = await post('gpt', 'sess-5', chatBody('gpt-5.6'));
@@ -405,6 +503,26 @@ describe('cache shim: Codex (/v1/responses in) on an openai profile', () => {
     dsStream(q, res, body);
   };
 
+  it('strips the private Codex sentinel only for the matching Persistent session and Responses-only relay', async () => {
+    U.handler.fn = responsesStream;
+    const model = 'gpt-6.3-astra';
+    const reasoning = { effort: 'disabled', context: 'all_turns' };
+    const body = codexBody({ model, reasoning });
+    await postR('gpt', body, 'native');
+    Object.assign(meta.provider('gpt')!, { responsesOnly: true, responsesStream: true });
+    await postR('gpt', body, 'ordinary');
+    await postR('gpt', codexBody({ model: 'gpt-6.1-sol', reasoning }), 'native');
+    await postR('gpt', codexBody({ model, reasoning: { effort: 'high' } }), 'native');
+    await postR('gpt', codexBody({ model, reasoning: { effort: 'disabled' } }), 'native');
+    const result = await postR('gpt', codexBody({ model, reasoning, stream: false }), 'native');
+    const bodies = U.hits.map(h => JSON.parse(h.body));
+    expect(bodies.map(b => b.reasoning)).toEqual([reasoning, reasoning, reasoning, { effort: 'high' }, undefined, { context: 'all_turns' }]);
+    expect(bodies[5]).toEqual({ ...JSON.parse(body), reasoning: { context: 'all_turns' } });
+    expect(result.status).toBe(200);
+    expect(JSON.parse(result.text)).toMatchObject({ status: 'completed', output: [{ id: 'm1' }], usage: { input_tokens: 30_000 } });
+    expect(ledger.at(-1)).toMatchObject({ input: 3_000, cacheRead: 27_000, output: 7, gateway: { outbound: 'responses' } });
+  });
+
   it('a relay with the Responses API: forwarded as it is (Codex keeps its own prompt_cache_key), the stream passes through, usage in the ledger', async () => {
     U.handler.fn = responsesStream;
     const r = await postR('ds', codexBody());
@@ -563,6 +681,100 @@ describe('cache shim: Codex (/v1/responses in) on an openai profile', () => {
     meta.provider('ds')!.cacheShim = false;
     expect(s.agentLaunch('ds', 'codex', 'codex', 'sess-x').env).toMatchObject({ OPENAI_BASE_URL: `${U.url}/v1`, CW_GATEWAY_KEY: 'sk-ds' });
     delete meta.provider('ds')!.cacheShim;
+  });
+});
+
+describe('cache shim: 插件 request-before on every body it sends', () => {
+  // gw was built in beforeAll without plugins (the seam is `() => this.plugins`, bound late); assigning it here
+  // is exactly what index.ts does once PluginService is up.
+  afterEach(() => { gw.plugins = null; });
+
+  it('chat/completions: the changed body reaches the upstream; the payload names the profile, the model and the path', async () => {
+    const hooks = fakeHooks(overlay);
+    gw.plugins = hooks;
+    const r = await post('ds', 'sess-h1', chatBody('deepseek-v4'));
+    expect(r.status).toBe(200);
+    // the decorated body and the undecorated retry variant both go through the hook (like the gateway's attempts)
+    expect(hooks.calls).toHaveLength(2);
+    for (const c of hooks.calls) {
+      expect(c.hook).toBe('request-before');
+      expect(c.payload).toMatchObject({ source: 'P-ds', model: 'deepseek-v4', path: '/v1/chat/completions' });
+    }
+    // the plugin sees what the shim is about to send (privacy redaction + prompt_cache_key already in)
+    expect(hooks.calls[0].payload.body).toMatchObject({ model: 'deepseek-v4', prompt_cache_key: 'cw:sess-h1' });
+    expect(JSON.parse(U.hits[0].body)).toMatchObject({ model: 'deepseek-v4', prompt_cache_key: 'cw:sess-h1', overlay: true });
+  });
+
+  it('gpt-* via /v1/responses: the converted responses body carries the change; the payload\'s path is /v1/responses', async () => {
+    U.handler.fn = responsesStream;
+    const hooks = fakeHooks(overlay);
+    gw.plugins = hooks;
+    const r = await post('gpt', 'sess-h2', chatBody('gpt-5.6'));
+    expect(r.status).toBe(200);
+    expect(U.hits[0].url).toBe('/v1/responses');
+    expect(JSON.parse(U.hits[0].body)).toMatchObject({ model: 'gpt-5.6', prompt_cache_key: 'cw:sess-h2', prompt_cache_retention: '24h', overlay: true });
+    expect(hooks.calls.length).toBeGreaterThan(0);
+    expect(hooks.calls.every((c) => c.payload.path === '/v1/responses')).toBe(true);
+    expect(hooks.calls[0].payload).toMatchObject({ source: 'P-gpt', model: 'gpt-5.6' });
+  });
+
+  it('a chat-only relay (Codex): the translated chat body carries the change; the path is /v1/chat/completions', async () => {
+    meta.provider('ds')!.noResponsesApi = true;
+    U.handler.fn = dsStream;
+    const hooks = fakeHooks(overlay);
+    gw.plugins = hooks;
+    const r = await fetch(`${root}/gateway/~p/ds/k/sess-h4/v1/responses`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${gw.shim.keyFor('ds')}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-chat', instructions: 'You are Codex.', input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }], stream: true }),
+    });
+    expect(r.status).toBe(200);
+    expect(U.hits.map((h) => h.url)).toEqual(['/v1/chat/completions']);
+    expect(JSON.parse(U.hits[0].body)).toMatchObject({ model: 'deepseek-chat', overlay: true });
+    expect(hooks.calls.length).toBeGreaterThan(0);
+    expect(hooks.calls.every((c) => c.payload.path === '/v1/chat/completions')).toBe(true);
+  });
+
+  it('the thinking-disabled retry carries the change as well (every variant the shim may send)', async () => {
+    U.handler.fn = (_q, res, body) => {
+      const j = JSON.parse(body);
+      if (j.tool_choice && j.thinking?.type !== 'disabled') {
+        res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":{"message":"Thinking mode does not support this tool_choice (request_id: x)","type":"invalid_request_error"}}');
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'c', object: 'chat.completion', model: j.model, choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'classify_result', arguments: '{}' } }] } }], usage: { prompt_tokens: 900, completion_tokens: 20 } }));
+    };
+    const hooks = fakeHooks(overlay);
+    gw.plugins = hooks;
+    const r = await post('ds', 'sess-h5', chatBody('deepseek-flash', { tool_choice: 'required', stream: false }));
+    expect(r.status).toBe(200);
+    expect(U.hits.length).toBeGreaterThan(1); // the undecorated retry, then the thinking-off one
+    for (const h of U.hits) expect(JSON.parse(h.body)).toMatchObject({ overlay: true });
+    expect(JSON.parse(U.hits.at(-1)!.body).thinking).toEqual({ type: 'disabled' });
+    expect(hooks.calls.every((c) => c.payload.path === '/v1/chat/completions')).toBe(true);
+  });
+
+  it('no plugins / a hook that throws / a hook that changes nothing: the forwarded bytes are unchanged', async () => {
+    U.handler.fn = dsStream;
+    const body = chatBody('deepseek-v4');
+    gw.plugins = null;
+    await post('ds', 'sess-h6', body);
+    expect(U.hits[0].body).toBe(body.replace('{', '{"prompt_cache_key":"cw:sess-h6",'));
+    gw.plugins = fakeHooks(undefined, true); // a plugin that throws: skipped, the request goes on unchanged
+    await post('ds', 'sess-h7', body);
+    expect(U.hits[1].body).toBe(body.replace('{', '{"prompt_cache_key":"cw:sess-h7",'));
+    gw.plugins = fakeHooks(); // a timeout: PluginService hands the payload back as it came
+    await post('ds', 'sess-h8', body);
+    expect(U.hits[2].body).toBe(body.replace('{', '{"prompt_cache_key":"cw:sess-h8",'));
+  });
+
+  it('GET /v1/models: the hook is not called (there is no body to change)', async () => {
+    U.handler.fn = (_q, res) => res.writeHead(200, { 'content-type': 'application/json' }).end('{"object":"list","data":[]}');
+    const hooks = fakeHooks(overlay);
+    gw.plugins = hooks;
+    const m = await fetch(`${root}/gateway/~p/ds/k/sess-h9/v1/models`, { headers: { authorization: `Bearer ${gw.shim.keyFor('ds')}` } });
+    expect(m.status).toBe(200);
+    expect(hooks.calls).toHaveLength(0);
   });
 });
 

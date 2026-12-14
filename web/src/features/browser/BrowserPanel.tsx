@@ -6,7 +6,7 @@ import { Icon } from '@/ui/icons';
 import { imeComposing } from '@/ui/ime';
 import { Popover } from '@/features/composer/Popover';
 import { applyViewport, forgetViewport, selectionOf } from './guest';
-import { COOKIES_KEY, COOKIE_MODES, browsingPartitions, closeTab, cookieModeText, cookiesMode, ensureTab, firstPage, frontTab, guestElOf, guestOf, guestReady, hasWebview, newTab, openUrl, patchTab, setGuest, setTakenOver, tabOf, tabOfGuest, useBrowser, type BrowserTab, type WebviewEl } from './state';
+import { COOKIES_KEY, COOKIE_MODES, browsingPartitions, closeTab, cookieModeText, cookiesMode, ensureTab, firstPage, frontTab, guestElOf, guestOf, guestReady, hasWebview, newTab, openPopup, openUrl, patchTab, setGuest, setTakenOver, tabOf, tabOfGuest, useBrowser, type BrowserTab, type WebviewEl } from './state';
 import { AgentCursor } from './AgentCursor';
 import { parseCookies } from './cookies';
 import { AllowedSites } from './AllowedSites';
@@ -100,7 +100,8 @@ const LOCAL_REFUSED = () => tr('这个本地页面没有打开：只有应用自
  * only shows sites that allow being embedded.
  *
  * A tab that is not in front stays laid out (hidden, same size): an Agent may be working in it, and a page with no
- * size cannot be read by position or drawn.
+ * size cannot be read by position or drawn. Left alone long enough it is put to sleep (tab-sleep.ts): the <webview>
+ * goes, and a new one is made at the address it was at when the tab is woken.
  */
 function TabView({ tab, front }: { tab: BrowserTab; front: boolean }) {
   const ref = useRef<WebviewEl | null>(null);
@@ -176,11 +177,13 @@ function TabView({ tab, front }: { tab: BrowserTab; front: boolean }) {
       setGuest(id, null);
       forgetViewport(id);
     };
-  }, [tab.id, webview, !!tab.src]);
+  }, [tab.id, webview, !!tab.src, !!tab.asleep]);
   // the menu's 视口 changed: the shell draws the page as that device (or as the panel again)
   useEffect(() => { if (webview && tab.src) void applyViewport(tab.id); }, [tab.viewport, tab.id, webview, !!tab.src]);
 
   if (!tab.src) return <div className="bw-view" data-tab={tab.id} hidden={!front}><NewTabPage tab={tab} front={front} /></div>;
+  // put to sleep (tab-sleep.ts): no <webview>, so no page and no process — coming to the front wakes it before this draws
+  if (tab.asleep && webview) return <div ref={view} className={clsx('bw-view page', !front && 'back')} data-tab={tab.id} data-asleep="true" aria-hidden={!front} />;
   // a device: the page at the device's size, centred, scaled down to fit the panel. Only the element's style
   // changes — moving it into another parent would make a new page
   const scale = vp ? fitScale(box, vp) : 1;
@@ -612,7 +615,7 @@ export function BrowserPanel({ visible }: { visible: boolean }) {
   const activeId = useBrowser((s) => s.active);
   useLayoutEffect(() => { ensureTab(); }, []);
   // a page's own new windows open as tabs here
-  useEffect(() => desktop?.onBrowserPopup?.((p) => { if (p?.url && loadable(p.url)) newTab({ url: p.url }); }), []);
+  useEffect(() => desktop?.onBrowserPopup?.(openPopup), []);
   useDownloadEvents();
   // 在页面中查找: which tab it searches; `n` changes each time it is asked for again (the field takes the focus back)
   const [find, setFind] = useState<{ tabId: string; n: number } | null>(null);

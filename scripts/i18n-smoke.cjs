@@ -34,6 +34,7 @@ function inventory() {
 async function driver() {
   const { app, BrowserWindow } = require('electron');
   const E = process.env;
+  if (E.I18N_SHOW !== '1') app.dock?.hide();
   const out = E.I18N_OUT;
   const inv = JSON.parse(E.I18N_INV);
   const shots = E.I18N_SHOTS === '1';
@@ -240,13 +241,14 @@ async function runner() {
   const env = { ...process.env, I18N_URL: srv.url, I18N_OUT: out, I18N_RESULT: result, I18N_SID: seed.sid, I18N_PERM_SID: o.sessionId, I18N_INV: JSON.stringify(inventory()), I18N_SHOTS: arg('--shots', false) ? '1' : '', I18N_SHOW: arg('--show', false) ? '1' : '', ELECTRON_DISABLE_SECURITY_WARNINGS: 'true' };
   delete env.ELECTRON_RUN_AS_NODE;
   const code = await new Promise((res) => {
-    const p = spawn(electron, [__filename], { env, stdio: 'ignore', windowsHide: false });
+    const p = spawn(electron, [__filename, ...require('./lib/test-keychain.cjs').testElectronFlags, `--user-data-dir=${path.join(home, 'ui')}`], { env, stdio: 'ignore', windowsHide: false });
     const t = setTimeout(() => { p.kill(); res(-1); }, 600_000);
     p.on('exit', (cd) => { clearTimeout(t); res(cd); });
   });
   c.ws.close();
-  srv.server.kill();
+  await demo.stopServer(srv.server);
   up.server.close();
+  up.server.closeAllConnections();
   let r = null;
   try { r = JSON.parse(fs.readFileSync(result, 'utf8')); } catch { /* electron died */ }
   let failed = !r || code !== 0;
@@ -264,7 +266,7 @@ async function runner() {
     console.log(`console errors/warnings: ${noise.length}`);
     for (const m of noise.slice(0, 20)) { console.log(`  [${m.phase}] ${m.level}: ${m.message}`); failed = true; }
   } else console.log(`electron exited ${code} without a result`);
-  try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* a handle may still be held */ }
+  try { fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }); } catch { /* a handle may still be held */ }
   seed.cleanup();
   console.log(failed ? '\nENGLISH SMOKE FAILED' : '\nEnglish smoke passed');
   process.exit(failed ? 1 : 0);

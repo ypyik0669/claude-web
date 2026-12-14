@@ -11,6 +11,7 @@ import { useBackground } from '@/features/background/state';
 import { useBots } from '@/features/bots/state';
 import { useArtifacts } from '@/features/artifacts/state';
 import { usePageOpen } from '@/features/sections';
+import { TaskBeacon } from '@/features/swarm/TaskBeacon';
 import { GroupBar } from './GroupBar';
 import { PaneLayer } from './PaneLayer';
 import { ConnectionBanner } from './ConnectionBanner';
@@ -51,6 +52,7 @@ export function Workbench() {
       {vis.groupBar && <GroupBar />}
       <div className="main-stack">
         <PaneLayer tabStrips={vis.tabStrip} underGroupBar={vis.groupBar} workbench={workbench && !mobile} inert={autoOpen} />
+        {!mobile && <ErrorBoundary area={tr('任务动态')} floating><TaskBeacon covered={autoOpen} /></ErrorBoundary>}
         {bgSeen && <ErrorBoundary area={tr('运行中')}><Suspense fallback={null}><BackgroundPage /></Suspense></ErrorBoundary>}
         {botsSeen && <ErrorBoundary area={tr('Bot')}><Suspense fallback={null}><BotsPage /></Suspense></ErrorBoundary>}
         {autoSeen && <ErrorBoundary area={tr('自动化')}><AutomationPage /></ErrorBoundary>}

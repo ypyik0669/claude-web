@@ -6,6 +6,7 @@
 import type { Provider } from '../protocol.js';
 import { tr } from '../i18n/index.js';
 import { anthropicBase, authHeaders } from '../providers/endpoint.js';
+import { completedText, readResponses, responsesTestBody } from '../providers/responses.js';
 import { geminiBase, openaiBase } from '../providers/service.js';
 import { viaPrivacy } from '../privacy/route.js';
 import { quotaTracker, type QuotaTracker } from '../routing/quota.js';
@@ -63,6 +64,7 @@ export function chatRequest(p: Provider, model: string): { url: string; headers:
   if (p.type === 'openai' || p.type === 'grok') {
     if (!p.baseUrl && p.type === 'openai') return null;
     const headers = { 'content-type': 'application/json', ...authHeaders(p.authStyle, p.apiKey, 'bearer') };
+    if (p.type === 'openai' && p.responsesOnly) return { url: `${openaiBase(p.baseUrl)}/responses`, headers, body: JSON.stringify(responsesTestBody(model)) };
     return { url: `${openaiBase(p.baseUrl || 'https://api.x.ai')}/chat/completions`, headers, body: JSON.stringify({ model, max_tokens: 1, stream: false, messages: [{ role: 'user', content: 'ok' }] }) };
   }
   return null;
@@ -140,7 +142,7 @@ export class SourceHealth {
   }
 
   private async send(url: string, init: RequestInit): Promise<{ r: Response; text: string }> {
-    const r = await this.fetch(viaPrivacy(url), { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    const r = await this.fetch(viaPrivacy(url), { ...init, signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'error' });
     const text = await r.text();
     return { r, text };
   }
@@ -169,8 +171,17 @@ export class SourceHealth {
     if (!q) return undefined;
     const t0 = this.clock();
     try {
-      const { r, text } = await this.send(q.url, { method: 'POST', headers: q.headers, body: q.body });
+      const r = await this.fetch(viaPrivacy(q.url), { method: 'POST', headers: q.headers, body: q.body, signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'error' });
       this.quota.observe(`p:${p.id}`, r.status, headersOf(r));
+      const responses = r.ok && p.type === 'openai' && p.responsesOnly;
+      if (responses) {
+        const snapshot = r.body && await readResponses(r.body).catch(() => null);
+        if (!snapshot || !completedText(snapshot.data)) {
+          const at = this.clock();
+          return { ok: false, status: r.status, ms: at - t0, at, error: tr('Responses 没有返回完整的测试回复') };
+        }
+      }
+      const text = responses ? '' : await r.text();
       const at = this.clock();
       return r.ok ? { ok: true, status: r.status, ms: at - t0, at } : { ok: false, status: r.status, ms: at - t0, at, error: errorText(r.status, text) };
     } catch (e: any) {

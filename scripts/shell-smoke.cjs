@@ -191,8 +191,8 @@ async function runner() {
   fs.writeFileSync(qrFile, qrY4m(null));
 
   const token = require('node:crypto').randomBytes(12).toString('hex');
-  const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1' };
-  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_|OPENAI_)/.test(k) || /^(no|http|https|all)_proxy$/i.test(k)) delete env[k];
+  const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', ...require('./lib/test-keychain.cjs').fixtureSecrets() };
+  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CONFIG_DIR$|CLAUDE_CODE_|OPENAI_)/.test(k) || /^(no|http|https|all)_proxy$/i.test(k)) delete env[k];
   Object.assign(env, { HTTPS_PROXY: `http://${proxy}`, HTTP_PROXY: `http://${proxy}` });
   const logFile = path.join(out, 'server.log');
   const server = spawn(process.execPath, [path.join(ROOT, 'server', 'dist', 'index.js')], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -298,7 +298,7 @@ function runElectron(env, timeoutMs) {
   delete e.ELECTRON_RUN_AS_NODE;
   e.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true'; // Electron's dev-only notices (contextIsolation off for the preload) are not the shell's
   return new Promise((res) => {
-    const c = spawn(electron, [__filename], { env: e, stdio: 'ignore', windowsHide: false });
+    const c = spawn(electron, [__filename, ...require('./lib/test-keychain.cjs').testElectronFlags], { env: e, stdio: 'ignore', windowsHide: false });
     const t = setTimeout(() => { c.kill(); res(-1); }, timeoutMs);
     c.on('exit', (code) => { clearTimeout(t); res(code); });
   });
@@ -332,6 +332,7 @@ const PRELOAD = `(() => {
 function driver() {
   const { app, BrowserWindow, session } = require('electron');
   const E = process.env;
+  if (E.SHELL_SHOW !== '1') app.dock?.hide();
   app.setPath('userData', E.SHELL_USERDATA); // a fresh profile: service worker, caches, IndexedDB, localStorage
   // every request Chromium makes goes to the recorder, except loopback (Chromium's implicit bypass)
   app.commandLine.appendSwitch('proxy-server', `http://${E.SHELL_PROXY}`);

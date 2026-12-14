@@ -253,6 +253,7 @@ export interface StepGroup<T> {
 export interface StepLike {
   id: string;
   name: string;
+  stopped?: boolean;
   status: 'streaming' | 'pending' | 'running' | 'done' | 'error';
   result?: { isError: boolean };
   children: readonly unknown[];
@@ -265,13 +266,13 @@ export interface StepLike {
  * merged: it is a row by itself, and so splits the run around it. Same tool = same name (Edit and MultiEdit are two).
  * The steps come back as the objects that went in, in order. What the turn summary counts is not touched by this.
  */
-export function groupSteps<T extends StepLike>(steps: readonly T[], waiting?: ReadonlySet<string>): StepGroup<T>[] {
-  const merges = (s: T) => s.status === 'done' && !s.result?.isError && s.children.length === 0 && !waiting?.has(s.id);
+export function groupSteps<T extends StepLike>(steps: readonly T[], waiting?: ReadonlySet<string>, groupBy: (step: T) => string = s => s.name): StepGroup<T>[] {
+  const merges = (s: T) => s.status === 'done' && !s.stopped && !s.result?.isError && s.children.length === 0 && !waiting?.has(s.id);
   const out: StepGroup<T>[] = [];
   let open: StepGroup<T> | null = null; // the row the next step may still join
   for (const s of steps) {
     if (!merges(s)) { out.push({ key: s.id, steps: [s] }); open = null; continue; }
-    if (open && open.steps[0].name === s.name) { open.steps.push(s); continue; }
+    if (open && groupBy(open.steps[0]) === groupBy(s)) { open.steps.push(s); continue; }
     open = { key: s.id, steps: [s] };
     out.push(open);
   }
@@ -285,7 +286,7 @@ export function groupSteps<T extends StepLike>(steps: readonly T[], waiting?: Re
  * from the message would include the model still writing). With the result's own time that is how long the step
  * took, from the call to its result; see `stepDurationMs` in features/chat/step-view.ts.
  */
-export function stepStarts(items: readonly Item[]): Map<string, number> {
+export function stepStarts(items: readonly Item[], previous?: Map<string,number>): Map<string, number> {
   const out = new Map<string, number>();
   for (const it of items) {
     if (it.kind !== 'assistant' || !it.ts) continue;
@@ -294,7 +295,27 @@ export function stepStarts(items: readonly Item[]): Map<string, number> {
     const at = Date.parse(it.ts);
     if (!Number.isNaN(at)) out.set(first.id, at);
   }
+  // Its context is read inside every tool row. Keep the reference stable
+  // while a later thinking/text block streams without changing any start.
+  if(previous && previous.size===out.size){
+    for(const [id,at] of out)if(previous.get(id)!==at)return out;
+    return previous;
+  }
   return out;
+}
+
+/**
+ * A conversation frame can still change an open call, a subagent or a
+ * streaming message in place. Finished independent rows only need a new
+ * version for a whole message. Use disjoint ranges so stopping a stream
+ * always removes the cursor, even without a following assistant event.
+ */
+export function rowVersion(it:AssistantItem,version:number,settled?:number):number{
+  if(settled===undefined || it.streaming)return version;
+  for(const block of it.blocks){
+    if(block?.type==='tool_use' && (block.children.length || (block.status!=='done' && block.status!=='error')))return version;
+  }
+  return -1-settled;
 }
 
 /** A changed file's row: its folder (relative to the project, forward slashes) in grey, then its name. */

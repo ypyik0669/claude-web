@@ -213,9 +213,9 @@ class FileAdapter implements AgentAdapter {
   async writeModel(home: string, model: string, effort?: string | null): Promise<AgentRestorePoint> {
     const nextModel = checkValue(model, tr('模型'));
     if (effort !== undefined && effort !== null && this.effortField === null) {
-      throw new Error(tr('{agent} 没有可设置的推理强度', { agent: this.name }));
+      throw new Error(tr('{agent} 不支持设置 Effort', { agent: this.name }));
     }
-    const nextEffort = effort === undefined ? undefined : effort === null ? null : checkValue(effort, tr('推理强度'));
+    const nextEffort = effort === undefined ? undefined : effort === null ? null : checkValue(effort, tr('Effort'));
     const file = this.configPath(home);
     const [original, existed] = await Promise.all([this.text(home), this.existed(home)]);
     const before = this.values(original);
@@ -238,7 +238,7 @@ class FileAdapter implements AgentAdapter {
     if (!point || point.agent !== this.id) throw new Error(tr('这份还原记录不属于 {agent}', { agent: this.name }));
     const file = this.configPath(home);
     if (normPath(point.path) !== normPath(file)) throw new Error(tr('还原记录里的路径和 {agent} 的配置文件不一致', { agent: this.name }));
-    if (point.effortTouched && this.effortField === null) throw new Error(tr('{agent} 没有可恢复的推理强度设置', { agent: this.name }));
+    if (point.effortTouched && this.effortField === null) throw new Error(tr('{agent} 没有可恢复的 Effort 设置', { agent: this.name }));
     const original = await this.text(home);
     const edits: { field: string; value: string | null }[] = [{ field: this.modelField, value: point.model }];
     if (point.effortTouched) edits.push({ field: this.effortField!, value: point.effort });

@@ -65,6 +65,7 @@ export function orchestraDeps(s: RuntimeServices, dirs: { runs: string; worktree
     notify,
     git: gitAdapter(s.git),
     goals: s.goals,
+    slots: s.goals.slots,
     expand,
     workflows: {
       list: () => s.meta.workflows(),

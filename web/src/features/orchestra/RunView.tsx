@@ -1,17 +1,20 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useRunTime } from '@/ui/useRunTime';
+import { reducedMotion } from '@/ui/input-intent';
 import { ws } from '@/ws/client';
 import { useStore } from '@/store';
 import { ago, basename, clsx, fmtMs } from '@/util';
 import { Icon } from '@/ui/icons';
 import { dlg } from '@/ui/dialog';
 import { Markdown } from '@/features/chat/Markdown';
-import type { CompareCandidate, NodeRun, OrchCleanup, OrchNode, OrchRun } from '@shared';
+import type { HostInput, CompareCandidate, NodeRun, OrchCleanup, OrchNode, OrchRun } from '@shared';
 import { Graph, KIND_ICON, STATE_L } from './Graph';
 import { agentIcon, agentLabel } from './labels';
-import { orchAct, useOrch, useOrchBusy } from './state';
+import { orchAct, useOrch, useOrchBusy, watchRun } from './state';
 import { tr } from '@/i18n';
 
 export const RUN_L: Record<OrchRun['state'], string> = { running: tr('运行中'), waiting: tr('等你'), done: tr('完成'), failed: tr('失败'), cancelled: tr('已取消') };
+const HostRunView = lazy(() => import('./HostRunView'));
 const OUT_SHOW = 6000;
 
 const req = async (r: any, ok?: string) => {
@@ -90,7 +93,7 @@ function ApprovalBox({ run, node }: { run: OrchRun; node: OrchNode & { kind: 'ap
   return (
     <div className="orch-approval">
       {node.note && <div className="note">{node.note}</div>}
-      <textarea className="field" rows={2} value={comment} onChange={(e) => setComment(e.target.value)} placeholder={tr('意见（可选；下游提示词里用 {{nodes.<id>.approval}} 引用）')} />
+      <textarea className="field" rows={2} value={comment} onChange={(e) => setComment(e.target.value)} aria-label={tr('审批意见')} placeholder={tr('给下一步的意见（可选）')} />
       <div className="acts">
         <button className="btn sm primary" disabled={busy} onClick={() => void act('approve')}><Icon name="check" size={12} /> {tr('通过')}</button>
         <button className="btn sm danger" disabled={busy} onClick={() => void act('reject')}><Icon name="close" size={12} /> {tr('驳回')}</button>
@@ -100,7 +103,7 @@ function ApprovalBox({ run, node }: { run: OrchRun; node: OrchNode & { kind: 'ap
 }
 
 function NodeDetail({ run, node, nr, selected }: { run: OrchRun; node: OrchNode; nr: NodeRun; selected: boolean }) {
-  const secs = nr.startedAt ? (nr.finishedAt ?? Date.now()) - nr.startedAt : 0;
+  const secs = nr.startedAt == null ? 0 : Math.max(0, (nr.finishedAt ?? Date.now()) - nr.startedAt);
   const canRetry = nr.state === 'failed' || nr.state === 'cancelled' || nr.state === 'skipped' || (node.kind === 'compare' && nr.state === 'waiting');
   const busy = useOrchBusy((s) => !!s.keys[run.id]);
   const wts = [...(nr.worktrees ?? []), ...(nr.retained ?? [])];
@@ -132,6 +135,7 @@ function NodeDetail({ run, node, nr, selected }: { run: OrchRun; node: OrchNode;
         {canRetry && <button className="btn xs ghost" disabled={busy} onClick={() => void retry()}><Icon name="refresh" size={11} /> {tr('重试')}</button>}
       </div>
       {nr.error && <div className="orch-errline">{nr.error}</div>}
+      {nr.brief && nr.brief.original > nr.brief.included && <div className="orch-note">{tr('从 {n} 个分支的 {total} 字中选取了 {sent} 字，原文保存在各分支。', { n:nr.brief.sources, total:nr.brief.original, sent:nr.brief.included })}</div>}
       {nr.note && <div className="orch-note">{nr.note}</div>}
       {node.kind === 'approval' && nr.state === 'waiting' && <ApprovalBox run={run} node={node} />}
       {node.kind === 'approval' && nr.approval && <div className="muted sm">{nr.approval.decision === 'approve' ? tr('已通过') : tr('已驳回')}{nr.approval.comment ? `：${nr.approval.comment}` : ''} · {ago(nr.approval.at)}</div>}
@@ -162,15 +166,15 @@ function NodeDetail({ run, node, nr, selected }: { run: OrchRun; node: OrchNode;
 }
 
 /** One run: header + actions, the live execution graph, and a detail card per node (approval / compare inline). */
-export function RunView({ runId, onClose }: { runId: string; onClose: () => void }) {
+export function RunView({ runId, onClose, onReuse }: { runId: string; onClose: () => void; onReuse?: (value: HostInput) => void }) {
   const run = useOrch((s) => s.full[runId]);
   const [sel, setSel] = useState<string | null>(null);
   const busy = useOrchBusy((s) => !!s.keys[runId]);
-  const [, tick] = useState(0);
-  useEffect(() => { if (!run) void useOrch.getState().loadRun(runId); }, [runId, !!run]);
-  useEffect(() => { if (run?.state !== 'running' && run?.state !== 'waiting') return; const t = setInterval(() => tick((x) => x + 1), 1000); return () => clearInterval(t); }, [run?.state]);
+  const host = useRef<HTMLDivElement>(null);
+  const live = run?.state === 'running' || run?.state === 'waiting';
+  useRunTime(host, !!live && !run?.host);
+  useEffect(() => watchRun(runId), [runId]);
   if (!run) return <div className="orch-idle">{tr('加载中…')}</div>;
-  const live = run.state === 'running' || run.state === 'waiting';
   const removeRun = async () => {
     if (!(await dlg.confirm(tr('删除这条运行记录？'), { message: tr('对话本身不会被删除。'), danger: true, okLabel: tr('删除') }))) return;
     const hasWts = Object.values(run.nodes).some((n) => n.worktrees?.length || n.retained?.length || n.candidates?.some((c) => c.worktree));
@@ -180,13 +184,16 @@ export function RunView({ runId, onClose }: { runId: string; onClose: () => void
     onClose();
     if (r.kept.length) await dlg.alert(tr('这些没有删除'), { message: r.kept.map((k) => `· ${k.path ?? k.branch}（${k.branch}）：${k.reason}`).join('\n') });
   };
-  const select = (id: string) => { setSel(id); document.getElementById(`orch-node-${run.id}-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); };
+  if (run.host) return <Suspense fallback={<div className="orch-idle">{tr('加载中…')}</div>}>
+    <HostRunView onReuse={onReuse} run={run} host={run.host} busy={busy} remove={removeRun} close={onClose}/>
+  </Suspense>;
+  const select = (id: string) => { setSel(id); host.current?.querySelector('#' + CSS.escape(`orch-node-${run.id}-${id}`))?.scrollIntoView({ behavior: reducedMotion() ? 'instant' : 'smooth', block: 'nearest' }); };
   return (
-    <div className="orch-run">
+    <div className="orch-run" ref={host}>
       <div className="orch-run-h">
         <span className={clsx('pill', `st-${run.state}`)}>{RUN_L[run.state]}</span>
         <b className="name">{run.name}</b>
-        <span className="muted">{basename(run.cwd)}{run.baseBranch ? ` · ${run.baseBranch}` : ''} · {live ? fmtMs(Date.now() - run.startedAt) : `${ago(run.startedAt)}${run.finishedAt ? tr(' · 用时 {fmtMs}', { fmtMs: fmtMs(run.finishedAt - run.startedAt) }) : ''}`}</span>
+        <span className="muted">{basename(run.cwd)}{run.baseBranch ? ` · ${run.baseBranch}` : ''} · {live ? fmtMs(Math.max(0, Date.now() - run.startedAt)) : `${ago(run.startedAt)}${run.finishedAt ? tr(' · 用时 {fmtMs}', { fmtMs: fmtMs(Math.max(0, run.finishedAt - run.startedAt)) }) : ''}`}</span>
         <span className="grow" />
         {live && <button className="btn xs ghost" disabled={busy} onClick={async () => { if (await dlg.confirm(tr('取消这次运行？'), { message: tr('会中断正在运行的对话；已经建的独立副本与分支都保留。正在合并时不能取消。'), danger: true, okLabel: tr('取消运行') })) await orchAct(runId, { kind: 'orchestra.run.cancel', runId }); }}><Icon name="stop" size={11} /> {tr('取消')}</button>}
         {(run.state === 'failed' || run.state === 'cancelled') && <button className="btn xs" disabled={busy} onClick={() => void orchAct(runId, { kind: 'orchestra.run.resume', runId }, tr('从未完成的节点续跑'))}><Icon name="play" size={11} /> {tr('续跑')}</button>}
@@ -196,7 +203,7 @@ export function RunView({ runId, onClose }: { runId: string; onClose: () => void
       {run.input && <details className="orch-input"><summary>{tr('输入')}</summary><div className="mono">{run.input}</div></details>}
       <Graph nodes={run.workflow} runs={run.nodes} selected={sel} onSelect={select} />
       <div className="orch-details">
-        {run.workflow.map((n) => <NodeDetail key={n.id} run={run} node={n} nr={run.nodes[n.id]} selected={sel === n.id} />)}
+        {run.workflow.map((n) => n.kind !== 'host' && <NodeDetail key={n.id} run={run} node={n} nr={run.nodes[n.id]} selected={sel === n.id} />)}
       </div>
     </div>
   );

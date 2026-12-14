@@ -1,11 +1,12 @@
 import { modKey } from '@/features/workbench/shortcuts';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '@/store';
 import { desktop } from '@/desktop';
 import { clsx } from '@/util';
 import { folderLabels, splitFolders } from './folders';
 import { dropOrder } from './reorder';
 
+const ProjectShelf = lazy(() => import('../folders/ProjectShelf'));
 /** What a dragged project header carries (session rows carry their own type, so they never land here). */
 const PROJECT_DRAG = 'application/x-cw-project';
 import type { AgentKind, SessionSummary } from '@shared';
@@ -16,7 +17,8 @@ import { projectFor } from '@/features/paths';
 import { agentOf, families, filterSessions, filterSummary, isArchived, KIDS_SHOWN, machineCounts, renderedRows, sourceCounts, type SessionFilter } from './filter';
 import { capsIntersection, deleteSessions, saveSections, setArchived } from './session-actions';
 import { rangeIds } from './status';
-import { SessionRow, type RowCtx, type Selection } from './rows';
+import { SessionRow, openFromSidebar, type RowCtx, type Selection } from './rows';
+import { COVER_KEY, LIST_KEY, coverIndex, coverSlots } from '../folders/covers';
 import { FolderMenu, Group, ProjectMenu } from './groups';
 import { NeedsYou } from './attention';
 import { ViewMenu, type SourceChip } from './view-menu';
@@ -32,7 +34,7 @@ import { anchoredMenuOpen } from '@/ui/menus';
 import { openExtensions } from '@/features/extensions/state';
 import { openArtifacts } from '@/features/artifacts/state';
 import { ARTIFACTS_TITLE } from '@/features/artifacts/page';
-import { openFamily, useAutomationWaiting } from '@/features/automation/family';
+import { lastFamilyTab, openFamily, useAutomationWaiting } from '@/features/automation/family';
 import { AUTOMATION_TITLE } from '@/features/automation/page';
 import { EXTENSIONS_TITLE } from '@/features/extensions/page';
 import { useSection } from '@/features/sections';
@@ -110,8 +112,14 @@ export function Sidebar({ onNew }: { onNew: () => void }) {
   const busy = useStore(busyIds);
   const section = useSection();
   // what waits for the user in 自动化 (the Bot inbox, the orchestra's approvals): a number on its entry
-  const autoWaiting = useAutomationWaiting();
+  const { inbox: botWaiting, approvals: autoWaiting } = useAutomationWaiting();
   const mobile = useStore((s) => s.mobile);
+  const slots = useMemo(() => coverSlots(workspaces), [workspaces]);
+  const covers = useStore(s => s.settings[COVER_KEY]);
+  const glass = useStore(s => s.settings[LIST_KEY] !== 'compact');
+  const awaiting = useStore(s => Object.values(s.open).filter(o => o.pending.length || o.state === 'waiting').map(o => o.sessionId).join('|'));
+  const waitSet = useMemo(() => new Set(awaiting ? awaiting.split('|') : []), [awaiting]);
+  const [shelf, setShelf] = useState<{ project?: string }>();
   const [q, setQ] = useState('');
   // the list's own filter box (stage 3: the 显示 menu's box moved to 搜索; / in the sidebar filters in place)
   const [slash, setSlash] = useState(false);
@@ -379,6 +387,17 @@ export function Sidebar({ onNew }: { onNew: () => void }) {
   // right-click / a long press)
   function projectGroup(w: (typeof workspaces)[number], arr: SessionSummary[]) {
     const mk = `proj:${w.id}`;
+    const cover = glass && byProject;
+    const index = coverIndex(covers, w.id, slots.get(w.id) ?? 0);
+    const waiting = (s: SessionSummary) => s.live === 'waiting' || waitSet.has(s.sessionId);
+    const needs = arr.find(s => waiting(s) || fam.kids.get(s.sessionId)?.some(waiting));
+    const peek = needs ?? arr.find(busyFam);
+    const top = peek ? [peek, ...arr.slice(0, 3).filter(s => s !== peek)] : arr.slice(0, 3);
+    const acts = cover && <>
+      {!mobile && viewButton(`view:${w.id}`, 'group-view')}
+      <button className="icon-btn xs pocket-new" data-id={gh('new-here')} title={tr('在这里新建对话')} aria-label={tr('在这里新建对话')} onClick={() => newHere(w.path)}><Icon name="plus" size={16}/></button>
+      <button className="icon-btn xs pocket-options" data-id={gh('project-menu')} title={tr('项目 {name}', { name: w.name })} aria-label={tr('「{name}」的更多选项', { name: w.name })} aria-haspopup="menu" aria-expanded={menu === mk} onClick={toggleMenu(mk)}><Icon name="more" size={17}/></button>
+    </>;
     const half = (e: React.DragEvent) => { const r = e.currentTarget.getBoundingClientRect(); return e.clientY > r.top + r.height / 2; };
     const drag = mobile || selecting || narrowed || !byProject || workspaces.length < 2 ? undefined : {
       onDragStart: (e: React.DragEvent) => { e.dataTransfer.setData(PROJECT_DRAG, w.id); e.dataTransfer.effectAllowed = 'move'; setDragWs(w.id); setMenu(null); },
@@ -415,8 +434,19 @@ export function Sidebar({ onNew }: { onNew: () => void }) {
         onContextMenu={toggleMenu(mk)}
         onHold={() => setMenu(mk)}
         drag={drag}
-        actions={headActs(w.id, w.path)}
-        menu={menu === mk ? <ProjectMenu w={w} onClose={() => closeMenu(mk)} /> : undefined}
+        pocket={cover ? {
+          project: w, id: w.id, name: w.name, count: arr.length, index,
+          chats: top, priority: peek?.sessionId, open: !folded(w.id, arr), showFiles: !narrowed,
+          busy: arr.some(busyFam), waiting: !!needs, current: arr.some(x => x.sessionId === activeRoot),
+          selectChat: selecting ? undefined : (id, mode) => openFromSidebar(id, mode),
+          selectFile: selecting ? undefined : path => {
+            closeDrawer();
+            useStore.getState().openTile({ id: `d${Date.now()}`, kind: 'doc', path }, 'tab');
+          },
+        } : undefined}
+        actions={acts || headActs(w.id, w.path)}
+        phoneActions={acts}
+        menu={menu === mk ? <ProjectMenu w={w} browse={() => setShelf({ project: w.id })} onClose={() => closeMenu(mk)} /> : undefined}
       />
     );
   }
@@ -448,8 +478,8 @@ export function Sidebar({ onNew }: { onNew: () => void }) {
   );
   const top = (x: TopId) => x;
   const sec = (x: SectionId) => x;
-  // 自动化 is three pages behind one tab row (features/automation/family.tsx): any of them in front lights it
-  const autoOn = section === 'automation' || section === 'background' || section === 'bots';
+  // The Bot tab also has a direct route. Avoid two selected destinations.
+  const autoOn = section === 'automation' || section === 'background';
   const head = (x: ProjectsHeadId) => x;
   const pm = (x: ProjectMenuId) => x;
   const cu = (x: CustomId) => x;
@@ -482,11 +512,15 @@ export function Sidebar({ onNew }: { onNew: () => void }) {
         {/* 新对话 · (搜索) · Artifacts · 自动化 · 自定义 (redesign 2026-11 stage 1). A phone's 新对话 also picks a computer
             and a folder on the page it opens: the old 派活 is in there (and in the palette) */}
         <button className={clsx('nav', !activeId && section === 'chat' && 'on')} data-id={top('new')} aria-current={!activeId && section === 'chat' ? 'page' : undefined} onClick={() => { onNew(); closeDrawer(); }}><Icon name="edit" size={16} />{tr('新对话')}{!mobile && <span className="k">{desktop ? `${modKey} N` : 'Alt N'}</span>}</button>
-        {!mobile && <button className="nav" data-id={top('search')} title={tr('搜索对话、Artifacts、命令和设置；在侧栏里按 / 就地筛选')} onClick={() => useStore.setState({ paletteOpen: true })}><Icon name="search" size={16} />{tr('搜索')}<span className="k">{modKey} K</span></button>}
+        {!mobile && <button className="nav" data-id={top('search')} aria-label={tr('搜索')} title={tr('搜索对话、Artifacts、命令和设置；在侧栏里按 / 就地筛选') + ` (${modKey} K)`} onClick={() => useStore.setState({ paletteOpen: true })}><Icon name="search" size={16} />{tr('搜索')}<span className="k">{modKey} K</span></button>}
         <button className={clsx('nav', section === 'artifacts' && 'on')} data-id={top('artifacts')} title={tr('Claude 在最近的对话里做出来的网页、文档、图片和数据')} aria-current={section === 'artifacts' ? 'page' : undefined} onClick={() => { setMenu(null); openArtifacts(); }}><Icon name="works" size={16} />{ARTIFACTS_TITLE}</button>
-        <button className={clsx('nav', autoOn && 'on')} data-id={top('automation')} title={tr('运行中、定时任务、Bot、目标、编排')} aria-current={autoOn ? 'page' : undefined} onClick={() => { setMenu(null); openFamily(); }}>
+        <button className={clsx('nav', autoOn && 'on')} data-id={top('automation')} title={tr('运行中、定时任务、目标、编排')} aria-current={autoOn ? 'page' : undefined} onClick={() => { setMenu(null); openFamily(lastFamilyTab() === 'bots' ? 'running' : undefined); }}>
           <Icon name="workflow" size={16} />{AUTOMATION_TITLE}
-          {autoWaiting > 0 && <span className="cnt" title={tr('{autoWaiting} 件事等你：Bot 收件箱、等你审批的编排', { autoWaiting })}>{autoWaiting}</span>}
+          {autoWaiting > 0 && <span className="cnt" title={tr('{autoWaiting} 项编排等你审批', { autoWaiting })}>{autoWaiting}</span>}
+        </button>
+        <button className={clsx('nav', section === 'bots' && 'on')} data-id={top('bots')} title={tr('Bot 私聊和群聊')} aria-current={section === 'bots' ? 'page' : undefined} onClick={() => { setMenu(null); openFamily('bots'); }}>
+          <Icon name="bot" size={16} />{tr('Bot')}
+          {botWaiting > 0 && <span className="cnt" title={tr('{inbox} 件事等你决定', { inbox: botWaiting })}>{botWaiting}</span>}
         </button>
         <button className={clsx('nav', section === 'extensions' && 'on')} data-id={top('extensions')} title={tr('连接器、Skills、插件')} aria-current={section === 'extensions' ? 'page' : undefined} onClick={() => { setMenu(null); openExtensions(); }}><Icon name="extensions" size={16} />{EXTENSIONS_TITLE}</button>
       </nav>
@@ -591,6 +625,11 @@ export function Sidebar({ onNew }: { onNew: () => void }) {
           <div className="sb-sec-h">
             <span>{byProject ? trAs('项目', 'Projects') : tr('对话')}</span>
             <span className="grow" />
+            {byProject && !!workspaces.length && <button className="icon-btn xs shelf-style" data-id={head('project-style')}
+              title={glass ? tr('切换到紧凑列表') : tr('切换到玻璃文件夹')} aria-label={glass ? tr('切换到紧凑列表') : tr('切换到玻璃文件夹')}
+              onClick={() => void setSetting(LIST_KEY, glass ? 'compact' : 'glass').catch(e => toast(e.message))}>
+              <Icon name={glass ? 'menu' : 'folder'} size={14}/></button>}
+            <button className="icon-btn xs" data-id={head('project-shelf')} title={trAs('项目文件夹', 'Project folders')} aria-label={trAs('项目文件夹', 'Project folders')} aria-haspopup="dialog" onClick={() => setShelf({})}><Icon name="works" size={15} /></button>
             {headView && viewButton('view', 'view')}
             {/* (a desktop's ＋ on a project header is a new conversation there: this one is a folder icon) */}
             <button className="icon-btn xs" data-id={head('add-project')} title={tr('打开文件夹（添加项目）')} aria-label={tr('打开文件夹')} onClick={pickWorkspace}><Icon name={mobile ? 'plus' : 'folder'} size={mobile ? 15 : 14} /></button>
@@ -645,6 +684,7 @@ export function Sidebar({ onNew }: { onNew: () => void }) {
         )}
       </div>
       {pending.length > 0 && hintOk && <DiscoveryHint pending={pending} />}
+      {shelf && <Suspense fallback={null}><ProjectShelf project={shelf.project} close={() => setShelf(undefined)} leave={() => { setShelf(undefined); closeDrawer(); }} /></Suspense>}
       <AccountRow open={menu === 'account'} setOpen={(v) => (v ? setMenu('account') : closeMenu('account'))} />
     </>
   );
@@ -671,6 +711,7 @@ function BrandMenu({ open, toggle, close }: { open: boolean; toggle: (e: React.M
         }}
       >
         <AppLogo size={20} />
+        <span className="sb-wordmark">{tr('Claude Web')}</span>
         <Icon name="chevronDown" size={11} className="chev" />
       </button>
       {open && <AppMenu onClose={close} />}

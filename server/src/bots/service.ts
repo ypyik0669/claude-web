@@ -9,11 +9,12 @@ import type { RunnerPool } from '../runtime/pool.js';
 import type { MemoryService } from '../memory/service.js';
 import type { LedgerService } from '../usage/ledger.js';
 import type { MetaStore } from '../meta/store.js';
+import { BotRooms } from './rooms.js';
 import { BotStore } from './store.js';
 import { Inbox } from './inbox.js';
 import { AuditLog } from './audit.js';
 import { BotScheduler, LEASE_STALE_MS } from './scheduler.js';
-import { ledgerCost } from './pipeline.js';
+import { ledgerCost, speechUsage } from './pipeline.js';
 import { BOT_TEMPLATES, fromTemplate } from './templates.js';
 import { BotThreads, avatarFor, threadPrompt } from './thread.js';
 import { entryForItem, entryForRun, systemEntry } from './timeline.js';
@@ -37,6 +38,9 @@ type ImButton = { id: string; label: string; danger?: boolean };
 export type ProviderKind = 'routing' | 'claude' | 'other';
 
 export interface BotServiceDeps {
+  discussionSlots?: import('../harness/slots.js').ExecutionSlots;
+  discussionModels?: import('../harness/model.js').ModelPort;
+  localSpeaker?: import('./room-local.js').LocalLookup;
   dataDir: string;
   pool: Pick<RunnerPool, 'open' | 'get'>;
   memory: Pick<MemoryService, 'search' | 'write'>;
@@ -78,14 +82,18 @@ export function inQuiet(q: Bot['quiet'], now = new Date()): boolean {
 }
 
 /** One store / inbox per data dir in the process: Inbox serialises its writes only within one instance. */
-interface Shared { store: BotStore; inbox: Inbox; audit: AuditLog; refs: number }
+interface Shared {
+  store: BotStore; inbox: Inbox; audit: AuditLog; refs: number;
+  stopChain: Promise<unknown>;
+  onStop: Set<() => void>;
+}
 const shared = new Map<string, Shared>();
 const dirKey = (d: string) => (process.platform === 'win32' ? path.resolve(d).toLowerCase() : path.resolve(d));
 function acquire(dir: string): Shared {
   let s = shared.get(dirKey(dir));
   if (!s) {
     const store = new BotStore(dir);
-    s = { store, inbox: new Inbox(store), audit: new AuditLog(store), refs: 0 };
+    s = { store, inbox: new Inbox(store), audit: new AuditLog(store), refs: 0, stopChain: Promise.resolve(), onStop: new Set() };
     shared.set(dirKey(dir), s);
   }
   s.refs++;
@@ -135,8 +143,9 @@ export class BotService extends EventEmitter {
   private carded = new Set<string>();
   /** the bot's own conversation */
   readonly threads: BotThreads;
+  readonly rooms: BotRooms;
   /** what each bot's own conversation has cost so far, read from the ledger after each of its replies and every tick */
-  private threadCost = new Map<string, number>();
+  private threadCost = new Map<string, ReturnType<typeof ledgerCost>>();
   /** what a bot's main conversation gets at each process start (runtime-hooks) */
   private readonly runtime: BotRuntime = {
     serverName: '',
@@ -157,13 +166,15 @@ export class BotService extends EventEmitter {
   /** threadOpen giving a bot its first conversation: one at a time per bot (two windows must not make two) */
   private opening = new Map<string, Promise<string>>();
   private watcher?: fs.FSWatcher;
-  /** requestStop's read-merge-write, one at a time in this process */
-  private stopChain: Promise<unknown> = Promise.resolve();
+  private readonly channel: Shared;
   private taking = false;
+  private pendingStop = false;
+  private stopFallback?: NodeJS.Timeout;
+  private readonly wakeStop = () => { void this.takeStopRequest(); };
 
   constructor(private d: BotServiceDeps) {
     super();
-    const sh = acquire(d.dataDir);
+    const sh = this.channel = acquire(d.dataDir);
     this.selfName = selfServerName(d.dataDir);
     this.runtime.serverName = this.selfName;
     this.store = sh.store; this.inbox = sh.inbox; this.audits = sh.audit;
@@ -171,12 +182,21 @@ export class BotService extends EventEmitter {
       store: this.store, audit: this.audits, inbox: this.inbox,
       open: (p) => d.pool.open(p),
       memories: (botId, q) => d.memory.search({ scope: 'bot', botId, q, limit: 8 }).map((m) => m.text),
-      costOf: async (sid) => ledgerCost(await d.ledger.rowsFor(sid)),
+      costOf: async (sid) => speechUsage(await d.ledger.rowsFor(sid)),
+      localSpeaker: d.localSpeaker,
+      discussionModels: d.discussionModels, discussionSlots: d.discussionSlots,
       defaultProvider: () => this.defaultProvider(),
       concurrency: () => { const n = Number(d.meta.settings()['bots.concurrency'] ?? 2); return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 2; },
       globalBudgetUsd: () => { const g = d.meta.settings()['bots.globalBudgetUsd']; return typeof g === 'number' && g > 0 ? g : undefined; },
       modelFor: (bot) => this.modelFor(bot.tier, bot.providerId),
     });
+    this.rooms = new BotRooms({
+      root: d.dataDir, bot: (id) => this.store.get(id),
+      acting: () => this.acting(), holding: () => this.scheduler.canAct(),
+      speak: (task, signal) => this.scheduler.discuss(task, signal),
+      changed: (id, room, added) => this.emit('room', { id, room, added }),
+    });
+    this.scheduler.on('stopDiscussions', (id?: string) => this.rooms.stopFor(id));
     this.scheduler.on('run', (run: BotRun) => {
       this.emit('run', run); this.deliverRun(run);
       // a finished run: its card on the timeline (the id is the run's, so a re-emitted run replaces it)
@@ -191,7 +211,21 @@ export class BotService extends EventEmitter {
     this.scheduler.on('ended', (botId: string, name: string) => {
       void this.addEntry(systemEntry(botId, tr('例行「{name}」到期，已停', { name }), 'routine')).then(() => this.changed());
     });
-    this.scheduler.on('load', (l: BotLoad) => this.emit('load', l));
+    this.scheduler.on('load', (l: BotLoad) => {
+      this.emit('load', l);
+      // Directory watches can coalesce a rename or lose the first notification.
+      // Use a cheap fallback only during active work. No idle polling.
+      if (!this.released && (l.running || l.queued) && this.scheduler.canAct()) {
+        if (!this.stopFallback) {
+          const file = path.join(this.d.dataDir, STOP_REQUEST);
+          this.stopFallback = setInterval(() => { if (fs.existsSync(file)) this.wakeStop(); }, 2000);
+          this.stopFallback.unref();
+        }
+      } else if (this.stopFallback) {
+        clearInterval(this.stopFallback);
+        this.stopFallback = undefined;
+      }
+    });
     this.scheduler.on('tick', () => {
       void this.takeStopRequest(); void this.refreshThreadCosts();
       void this.expireThreadApprovals().catch((e) => console.warn('[bots] cannot close expired approvals:', e));
@@ -215,6 +249,7 @@ export class BotService extends EventEmitter {
 
   async start(): Promise<void> {
     try { if (await this.scheduler.claim()) await this.ensureManager(); } catch (e) { console.warn('[bots] start:', e); }
+    this.channel.onStop.add(this.wakeStop);
     this.scheduler.start();
     if (!this.watcher) {
       try {
@@ -228,6 +263,9 @@ export class BotService extends EventEmitter {
   stop(): void {
     this.scheduler.stop();
     this.watcher?.close(); this.watcher = undefined;
+    this.channel.onStop.delete(this.wakeStop);
+    if (this.stopFallback) clearInterval(this.stopFallback);
+    this.stopFallback = undefined;
     if (this.quietTimer) clearInterval(this.quietTimer);
     this.quietTimer = undefined;
     if (this.released) return;
@@ -243,7 +281,13 @@ export class BotService extends EventEmitter {
    * request — a server not on duty quitting must not stop the runs of the one that is.
    */
   async shutdown(): Promise<void> {
-    try { await this.scheduler.stopAll(); } finally { this.stop(); await this.scheduler.settled(); }
+    try { await this.scheduler.stopAll(); await this.rooms.settled(); }
+    finally {
+      this.stop();
+      await this.scheduler.settled();
+      // Run completion emits a timeline card asynchronously. Finish appending it before returning.
+      await this.store.flush();
+    }
   }
 
   private defaultProvider(): string | undefined {
@@ -290,7 +334,8 @@ export class BotService extends EventEmitter {
       : this.scheduler.isQueued(bot.id) ? 'queued' : 'idle';
     const trust: BotStatus['trust'] = {};
     for (const [k, v] of Object.entries(this.store.trust(bot.id))) trust[k] = { approvals: v.approvals, lastAt: v.lastAt };
-    const todayUsd = this.scheduler.todayUsd(bot.id), weekUsd = this.scheduler.weekUsd(bot.id);
+    const spend = this.scheduler.spend(bot.id);
+    const { todayUsd, weekUsd } = spend;
     const thread = this.store.threadState(bot.id);
     const runs = this.store.runs(bot.id, 20).filter((r) => r.endedAt && !r.skipped).sort((a, b) => b.endedAt! - a.endedAt!);
     const last = runs[0];
@@ -300,17 +345,17 @@ export class BotService extends EventEmitter {
     if (said && last.endedAt! > (lastLine?.at ?? 0)) lastLine = { text: said, at: last.endedAt! };
     const unseen = this.store.timelineCount(bot.id, thread.seenAt ?? 0);
     const running = this.scheduler.runningRoutine(bot.id);
-    const activity = running ? tr('在跑例行「{name}」', { name: bot.routines.find((r) => r.id === running)?.name ?? running }) : this.threads.activity(bot.id);
+    const activity = running?.startsWith('room:') ? tr('正在群聊中发言') : running ? tr('在跑例行「{name}」', { name: bot.routines.find((r) => r.id === running)?.name ?? running }) : this.threads.activity(bot.id);
     const b = bot.budget;
     const error: BotStatus['error'] = b.dailyUsd !== undefined && todayUsd >= b.dailyUsd ? { reason: tr('预算用完'), next: tr('明早 0 点恢复') }
       : b.weeklyUsd !== undefined && weekUsd >= b.weeklyUsd ? { reason: tr('本周预算用完'), next: tr('在 Bot 资料里调高预算') }
       : last && last.ok === false && !last.handoff ? { reason: last.error || tr('上次运行没有成功') } : undefined;
-    const threadUsd = this.threadCost.get(bot.id);
+    const threadPrice = this.threadCost.get(bot.id);
     return {
       // what waits for the user's decision (approvals, drafts, proposals): a run's finding is its card in the conversation
       // (new ones count in unseen) — counted here, a daily routine kept its bot under 需要你 for good (2026-11-01)
-      ...bot, state, todayUsd, weekUsd, pendingInbox: pending.filter((i) => i.kind !== 'finding').length, trust, unseen,
-      ...(lastLine ? { lastLine } : {}), ...(activity ? { activity } : {}), ...(error ? { error } : {}), ...(threadUsd !== undefined ? { threadUsd } : {}),
+      ...bot, state, ...spend, pendingInbox: pending.filter((i) => i.kind !== 'finding').length, trust, unseen,
+      ...(lastLine ? { lastLine } : {}), ...(activity ? { activity } : {}), ...(error ? { error } : {}), ...(threadPrice && { threadUsd: threadPrice.usd, ...(threadPrice.estimated && { threadEstimated: true }) }),
     };
   }
   list(): BotStatus[] { return this.store.list().map((b) => this.statusOf(b)); }
@@ -368,8 +413,8 @@ export class BotService extends EventEmitter {
     return this.requestStop('*');
   }
   private requestStop(ids: string[] | '*') {
-    const run = this.stopChain.then(() => this.writeStopRequest(ids));
-    this.stopChain = run.catch(() => {});
+    const run = this.channel.stopChain.then(() => this.writeStopRequest(ids));
+    this.channel.stopChain = run.catch(() => {});
     return run;
   }
   private async writeStopRequest(ids: string[] | '*') {
@@ -379,11 +424,13 @@ export class BotService extends EventEmitter {
     const before = Array.isArray(cur?.botIds) ? cur.botIds : [];
     const botIds: StopRequest['botIds'] = ids === '*' || cur?.botIds === '*' ? '*' : [...new Set([...before, ...ids])];
     await atomicWrite(file, JSON.stringify({ botIds, at: Date.now(), by: process.pid } satisfies StopRequest));
+    for (const wake of this.channel.onStop) wake();
     return { requested: true as const, note: tr('已请正在值班的 claude-web 停下') };
   }
   /** the holder: a stop asked for elsewhere is taken (the file removed) first, then done */
   private async takeStopRequest() {
-    if (this.taking || !this.scheduler.canAct()) return;
+    if (!this.scheduler.canAct() || this.released) return;
+    if (this.taking) { this.pendingStop = true; return; }
     const file = path.join(this.d.dataDir, STOP_REQUEST);
     this.taking = true;
     try {
@@ -395,7 +442,10 @@ export class BotService extends EventEmitter {
       if (at < Date.now() - LEASE_STALE_MS || at < this.scheduler.holdingSince()) return;
       if (req.botIds === '*') await this.scheduler.stopAll({ hard: true });
       else if (Array.isArray(req.botIds)) for (const id of req.botIds) if (typeof id === 'string') await this.scheduler.stopBot(id);
-    } catch (e) { console.warn('[bots] stop request:', e); } finally { this.taking = false; }
+    } catch (e) { console.warn('[bots] stop request:', e); } finally {
+      this.taking = false;
+      if (this.pendingStop) { this.pendingStop = false; queueMicrotask(this.wakeStop); }
+    }
   }
 
   inboxList(botId?: string, includeDone = false): InboxItem[] { return this.inbox.list(botId, includeDone); }
@@ -460,7 +510,7 @@ export class BotService extends EventEmitter {
    * opened with the hidden kickoff — the bot speaks first. A conversation that fails to open leaves the bot without
    * one; threadOpen makes it later.
    */
-  async startBot(p: { name: string; avatar?: string; templateId?: string; cwd: string }): Promise<BotStatus> {
+  async startBot(p: { name: string; avatar?: string; templateId?: string; cwd: string; persona?: string }): Promise<BotStatus> {
     const name = typeof p?.name === 'string' ? p.name.trim() : '';
     if (!name) throw new Error(tr('Bot 设置不对：{field}', { field: 'name' }));
     const template = p.templateId ? BOT_TEMPLATES.find((t) => t.id === p.templateId) : undefined;
@@ -468,7 +518,7 @@ export class BotService extends EventEmitter {
     const base: BotDraft['bot'] = template ? fromTemplate(template.id, p.cwd)!
       : { name, charter: { role: '', sources: [] }, cwd: p.cwd, tier: undefined as unknown as BotTier, policy: { rules: [], signOff: true }, budget: { dailyUsd: 2 }, routines: [], outputs: [{ kind: 'inbox' }] };
     const avatar = typeof p.avatar === 'string' && AVATAR.test(p.avatar) ? p.avatar : avatarFor(name);
-    const created = await this.create({ ...base, name, avatar });
+    const created = await this.create({ ...base, name, avatar, ...(p.persona ? { persona: p.persona } : {}) });
     await this.giveThread(created.id, template);
     const made = systemEntry(created.id, tr('已创建 {name}', { name }), 'bot');
     await this.addEntry(made);
@@ -478,12 +528,12 @@ export class BotService extends EventEmitter {
     return this.statusOf(this.must(created.id));
   }
   /** a new conversation for the bot, its id stored as threadId; one at a time per bot */
-  private giveThread(id: string, template?: BotTemplate): Promise<string> {
+  private giveThread(id: string, template?: BotTemplate, draftOnly = false): Promise<string> {
     const going = this.opening.get(id);
     if (going) return going;
     const run = (async () => {
       await this.acting();
-      const sessionId = await this.threads.start(this.must(id), template);
+      const sessionId = await this.threads.start(this.must(id), template, draftOnly);
       await this.edit(id, (x) => ({ ...x, threadId: sessionId }));
       return sessionId;
     })().finally(() => this.opening.delete(id));
@@ -491,9 +541,9 @@ export class BotService extends EventEmitter {
     return run;
   }
   /** the bot's conversation, open and gated; a bot from before it had one (phase 1) gets one now, its kickoff naming its routines */
-  async threadOpen(id: string): Promise<{ sessionId: string }> {
+  async threadOpen(id: string, draftOnly = false): Promise<{ sessionId: string }> {
     const bot = this.must(id);
-    if (!bot.threadId) return { sessionId: await this.giveThread(id) };
+    if (!bot.threadId) return { sessionId: await this.giveThread(id, undefined, draftOnly) };
     return { sessionId: (await this.threads.ensure(bot)).sessionId };
   }
   /** session.open on a bot's conversation (hub): the gated runner, whatever the window asked for */
@@ -519,9 +569,10 @@ export class BotService extends EventEmitter {
     const id = this.store.get(botId)?.threadId;
     if (!id) return false;
     try {
-      const usd = ledgerCost(await this.d.ledger.rowsFor(id)).usd;
-      if (this.threadCost.get(botId) === usd) return false;
-      this.threadCost.set(botId, usd);
+      const cost = ledgerCost(await this.d.ledger.rowsFor(id));
+      const prev = this.threadCost.get(botId);
+      if (prev?.usd === cost.usd && prev.estimated === cost.estimated) return false;
+      this.threadCost.set(botId, cost);
       return true;
     } catch { return false; }
   }

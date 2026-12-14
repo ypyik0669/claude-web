@@ -3,14 +3,14 @@ import type { EffortLevel, PermissionMode } from '@shared';
 import { DISCONNECTED, EFFORT_DESC, EFFORT_LABEL, EMPTY, MODE_LABEL, PERMISSION_MODES, PERMISSION_MODE_ORDER, ULTRACODE, WORKBENCH_VIEW_LABEL, effortLabel, effortTitle, emptyText, panelToggleLabel } from './terms';
 import { WORKBENCH_TABS } from '@/model/layout';
 
-const EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 const MODES: PermissionMode[] = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
 // words that must not reach a default screen (tooltips keep them)
 const IMPL = /effort|ultracode|窗格|停靠|引擎|ACP|档案/i;
 
-describe('effort → 智能程度', () => {
+describe('English Effort names', () => {
   it('maps every level to the spec wording', () => {
-    expect(EFFORT_LABEL).toEqual({ low: '快', medium: '均衡', high: '深入', xhigh: '更深', max: '极限', ultra: '超限' });
+    expect(EFFORT_LABEL).toEqual({ low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' });
     for (const l of EFFORTS) expect(EFFORT_DESC[l]).toBeTruthy();
   });
 
@@ -20,14 +20,14 @@ describe('effort → 智能程度', () => {
   });
 
   it('unknown / empty values fall back to the scale name', () => {
-    expect(effortLabel(undefined)).toBe('智能程度');
-    expect(effortLabel(null)).toBe('智能程度');
-    expect(effortLabel('turbo')).toBe('智能程度');
+    expect(effortLabel(undefined)).toBe('Effort');
+    expect(effortLabel(null)).toBe('Effort');
+    expect(effortLabel('turbo')).toBe('Effort');
   });
 
   it('the tooltip keeps the raw value for old users', () => {
     expect(effortTitle('high')).toContain('effort: high');
-    expect(effortTitle('high')).toContain('深入');
+    expect(effortTitle('high')).toContain('High');
     expect(effortTitle(undefined, 'note')).toMatch(/note$/);
   });
 });

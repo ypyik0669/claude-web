@@ -199,14 +199,14 @@ function seedHome(home) {
     gline({ type: 'user', message: { role: 'user', content: 'smoke: draw who can read the bucket' } }, 0),
     gline({ type: 'assistant', message: { id: 'msg_g1', type: 'message', role: 'assistant', model: 'claude-smoke', content: [{ type: 'text', text: graphText }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } } }, 4),
   ].map((x) => JSON.stringify(x)).join('\n') + '\n');
-  return { repo, sid, toolsSid, reviewSid, graphSid, graphStage, graphDest: path.join(proj, `${graphSid}.jsonl`), transcript: path.join(proj, `${sid}.jsonl`) };
+  return { repo, sid, toolsSid, reviewSid, graphSid, graphStage, workflowStarted: w0, graphDest: path.join(proj, `${graphSid}.jsonl`), transcript: path.join(proj, `${sid}.jsonl`) };
 }
 
 async function startServer(home, out, extraEnv) {
   const { spawn } = require('node:child_process');
   const token = require('node:crypto').randomBytes(12).toString('hex');
-  const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', ...extraEnv };
-  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_)/.test(k)) delete env[k];
+  const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', ...require('./lib/test-keychain.cjs').fixtureSecrets(), ...extraEnv };
+  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CONFIG_DIR$|CLAUDE_CODE_)/.test(k)) delete env[k];
   const logFile = path.join(out, 'server.log');
   fs.writeFileSync(logFile, '');
   const server = spawn(process.execPath, [path.join(ROOT, 'server', 'dist', 'index.js')], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -234,9 +234,15 @@ function runElectron(env, timeoutMs) {
   return new Promise((res) => {
     // a profile of its own, never the user's (their Claude Web may be running)
     const udd = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-uismoke-udd-'));
-    const c = spawn(electron, [__filename, `--user-data-dir=${udd}`], { env: e, stdio: 'ignore', windowsHide: false });
+    const c = spawn(electron, [__filename, ...require('./lib/test-keychain.cjs').testElectronFlags, `--user-data-dir=${udd}`], { env: e, stdio: 'ignore', windowsHide: false });
     const t = setTimeout(() => { console.log(`electron still running after ${Math.round(timeoutMs / 1000)} s: killed`); c.kill(); res(-1); }, timeoutMs);
-    c.on('exit', (code) => { clearTimeout(t); res(code); });
+    c.on('exit', (code) => {
+      clearTimeout(t);
+      if (!arg('--keep', false)) {
+        try { fs.rmSync(udd, { recursive: true, force: true, maxRetries: 3 }); } catch { /* profile still in use */ }
+      }
+      res(code);
+    });
   });
 }
 
@@ -292,6 +298,7 @@ async function runner() {
     SMOKE_REPO: seed?.repo ?? '',
     SMOKE_SID: seed?.sid ?? '',
     SMOKE_TOOLS_SID: seed?.toolsSid ?? '',
+    SMOKE_WORKFLOW_STARTED: String(seed?.workflowStarted ?? 0),
     SMOKE_REVIEW_SID: seed?.reviewSid ?? '',
     SMOKE_GRAPH_SID: seed?.graphSid ?? '',
     SMOKE_GRAPH_STAGE: seed?.graphStage ?? '',
@@ -354,6 +361,7 @@ async function runner() {
 function driver() {
   const { app, BrowserWindow } = require('electron');
   const E = process.env;
+  if (E.SMOKE_SHOW !== '1') app.dock?.hide();
   const out = E.SMOKE_OUT;
   const logFile = `${E.SMOKE_RESULT}.log`;
   const log = (s) => { try { fs.appendFileSync(logFile, `${new Date().toISOString()} ${s}\n`); } catch { /* ignore */ } };
@@ -545,6 +553,8 @@ function driver() {
           await waitFor(`!!${sentExpr}`, 30_000);
           const sent = await js(sentExpr);
           check('cold start → first message (先跳过 · the folder · Enter [· a model, when there is none]): sent from that folder into this tile', done && ready && sendable && taken <= (smokeProv ? 4 : 3) && !!sent && sent.lastSent && sent.inPane && sent.cwd === E.SMOKE_REPO, JSON.stringify({ done, ready, sendable, steps: taken, sent }));
+          const continued = await waitFor("document.activeElement?.matches('.pane.focused .composer[data-session] .composer-box textarea')", 2500);
+          check('cold start → typing can continue in the replacement tile after the first send', continued);
           // the first message also ticks 发出第一个任务 in the 入门清单 (only a message sent from here does)
           check('入门清单: the message sent from here marks 发出第一个任务', await waitFor(`(window.__store.getState().settings['onboarding.checklist']?.done || []).includes('send')`, 5000));
           // leave its process (no login in this HOME) and come back to an empty start page for the checks below
@@ -610,8 +620,15 @@ function driver() {
         const home = await js(`(() => { const w = document.querySelector('.welcome'); if (!w) return null; return { title: w.querySelector('h1.greet')?.textContent ?? '', mark: !!w.querySelector('.home-mark svg'), spark: !!w.querySelector('.greet .spark'), starters: w.querySelectorAll('.starters .starter').length, lists: !!w.querySelector('.home-tabs, .home-list'), hint: !!w.querySelector('.home-hint'), guide: !!w.querySelector('.guide'), greetWords: /早上好|下午好|晚上好/.test(w.innerText), sessions: window.__store.getState().sessions.length }; })()`);
         check('home: Claude Web\'s mark over 「今天想做点什么？」 and the box — no lists, no import hint; with conversations here (the seeded one, in this project) no starters and no 入门清单', home && home.title === '今天想做点什么？' && home.mark && !home.spark && !home.lists && !home.hint && !home.greetWords && (home.sessions === 0 || (!home.guide && (!E.SMOKE_REPO || home.starters === 0))), JSON.stringify(home));
         if (E.SMOKE_READONLY !== '1') {
-          // the first time (as if no conversation were here yet): the three starters under the box, the 入门清单
-          await js('window.__store.setState({ sessions: [] })');
+          // Hold the empty first-run fixture through the click AND the paint. A delayed
+          // sessions.changed from the seeded server otherwise unmounts the guide mid-click.
+          await js(`(() => {
+            const store = window.__store;
+            store.setState({ sessions: [] });
+            window.__endFirstRun = store.subscribe(s => {
+              if (s.sessions.length) store.setState({ sessions: [] });
+            });
+          })()`);
           const firstUp = await waitFor('document.querySelectorAll(".welcome .starters .starter").length === 3 && !!document.querySelector(".welcome .guide")', 3000);
           const first = await js(`({ starters: [...document.querySelectorAll('.welcome .starters .starter')].map((b) => b.dataset.starter).join(','), order: [...document.querySelectorAll('.welcome .home-col > *')].map((e) => e.classList[0]).join(' ') })`);
           const layoutBefore = await js('JSON.stringify(window.__store.getState().layout.groups.map((g) => Object.values(g.panes).map((p) => p.tiles.map((t) => t.kind + ":" + (t.sessionId || "")))))');
@@ -622,40 +639,44 @@ function driver() {
           wc.selectAll(); wc.delete();
           await sleep(200);
           // the 入门清单: one row (入门 d/4 · next step · its button · ×) that unfolds into the four steps
+          await waitFor('!!document.querySelector(".welcome .guide")', 3000);
           const guide = await js(`(() => { const g = document.querySelector('.welcome .guide'); if (!g) return null; return { count: g.querySelector('.guide-count .n')?.textContent ?? '', next: g.querySelector('.guide-next')?.textContent ?? '' }; })()`);
           await click('.welcome .guide .guide-count');
           const steps = await js(`[...document.querySelectorAll('.welcome .guide .guide-steps li')].map((l) => l.dataset.step + (l.classList.contains('done') ? ':done' : ''))`);
           check('入门清单 (the first time): 入门 d/4 with the next step, unfolding into 选项目 / 发任务 / 审阅 / Ctrl K (the project done by the wizard)', guide && /^入门 \d\/4$/.test(guide.count) && /下一步/.test(guide.next) && steps.length === 4 && (!E.SMOKE_REPO || steps.includes('project:done')), JSON.stringify({ guide, steps }));
           await shot('home-checklist');
           await click('.welcome .guide .guide-count');
-          await js('window.__store.getState().refreshSessions()');
+          await js('window.__endFirstRun(); delete window.__endFirstRun; window.__store.getState().refreshSessions()');
           const gone = await waitFor('window.__store.getState().sessions.length > 0 && !document.querySelector(".welcome .starters") && !document.querySelector(".welcome .guide")', 6000);
           check('the first time: three starters under the box (讲讲这个项目的结构 / 找一个 bug / 补测试) and the 入门清单 — both go once this computer has conversations', firstUp && first.starters === 'explain,bug,tests' && /composer.*starters/.test(first.order) && gone, JSON.stringify({ firstUp, first, gone }));
         }
         // the login notice: exactly when the auth check says 「not logged in」 and no provider is set up
         await waitFor('window.__store.getState().auth !== null', 20_000);
-        const notice = await js(`({ auth: window.__store.getState().auth?.loggedIn ?? null, providers: window.__store.getState().providers.length, text: document.querySelector('.welcome .home-notice')?.textContent ?? null })`);
+        const notice = await js(`({ auth: window.__store.getState().auth?.loggedIn ?? null, providers: window.__store.getState().providers.length, text: document.querySelector('.welcome .home-notice')?.textContent ?? null, prompts: document.querySelectorAll('.welcome .home-notice, .welcome .cmp-add-source').length })`);
         const wantNotice = notice.auth === false && notice.providers === 0;
-        check('home: 「还没接模型…[接一个模型] [用 Claude 账号登录]」 only when not logged in with no provider (nothing when fine)', wantNotice ? /还没接模型/.test(notice.text ?? '') && /接一个模型/.test(notice.text) && /用 Claude 账号登录/.test(notice.text) : notice.text === null || !/登录/.test(notice.text), JSON.stringify(notice));
+        check('home: 「还没接模型…[接一个模型] [用 Claude 账号登录]」 only when not logged in with no provider (nothing when fine)', wantNotice ? notice.prompts === 1 && /还没接模型/.test(notice.text ?? '') && /接一个模型/.test(notice.text) && /用 Claude 账号登录/.test(notice.text) : notice.text === null || !/登录/.test(notice.text), JSON.stringify(notice));
         // the one-time 「东西搬到哪了」 card (redesign 2026-11): the first-run wizard above marked it seen; for someone who
         // used the old layout it sits under the box with its lines (the desktop's keys line too), and 知道了 puts it
         // away for good (meta.json)
         if (E.SMOKE_READONLY !== '1') {
           const seenAfterWizard = await js(`window.__store.getState().settings['ui.movedNoticeSeen'] === true`);
           await js(`window.__store.getState().setSetting('ui.movedNoticeSeen', false)`);
-          const up = await waitFor('!!document.querySelector(".welcome .moved-notice")', 4000);
+          const up = await waitFor('!!document.querySelector(".welcome .moved-notice .mn-toggle[aria-expanded=false]")', 4000);
+          const compact = await js(`document.querySelector('.welcome .moved-notice')?.getBoundingClientRect().height <= 48`);
+          await click('.welcome .moved-notice .mn-toggle');
+          const shown = await waitFor(`document.querySelector('.welcome .moved-notice .mn-list')?.clientHeight > 0`, 2000);
           const card = await js(`(() => { const c = document.querySelector('.welcome .moved-notice'); const box = document.querySelector('.welcome .composer'); if (!c || !box) return null; return { rows: [...c.querySelectorAll('.mn-row')].map((r) => r.dataset.id).join(' '), under: c.getBoundingClientRect().top >= box.getBoundingClientRect().bottom - 1, ctrlK: /Ctrl K/.test(c.textContent), inCol: c.getBoundingClientRect().right <= document.querySelector('.welcome .home-col').getBoundingClientRect().right + 1 }; })()`);
           await shot('home-moved-notice');
           await click('.welcome .moved-notice [data-act="dismiss"]');
           const away = await waitFor(`!document.querySelector('.welcome .moved-notice') && window.__store.getState().settings['ui.movedNoticeSeen'] === true`, 3000);
-          check('东西搬到哪了: not after the first-run wizard; for someone from the old layout its ten lines under the box, inside the column (Ctrl K to search by the old name); 知道了 puts it away for good', seenAfterWizard && up && !!card && card.rows === 'rail automation models customize settings account panels header keys search' && card.under && card.inCol && card.ctrlK && away, JSON.stringify({ seenAfterWizard, up, card, away }));
+          check('东西搬到哪了: not after the first-run wizard; for someone from the old layout a single line opens its ten tips under the box (Ctrl K to search by the old name); dismiss for good', seenAfterWizard && up && compact && shown && !!card && card.rows === 'rail automation models customize settings account panels header keys search' && card.under && card.inCol && card.ctrlK && away, JSON.stringify({ seenAfterWizard, up, compact, shown, card, away }));
         }
       }
       // redesign phase 1: one pane, one tab, no workbench setting → no global top bar, no group bar, no tab strip, no panel rail
       if (E.SMOKE_READONLY !== '1') {
         const chrome = await js('({ wb: window.__store.getState().settings["ui.workbench"], topbar: !!document.querySelector(".topbar"), groupbar: !!document.querySelector(".groupbar"), strips: document.querySelectorAll(".tabstrip").length, rail: !!document.querySelector(".dock-rail"), iconRail: !!document.querySelector(".rail"), nav: [...document.querySelectorAll(".sidebar .sb-nav > [data-id]")].map((b) => b.dataset.id).join(" ") })');
-        // redesign 2026-11 stage 1: no icon rail — the sidebar's top has the five places
-        check('default chrome: no top bar / group bar / tab strip / row of panel icons / icon rail; the sidebar starts with 新对话 · 搜索 · Artifacts · 自动化 · 自定义', chrome.wb === false && !chrome.topbar && !chrome.groupbar && !chrome.strips && !chrome.rail && !chrome.iconRail && chrome.nav === 'new search artifacts automation extensions', JSON.stringify(chrome));
+        // redesign 2026-11 stage 1: no icon rail — the sidebar's top has one shared row for automation and Bots
+        check('default chrome: no top bar / group bar / tab strip / row of panel icons / icon rail; the sidebar starts with 新对话 · 搜索 · Artifacts · 自动化 / Bot · 自定义', chrome.wb === false && !chrome.topbar && !chrome.groupbar && !chrome.strips && !chrome.rail && !chrome.iconRail && chrome.nav === 'new search artifacts automation bots extensions', JSON.stringify(chrome));
         const quota = await js('[...document.querySelectorAll(".quota")].every((q) => q.closest(".sb-foot"))');
         check('the quota ring lives in the sidebar bottom row', quota);
       }
@@ -673,6 +694,26 @@ function driver() {
       }
       check('no dropdown / menu open after clicking the text box', !(await js('!!document.querySelector(".menu.dirmenu, .menu.mm")')));
       await shot('welcome-click');
+      if (E.SMOKE_READONLY !== '1') {
+        const chan = '.welcome .cw-friends button[data-friend=chan]';
+        const crew = await js(`(() => {
+          const base = document.querySelector('${chan}');
+          return base && base.offsetWidth ? [...base.parentElement.children].filter(b => b.offsetWidth).length : 0;
+        })()`);
+        if (crew > 1) {
+          await click(chan);
+          await click(chan);
+          const greeting = await js(`(() => {
+            const moved = [...document.querySelectorAll('.welcome .cw-body[data-hop=tower]')];
+            return { focused: document.activeElement?.matches('.welcome .composer textarea'), text: document.activeElement?.value,
+              reduced: document.documentElement.dataset.reduceMotion === '1' || matchMedia('(prefers-reduced-motion: reduce)').matches,
+              heights: moved.map(el => parseFloat(el.style.getPropertyValue('--tower-y'))) };
+          })()`);
+          check('companions · two taps leave focus and the draft in place', greeting.focused && greeting.text?.includes('输入测试'));
+          check('companions · each visible friend gets a different height, respecting reduced motion',
+            greeting.reduced ? !greeting.heights.length : new Set(greeting.heights).size === crew - 1 && greeting.heights.every(y => y < 0), JSON.stringify(greeting.heights));
+        }
+      }
       if (E.SMOKE_READONLY !== '1') { wc.selectAll(); wc.delete(); await sleep(200); }
 
       // ---- working-directory chip: our own menu, only from the chip
@@ -718,27 +759,34 @@ function driver() {
       await shot('model-menu');
       check('model menu without error boundary', !(await noBoundary('body')), await noBoundary('body'));
       // the other agents as sections of the same flat list (no sub-menu); 智能程度 / 深度编排 are NOT in here any more
-      const mm = await js(`(() => { const m = document.querySelector('.menu.mm'); if (!m) return null; return { levels: [...m.querySelectorAll('[data-level]')].map((b) => b.textContent), ultra: !!m.querySelector('[data-id="ultracode"]'), agents: m.querySelectorAll('[data-sec^="agent:"]').length, nested: m.querySelectorAll('.menu').length, ids: ['add-provider', 'agents', 'manage', 'refresh'].filter((i) => !m.querySelector('[data-id="' + i + '"]')), words: /effort|ultracode|档案|引擎/i.test(m.innerText) }; })()`);
+      const mm = await js(`(() => { const m = document.querySelector('.menu.mm'); if (!m) return null; return { levels: [...m.querySelectorAll('[data-level]')].map((b) => b.textContent), ultra: !!m.querySelector('[data-id="ultracode"]'), agents: m.querySelectorAll('[data-sec^="agent:"]').length, nested: m.querySelectorAll('.menu').length, ids: ['add-provider', 'agents', 'manage', 'refresh'].filter((i) => !m.querySelector('[data-id="' + i + '"]')), words: /effort|ultracode|档案|引擎/i.test(m.innerText.replaceAll('Effort', '')) }; })()`);
       check('model menu: only models — other agents flat, add / manage / refresh; no 智能程度, no 深度编排', mm && !mm.levels.length && !mm.ultra && mm.agents >= 1 && !mm.nested && !mm.ids.length, JSON.stringify(mm));
-      check('model menu shows no implementation words (effort / ultracode / 档案 / 引擎)', mm && !mm.words);
+      check('model menu shows no internal names (ultracode / 档案 / 引擎)', mm && !mm.words);
+      const searchBox = () => js(`(() => { const el = document.querySelector('.menu.mm .mm-search input'); const r = el?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, focused: el === document.activeElement } : null; })()`);
+      const mmBefore = await searchBox();
+      if (mmBefore?.focused) await wc.insertText('no-such-model-3029193');
+      const mmAfter = await waitFor("!!document.querySelector('.menu.mm .mm-empty')", 2000) && await searchBox();
+      check('model search stays under the pointer even with zero matches', mmAfter?.focused && Math.abs(mmBefore.x - mmAfter.x) < 2 && Math.abs(mmBefore.y - mmAfter.y) < 2, JSON.stringify({ mmBefore, mmAfter }));
       await key('Escape');
       await sleep(250);
-      // structure round 2: 想多深 — its own chip, one row per level (name + what it costs), 深度编排 the last row
+      check('Esc from model search returns to the model trigger', await js("document.activeElement.matches('.welcome .mm-anchor > button.chip')"));
+      // 想多深 — a range with discrete labels, a live explanation and the deep orchestration switch last
       await click('.welcome .cb .depth-chip');
-      const em = await waitFor(`!!document.querySelector('.menu.depth-menu')`, 3000) && await js(`(() => { const m = document.querySelector('.menu.depth-menu'); return { levels: [...m.querySelectorAll('[data-id="effort"] [data-level] .cm-l')].map((b) => b.childNodes[0].textContent).join(''), descs: [...m.querySelectorAll('[data-level] .cm-d')].every((d) => d.textContent.length > 3), on: m.querySelector('[data-level][aria-checked="true"]')?.dataset.level, ultra: m.querySelector('[data-id="ultracode"]')?.getAttribute('aria-checked'), last: [...m.querySelectorAll('[data-mi]')].pop()?.dataset.id, words: /effort|ultracode|档案|引擎/i.test(m.innerText) }; })()`);
-      check('effort chip: 快 · 均衡 · 深入 · 更深 · 极限 each with a line, the default lit, 深度编排 the last row and off; no implementation words', em && em.levels === '快均衡深入更深极限' && em.descs && em.on === 'high' && em.ultra === 'false' && em.last === 'ultracode' && !em.words, JSON.stringify(em));
+      const em = await waitFor(`!!document.querySelector('.menu.depth-menu')`, 3000) && await js(`(() => { const m = document.querySelector('.menu.depth-menu'); return { levels: [...m.querySelectorAll('[data-id="effort"] [data-level] .cm-l')].map((b) => b.childNodes[0].textContent).join(''), descs: !!m.querySelector('.depth-hint')?.textContent.trim() && [...m.querySelectorAll('[data-level]')].every((d) => d.title.length > 3), slider: m.querySelector('input[type=range]')?.getAttribute('aria-valuetext'), on: m.querySelector('[data-level][aria-checked="true"]')?.dataset.level, ultra: m.querySelector('[data-id="ultracode"]')?.getAttribute('aria-checked'), last: [...m.querySelectorAll('[data-mi]')].pop()?.dataset.id, words: /effort|ultracode|档案|引擎/i.test(m.innerText.replaceAll('Effort', '')) }; })()`);
+      check('effort chip: Low · Medium · High · XHigh · Max with a slider and live hint, the default lit, the inline 深度编排 control last and off; no implementation words', em && em.levels === 'LowMediumHighXHighMax' && em.descs && em.slider === 'High' && em.on === 'high' && em.ultra === 'false' && em.last === 'ultracode' && !em.words, JSON.stringify(em));
       await shot('effort-menu');
       await click('.menu.depth-menu [data-level="low"]');
-      const chipLow = await waitFor(`!document.querySelector('.menu.depth-menu') && document.querySelector('.welcome .cb .depth-chip')?.getAttribute('aria-label') === '智能程度：快'`, 2000);
-      check('picking 快 closes the menu and the chip says 快', chipLow, await js(`document.querySelector('.welcome .cb .depth-chip')?.getAttribute('aria-label')`));
+      check('an effort pick returns to the draft in this pane', await waitFor("document.activeElement?.matches('.welcome .composer-box textarea')", 1200));
+      const chipLow = await waitFor(`!document.querySelector('.menu.depth-menu') && document.querySelector('.welcome .cb .depth-chip')?.getAttribute('aria-label') === 'Effort：Low'`, 2000);
+      check('picking Low closes the menu and the chip says Low', chipLow, await js(`document.querySelector('.welcome .cb .depth-chip')?.getAttribute('aria-label')`));
       await click('.welcome .cb .depth-chip');
       await click('.menu.depth-menu [data-id="ultracode"]');
-      const chipUltra = await waitFor(`(() => { const c = document.querySelector('.welcome .cb .depth-chip'); return !!c && c.classList.contains('ultra') && c.getAttribute('aria-label') === '智能程度：深度编排'; })()`, 2000);
-      await click('.welcome .cb .depth-chip');
+      const chipUltra = await waitFor(`(() => { const c = document.querySelector('.welcome .cb .depth-chip'); return !!c && c.classList.contains('ultra') && c.getAttribute('aria-label') === 'Effort：深度编排'; })()`, 2000);
+      check('Swarm keeps the scale open and lights the whole track', await waitFor("!!document.querySelector('.depth-menu [data-swarm] .depth-rail')", 1300));
       const ultraMenu = await js(`(() => { const m = document.querySelector('.menu.depth-menu'); return m ? { ultra: m.querySelector('[data-id="ultracode"]')?.getAttribute('aria-checked'), level: m.querySelector('[data-level][aria-checked="true"]')?.dataset.level ?? null } : null; })()`);
       check('深度编排 on: the chip says so (accent), and no level is the chosen one', chipUltra && ultraMenu && ultraMenu.ultra === 'true' && ultraMenu.level === null, JSON.stringify({ chipUltra, ultraMenu }));
       await click('.menu.depth-menu [data-level="high"]');
-      const backHigh = await waitFor(`(() => { const c = document.querySelector('.welcome .cb .depth-chip'); return !!c && !c.classList.contains('ultra') && c.getAttribute('aria-label') === '智能程度：深入'; })()`, 2000);
+      const backHigh = await waitFor(`(() => { const c = document.querySelector('.welcome .cb .depth-chip'); return !!c && !c.classList.contains('ultra') && c.getAttribute('aria-label') === 'Effort：High'; })()`, 2000);
       check('picking a level leaves 深度编排', backHigh, await js(`document.querySelector('.welcome .cb .depth-chip')?.getAttribute('aria-label')`));
       await sleep(200);
       // 子代理: its own chip next to the model's — the model menu locked to one provider, 「跟主模型一样」 on top
@@ -758,7 +806,7 @@ function driver() {
       if (subProv) { await srvReq({ kind: 'providers.remove', id: subProv.id }).catch(() => {}); await js('window.__store.getState().loadProviders()'); }
       await sleep(300);
       await click('.welcome .cb .sub-anchor > button.chip');
-      const sm = await waitFor(`!!document.querySelector('.menu.mm [data-id="subagent-same"]')`, 3000) && await js(`(() => { const m = document.querySelector('.menu.mm'); return { label: m.getAttribute('aria-label'), same: m.querySelector('[data-id="subagent-same"]')?.classList.contains('cur'), def: !!m.querySelector('[data-id="subagent-default"] [role="switch"]'), agents: m.querySelectorAll('[data-sec^="agent:"]').length, heads: m.querySelectorAll('[data-sec="favorites"], [data-sec="recent"]').length, words: /effort|ultracode|档案|引擎/i.test(m.innerText) }; })()`);
+      const sm = await waitFor(`!!document.querySelector('.menu.mm [data-id="subagent-same"]')`, 3000) && await js(`(() => { const m = document.querySelector('.menu.mm'); return { label: m.getAttribute('aria-label'), same: m.querySelector('[data-id="subagent-same"]')?.classList.contains('cur'), def: !!m.querySelector('[data-id="subagent-default"] [role="switch"]'), agents: m.querySelectorAll('[data-sec^="agent:"]').length, heads: m.querySelectorAll('[data-sec="favorites"], [data-sec="recent"]').length, words: /effort|ultracode|档案|引擎/i.test(m.innerText.replaceAll('Effort', '')) }; })()`);
       check('子代理 menu: 「跟主模型一样」 checked, the default switch, no other agents / favourites / recents, no implementation words', sm && sm.label === '子代理用的模型' && sm.same && sm.def && !sm.agents && !sm.heads && !sm.words, JSON.stringify(sm));
       await shot('subagent-menu');
       check('子代理 menu without error boundary', !(await noBoundary('body')), await noBoundary('body'));
@@ -768,9 +816,24 @@ function driver() {
       // ---- redesign phase 3: the composer row, the + menu, the permission menu
       phase = 'composer';
       const oneRow = `(() => { const bar = document.querySelector('.welcome .composer-bar'); if (!bar) return null; const b = bar.getBoundingClientRect(); const kids = [...bar.querySelectorAll('.cb-left > *, .cb-right > *')].filter((e) => e.getBoundingClientRect().width > 0); const inside = kids.every((e) => { const r = e.getBoundingClientRect(); return r.top >= b.top - 1 && r.bottom <= b.bottom + 1 && r.left >= b.left - 8 && r.right <= b.right + 1; }); return { w: Math.round(b.width), h: Math.round(b.height), n: kids.length, inside, overflow: bar.scrollWidth > bar.clientWidth + 1 }; })()`;
-      for (const [w, h] of [[1440, 900], [1024, 800], [760, 860]]) {
-        win.setSize(w, h);
+      // At 760 CSS pixels the phone breakpoint takes effect, even with desktop "inbox" layout.
+      for (const [w, h] of [[1440, 900], [1024, 800], [761, 860], [760, 860]]) {
+        win.setContentSize(w, h);
         await sleep(700);
+        if (w === 760) {
+          const phoneRow = await js(`(() => {
+            const box = document.querySelector('.app.mobile .welcome .composer-box.one-line');
+            const under = document.querySelector('.app.mobile .welcome .composer-under');
+            if (!box || !under) return null;
+            const bounds = box.getBoundingClientRect();
+            const items = ['.plus', 'textarea', '[data-id="send"]'].map(sel => box.querySelector(sel)?.getBoundingClientRect());
+            return { width: innerWidth, chips: !!under.querySelector('.mm-anchor') && !!under.querySelector('.perm-chip') && !!under.querySelector('.dirpick'),
+              aligned: items.every(r => r && r.width > 0 && r.left >= bounds.left && r.right <= bounds.right && Math.abs(r.bottom - items[0].bottom) <= 5),
+              overflow: box.scrollWidth > box.clientWidth + 1 || under.getBoundingClientRect().right > innerWidth };
+          })()`);
+          check('composer at 760: +, text and send share a row, with the phone project/model/permission controls below', phoneRow?.width === w && phoneRow.chips && phoneRow.aligned && !phoneRow.overflow, JSON.stringify(phoneRow));
+          continue;
+        }
         const r = await js(oneRow);
         check(`composer row stays one line at ${w} wide`, r && r.h <= 36 && r.inside && !r.overflow && r.n >= 5, JSON.stringify(r));
       }
@@ -868,9 +931,12 @@ function driver() {
         await js(`document.querySelector('.menu.plus-menu [data-mi]')?.focus()`);
         await key('5');
         const digit = await waitFor(`!!document.querySelector('.welcome .cap-tag[data-cap="chatOnly"]')`, 2000);
-        if (digit) await click('.welcome .cap-tag[data-cap="chatOnly"] button');
+        // The checkbox keeps the menu open over the tag. Close it before trying to remove the tag below it.
         await key('Escape');
-        check('menus: a digit picks that row (5 → 只聊天 in the + menu)', digit, JSON.stringify({ digit }));
+        await waitFor(`!document.querySelector('.menu.plus-menu:not(.leaving)')`, 2000);
+        if (digit) await click('.welcome .cap-tag[data-cap="chatOnly"] button');
+        const digitRemoved = await waitFor(`!document.querySelector('.welcome .cap-tag[data-cap="chatOnly"]')`, 2000);
+        check('menus: a digit picks that row (5 → 只聊天 in the + menu)', digit && digitRemoved, JSON.stringify({ digit, digitRemoved }));
         await click('.welcome .cb .plus');
         await click('.menu.plus-menu [data-id="goal"]');
         check('设定一个目标 puts /goal into the text box', await waitFor('document.querySelector(".welcome .composer textarea").value.startsWith("/goal")', 2000));
@@ -968,10 +1034,57 @@ function driver() {
           await waitFor(`!document.querySelector('.menu.select-popover')`, 3000);
           return opts;
         };
-        const apSel = '.modal.settings .agent-provider [data-provider-select]';
+        const codexRow = '.modal.settings [data-entry="agent.codex"]';
+        const codexShow = codexRow + ' .agent-show';
+        await waitFor(`!!document.querySelector('${codexShow}')`, 8000);
+        check('settings · Agents: provider details start collapsed and inactive', await js(`document.querySelector('${codexShow}')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('${codexRow} .agent-provider')?.offsetHeight`));
+        await click(codexShow);
+        const apSel = codexRow + ' .agent-provider [data-provider-select]';
         await waitFor(`!!document.querySelector(${JSON.stringify(apSel)})`, 8000);
         const apOpts = await optsOf(apSel);
         check('settings · Agents: another agent picks the provider its new conversations use (自己的登录 · providers · 添加供应商…)', apOpts[0] === '自己的登录' && apOpts.some((t) => t.startsWith('Smoke 中转')) && apOpts.at(-1) === '添加供应商…', JSON.stringify(apOpts));
+        // Search links are keyboard navigable without activating embedded switches. The two Google
+        // routes must stay separate, including before the CLI is installed (no login or model call).
+        {
+          const search = '.modal.settings .sp-search input';
+          await js(`document.querySelector('${search}').focus()`);
+          await wc.insertText('Gemini');
+          const focus = (sel) => waitFor(`document.activeElement?.matches('${sel}')`, 2500);
+          const results = await waitFor(`!!document.querySelector('.sp-jump[data-target="agent.agy"]') && !!document.querySelector('.sp-jump[data-target="agent.pi"]')`, 3000);
+          check('settings · Gemini offers official chat and Pi terminal separately', results);
+          if (results) {
+            await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))`);
+            await key('Down');
+            const first = await focus('.sp-jump[data-target="agent.agy"]');
+            await key('Down');
+            const second = await focus('.sp-jump[data-target="agent.pi"]');
+            await key('Escape');
+            check('settings · IME Enter is ignored, ↓ visits the two Google routes, Esc goes back to search', first && second && await focus(search));
+            await wc.insertText('Pi');
+            await waitFor(`document.querySelectorAll('.sp-hits > button').length === 1`, 2000);
+            await key('Enter');
+            check('settings · Pi + Enter opens only its terminal actions', await focus('[data-entry="agent.pi"] .agent-show[aria-expanded="true"]')
+              && await js(`!document.querySelector('[data-entry="agent.pi"] [role=switch], [data-entry="agent.agy"] .agent-provider')
+                && !window.__store.getState().agents.some((a) => a.kind === 'pi')`));
+          }
+        }
+        // A result that is already a live switch: a reveal focuses it, never toggles on Enter.
+        {
+          const sw = '[data-entry="sessions.memorySaver"] [role=switch]';
+          await js("document.querySelector('.modal.settings .sp-search input').focus()");
+          await wc.insertText('节省内存');
+          const found = await waitFor(`!!document.querySelector('.sp-hit ${sw}[aria-checked=false]')`, 3000);
+          await key('Down'); await key('Enter');
+          const focused = await waitFor(`document.activeElement?.matches('${sw}[aria-checked=false]') && !document.querySelector('.sp-hits')`, 3000);
+          check('settings · memory saver stays off on reveal and gets keyboard focus', found && focused);
+          if (focused) {
+            check('settings · holding Enter cannot also enable the revealed switch', await js(`!document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true }))`));
+            await key('Space');
+            const enabled = await waitFor(`document.activeElement?.matches('${sw}[aria-checked=true]') && window.__store.getState().settings['sessions.memorySaver'] === true`, 3000);
+            await key('Space');
+            check('settings · Space switches memory saver on and back off', enabled && await waitFor(`window.__store.getState().settings['sessions.memorySaver'] === false`, 3000));
+          }
+        }
         await srvReq({ kind: 'im.set', id: 'smoke-dd', patch: { kind: 'dingtalk', name: 'Smoke 钉钉', enabled: false } }).catch(() => {});
         await js(`window.__store.getState().openSettings({ section: 'im' })`);
         const imSel = '.modal.settings [data-provider-select]';
@@ -1665,6 +1778,103 @@ function driver() {
         wc.sendInputEvent({ type: 'mouseMove', x: Math.max(5, rx - 300), y: Math.max(5, ry - 200) });
         const unpinned = await waitFor(`!document.querySelector('.ctx-card')`, 1500);
         check('a second click on the context ring closes its card', unpinned);
+        // A collapsed preview must never change what the user copies or runs.
+        {
+          const literal = 'data = """first' + '\n'.repeat(520) + 'last"""';
+          const showCode = (streaming) => js(`(() => {
+            const st = window.__store, id = ${sidJs}, o = st.getState().open[id];
+            if (${streaming}) window.__beforeCode = o.conv;
+            const items = [
+              { kind: 'user', id: 'md-q', text: 'Long code', images: [] },
+              { kind: 'assistant', id: 'md-a', parentToolUseId: null, streaming: ${streaming},
+                blocks: [{ type: 'text', text: ${JSON.stringify('~~~python\n' + literal + (streaming ? '' : '\n~~~'))} }] }
+            ];
+            st.setState({ open: { ...st.getState().open, [id]: { ...o, conv: { ...o.conv, items }, version: o.version + 1 } } });
+          })()`);
+          const code = '.pane.focused .msg.assistant .code';
+          try {
+            await showCode(true);
+            const incomplete = await waitFor(`!!document.querySelector('${code} .code-meta')?.textContent?.includes('521 行') && !document.querySelector('${code} button[aria-label="运行"]')`, 3000);
+            await showCode(false);
+            const ready = await waitFor(`!!document.querySelector('${code} button[aria-label="运行"]')`, 3000);
+            const copy = await js(`(async () => {
+              const block = document.querySelector('${code}'), clip = navigator.clipboard;
+              if (!block || !clip) return null;
+              const before = Object.getOwnPropertyDescriptor(clip, 'writeText');
+              let copied;
+              try {
+                Object.defineProperty(clip, 'writeText', { configurable: true, value: async (s) => { copied = s; } });
+                block.querySelector('button[aria-label="复制"]')?.click();
+                const shown = block.querySelector('pre')?.textContent ?? '';
+                return { exact: copied === ${JSON.stringify(literal)}, lines: shown.split('\\n').length, tail: shown.includes('last') };
+              } finally {
+                if (before) Object.defineProperty(clip, 'writeText', before); else delete clip.writeText;
+              }
+            })()`);
+            check('a 521-line block previews 400, copies 521 verbatim and only offers Run when settled', incomplete && ready && copy?.exact && copy.lines === 400 && !copy.tail, JSON.stringify({ incomplete, ready, copy }));
+          } finally {
+            await js(`(() => {
+              const st = window.__store, id = ${sidJs}, o = st.getState().open[id];
+              if (window.__beforeCode) st.setState({ open: { ...st.getState().open, [id]: { ...o, conv: window.__beforeCode, version: o.version + 1 } } });
+              delete window.__beforeCode;
+            })()`);
+          }
+        }
+        // Long history: same-sized prompts on opposite ends, the user's numbers anchored in this tile.
+        {
+          const setTurns = (on) => js(`(() => {
+            const st = window.__store, id = ${sidJs}, o = st.getState().open[id];
+            if (${on}) window.__beforeJump = o.conv;
+            const items = Array.from({ length: 95 }, (_, i) => [
+              { kind: 'user', id: 'qi-' + i, text: i === 2 || i === 87 ? '内存基线' : '第 ' + (i + 1) + ' 个任务', images: [] },
+              { kind: 'result', id: 'qr-' + i, durationMs: 1200, apiMs: 1000, numTurns: 1, isError: false, cost: 0,
+                usage: { input_tokens: 8000, output_tokens: 50, cache_read_input_tokens: 1500 } }
+            ]).flat();
+            const conv = ${on} ? { ...o.conv, items } : window.__beforeJump;
+            st.setState({ open: { ...st.getState().open, [id]: { ...o, conv, version: o.version + 1 } } });
+            if (!${on}) delete window.__beforeJump;
+          })()`);
+          try {
+            await setTurns(true);
+            const index = '.pane.focused .sh-questions button';
+            const stats = '.pane.focused .composer .conv-stats';
+            await waitFor(`!!document.querySelector('${index}') && !!document.querySelector('${stats}')`, 2500);
+            await click(stats);
+            const up = await waitFor(`!!document.querySelector('.ctx-card[role=dialog]') && document.querySelector('${stats}')?.getAttribute('aria-expanded') === 'true'`, 2000);
+            await click(stats);
+            const away = await waitFor(`!document.querySelector('.ctx-card') && document.querySelector('${stats}')?.getAttribute('aria-expanded') === 'false'`, 1700);
+            check('statistics line opens the usage card and a second click closes it', up && away, JSON.stringify({ up, away }));
+            await click(index);
+            const input = await waitFor(`document.activeElement.matches('.question-index input')`, 2000);
+            if (input) {
+              await key('Up');
+              await key('Space');
+              const more = await waitFor(`document.querySelectorAll('.question-index .qi-row').length === 95 && document.activeElement.querySelector('.qi-no')?.textContent === '35'`, 2000);
+              check('question index: loading the next page keeps focus on the first new row', more);
+              await key('Home');
+            }
+            if (input) wc.insertText('内存基线');
+            const filtered = await waitFor(`[...document.querySelectorAll('.question-index .qi-no')].map(e=>e.textContent).join(',') === '88,3'`, 2000);
+            if (filtered) {
+              await key('Down');
+              await key('Down');
+              // A native button activates on keypress. sendInputEvent needs the matching character event.
+              wc.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+              wc.sendInputEvent({ type: 'char', keyCode: '\r' });
+              wc.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+            }
+            const jumped = await waitFor(`(() => {
+              const row = document.querySelector('.pane.focused .chat .user[data-item-id="qi-2"]');
+              const scroll = row?.closest('.chat');
+              if (!row || document.activeElement !== row || !scroll || document.querySelector('.question-index')) return false;
+              const y = row.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+              return y >= 0 && y < 40;
+            })()`, 2500);
+            check('question index: filter 95 turns and use the keyboard to jump to the earlier of two matches', input && filtered && jumped, JSON.stringify({ input, filtered, jumped }));
+            if (!jumped) await key('Escape');
+          } finally { await setTurns(false); }
+          await sleep(300);
+        }
         await setCu({ percentage: 97, totalTokens: 194_000, maxTokens: 200_000 });
         const full = await waitFor('!!document.querySelector(".pane .status-strip .ctx-full")', 2000);
         const fullText = await js(`document.querySelector('.pane .status-strip .ctx-full')?.textContent ?? null`);
@@ -1844,10 +2054,56 @@ function driver() {
           const hubReady = await waitFor(`(() => { const p = document.querySelector('.over-page.hub-page'); return !!p && !p.hidden && !document.querySelector('.modal.settings') && document.querySelectorAll('.hub-page .over-tabs [data-id]').length >= 8; })()`, 20000);
           const hub = hubReady ? await js(`(() => ({ pages: [...document.querySelectorAll('.hub-page .over-tabs [data-id]')].map((x) => x.dataset.id).join(','), extGone: !!document.querySelector('.ext-page')?.hidden, adv: document.body.innerText.includes('高级设置') }))()`) : null;
           check('设置 › 模型 › 打开看板: the hub over the main area with eight tabs (概览 · 上游 · 路由 · 用量 · 隐私 · 插件 · 接入 · 设置), the settings closed, no 高级设置', hub && hub.pages === 'overview,sources,routing,usage,privacy,plugins,agents,settings' && hub.extGone && !hub.adv, JSON.stringify(hub));
+          // The dashboard retains the last tab. A new account and an empty
+          // fixture expose the same picker via the primary add button.
+          await click('.hub-page .over-tabs [data-id=overview]');
+          const addButton = '.hub-page .hub-pane:not([hidden]) [data-id=available-sources]';
+          if (await waitFor(`!!document.querySelector('${addButton}')?.getClientRects().length`, 6000)) {
+            await click(addButton);
+            const pick = await waitFor(`document.activeElement?.matches('.gw-add-search input') && !!document.querySelector('.gw-catalog-row[data-id=pi-ultra]')`, 5000);
+            check('可添加的来源 opens a searchable picker, ready for Pi', pick);
+            if (pick) {
+              const searchTop = () => js("document.querySelector('.gw-add-search').getBoundingClientRect().top");
+              await sleep(360);
+              const y = await searchTop();
+              await wc.insertText('Pi');
+              const one = await waitFor("document.querySelectorAll('.gw-catalog-row').length === 1 && !!document.querySelector('.gw-catalog-row[data-id=pi-ultra]')", 3000);
+              check('Pi lookup excludes unrelated API hits and keeps search in place', one && Math.abs(y - await searchTop()) < 1);
+              const was = win.getContentSize();
+              for (const [w, h] of [[320, 567], [390, 421]]) {
+                win.setContentSize(w, h);
+                const fits = await waitFor(`(() => {
+                  const box = document.querySelector('.gw-add'), search = box.querySelector('.gw-add-search'), row = box.querySelector('.gw-catalog-row');
+                  const b = row.getBoundingClientRect(), hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+                  return innerWidth === ${w} && innerHeight === ${h} && box.scrollHeight <= box.clientHeight + 1 &&
+                    box.scrollWidth <= box.clientWidth + 1 && b.top >= search.getBoundingClientRect().bottom && b.bottom <= innerHeight && row.contains(hit);
+                })()`, 3500);
+                check(`short phone ${w}×${h} · search and Pi subscription are both visible and usable`, fits);
+              }
+              win.setContentSize(...was);
+              await waitFor(`innerWidth === ${was[0]}`, 3000);
+              await key('Down');
+              check('keyboard reaches the Pi sign-in row', await js("document.activeElement?.matches('.gw-catalog-row[data-id=pi-ultra]')"));
+              await key('Escape');
+              check('Esc clears the source search and returns to the search box', await js("document.activeElement?.matches('.gw-add-search input') && !document.activeElement.value"));
+            }
+            await key('Escape');
+            await waitFor("!document.querySelector('.gw-add')", 2500);
+          } else check('可添加的来源 is reachable from the overview', false);
           await click('.hub-page .over-tabs [data-id="sources"]');
           await waitFor(`document.querySelectorAll('.hub-filters [data-id]').length >= 6`, 10000);
           const filters = await js(`(() => ({ ids: [...document.querySelectorAll('.hub-filters [data-id]')].map((x) => x.dataset.id).join(','), cards: document.querySelectorAll('.hub-pgrid .hub-provider').length }))()`);
           check('上游 has the six source filters and one card per source/preset', filters.ids === 'all,subscription,api,local,custom,remote' && filters.cards > 0, JSON.stringify(filters));
+          await click('.hub-page .hub-search input');
+          await wc.insertText('pi');
+          const piResult = await waitFor("document.querySelector('.hub-pi-link') && !document.querySelector('.hub-pgrid .hub-provider')", 4000);
+          check('上游 · Pi is a sign-in shortcut outside the routable cards', piResult);
+          if (piResult) {
+            await key('Enter');
+            check('Pi opens its settings row with keyboard focus', await waitFor(`document.activeElement?.matches('[data-entry="agent.pi"] .agent-show')`, 4000));
+            await key('Escape');
+            await waitFor("!document.querySelector('.modal.settings')", 3000);
+          }
           await click('.hub-page .over-tabs [data-id="settings"]');
           const share = await waitFor(`(() => { const p = document.querySelector('.hub-settings'); return !!p && p.innerText.includes('本机地址') && p.innerText.includes('网关密钥'); })()`, 10000);
           const afterSettings = await js(`({ settings: !!document.querySelector('.hub-settings'), page: !!document.querySelector('.hub-page:not([hidden])'), drawer: !!document.querySelector('.gw-drawer-wrap[data-drawer="share"]:not([hidden])') })`);
@@ -2028,7 +2284,7 @@ function driver() {
           await shot('phone-drawer');
           // (redesign 2026-11 stage 1: a search box, then four rows — no 搜索 row, and 派活 is in 新对话)
           const drawerParts = await js(`({ search: !!document.querySelector('.sidebar .sb-search[data-id="search"]'), nav: [...document.querySelectorAll('.sidebar .sb-nav > [data-id]')].map((e) => e.dataset.id).join(' '), account: !!document.querySelector('.sidebar .sb-account [data-id="account"]') })`);
-          check('phone: the drawer is the same sidebar — a search box, then 新对话 · Artifacts · 自动化 · 自定义, the account row', drawerParts.search && drawerParts.nav === 'new artifacts automation extensions' && drawerParts.account, JSON.stringify(drawerParts));
+          check('phone: the drawer is the same sidebar — a search box, then 新对话 · Artifacts · 自动化 / Bot · 自定义, the account row', drawerParts.search && drawerParts.nav === 'new artifacts automation bots extensions' && drawerParts.account, JSON.stringify(drawerParts));
           // redesign 2026-11 stage 3 (图 7 on a phone): the drawer's rows end in their status only — no time, no ··· — and
           // 显示 is the list's one ≡: the same six-row menu as a sheet, a submenu pushed inside it with 返回 at its top left.
           // A long press on a row opens its menu (选择 there; no 新标签 / 右侧 — a phone shows one conversation). No
@@ -2421,6 +2677,26 @@ function driver() {
                 const mmR = await audit(`${tag} · model sheet`, '.as-sheet');
                 if (mmR.tiny) faults.push(`${tag} · model sheet: text under 12px: ${mmR.tinySamples.join(' | ')}`);
                 if (w === 390) { await shot(`phone-check-${theme}-model`); await kbdSeen(`${tag} · model sheet`); }
+                if (w === 390 && theme === 'dark') {
+                  const input = '.as-sheet .menu.mm .mm-search input';
+                  await js(`document.querySelector('${input}').focus()`);
+                  await wc.insertText('opus');
+                  for (const [nw, nh] of [[320, 567], [390, 421]]) {
+                    win.setContentSize(nw, nh);
+                    const readable = await waitFor(`(() => {
+                      const menu = document.querySelector('.as-sheet .menu.mm');
+                      const list = menu?.querySelector('.mm-list');
+                      const row = list?.querySelector('.mm-row');
+                      if (innerWidth !== ${nw} || innerHeight !== ${nh} || !row || list.clientHeight < 110) return false;
+                      const r = row.getBoundingClientRect();
+                      const mid = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                      return /opus/i.test(row.textContent) && row.contains(mid) && menu.scrollWidth <= menu.clientWidth + 1;
+                    })()`, 3000);
+                    check(`short phone ${nw}×${nh} · model search has a visible, hittable result`, readable);
+                  }
+                  win.setContentSize(w, h);
+                  await waitFor(`innerWidth === ${w} && innerHeight === ${h}`, 3000);
+                }
                 await putAway();
                 // the bottom panel: 改动 (its commit button at the foot) and 任务; the picker names the panel in full
                 for (const panel of ['files', 'tasks']) {
@@ -2467,7 +2743,7 @@ function driver() {
                 // the drawer: a search box and four rows on top
                 await drawerIn();
                 const top = await js(`({ search: !!document.querySelector('.sidebar .sb-search'), nav: [...document.querySelectorAll('.sidebar .sb-nav > [data-id]')].map((b) => b.dataset.id).join(' ') })`);
-                if (!top.search || top.nav !== 'new artifacts automation extensions') faults.push(`${tag} · drawer top: ${JSON.stringify(top)}`);
+                if (!top.search || top.nav !== 'new artifacts automation bots extensions') faults.push(`${tag} · drawer top: ${JSON.stringify(top)}`);
                 await audit(`${tag} · drawer`, '.app.mobile .sidebar');
                 if (w === 390) await shot(`phone-check-${theme}-drawer`);
                 // the account sheet
@@ -3129,12 +3405,12 @@ function driver() {
             for (const p of Object.keys(got)) for (const id of got[p]) if ((PLACES[p] || []).includes(id)) (seen[p] = seen[p] || new Set()).add(id);
           };
           const sb = await js(`({ chipRows: !!document.querySelector('.sidebar .sb-sources, .sidebar .src-chip, .sidebar .lib-banner'), top: [...document.querySelectorAll('.sidebar .sb-top [data-id]')].map((e) => e.dataset.id), nav: [...document.querySelectorAll('.sidebar .sb-nav > [data-id]')].map((e) => e.dataset.id), rail: !!document.querySelector('.rail'), head: [...document.querySelectorAll('.sidebar [data-id="projects"] > .sb-sec-h [data-id]')].map((e) => e.dataset.id), groupView: !!document.querySelector('.sidebar .sb-group-head .acts [data-id="group-view"]'), account: [...document.querySelectorAll('.sidebar .sb-account [data-id]')].map((e) => e.dataset.id), row: (() => { const r = document.querySelector('.sidebar .sb-list [data-sid=' + ${JSON.stringify(SID)} + ']'); return !!r && r.querySelectorAll('[data-id="status"]').length <= 1 && !r.querySelector('.st.time, [data-kind="time"]') && r.title.includes('更新于'); })() })`);
-          // redesign 2026-11 stage 1: no icon rail; the sidebar's top row is the brand (☰ menu) · 收起 · ← →, then the five
+          // redesign 2026-11 stage 1: no icon rail; the sidebar's top row is the brand (☰ menu) · 收起 · ← →, then the six
           // places; at its foot the account row (avatar in its quota ring · name · ⚙)
           // (stage 3, 图 7: 显示 on the project / folder headers once there is one; on the 项目 row where none carries it;
           // a row ends in its status — nothing when there is none to tell, never the time: that is in its tooltip)
-          check('sidebar: no chip rows, no icon rail; ☰ · 收起 · ← →, then 新对话 · 搜索 · Artifacts · 自动化 · 自定义; 显示 (on the 项目 row or the group headers) + 打开文件夹 on 项目; the account row (connection · account · ⚙) at its foot; a row ends in at most one status, never the time (its tooltip has it)',
-            !sb.chipRows && !sb.rail && has(sb.top, ['app-menu', 'collapse', 'back', 'forward']) && sb.nav.join(' ') === 'new search artifacts automation extensions' && has(sb.head, ['add-project']) && (sb.head.includes('view') || sb.groupView) && has(sb.account, ['account', 'connection', 'settings']) && sb.row, JSON.stringify(sb));
+          check('sidebar: no chip rows, no icon rail; ☰ · 收起 · ← →, then 新对话 · 搜索 · Artifacts · 自动化 / Bot · 自定义; 显示 (on the 项目 row or the group headers) + 打开文件夹 on 项目; the account row (connection · account · ⚙) at its foot; a row ends in at most one status, never the time (its tooltip has it)',
+            !sb.chipRows && !sb.rail && has(sb.top, ['app-menu', 'collapse', 'back', 'forward']) && sb.nav.join(' ') === 'new search artifacts automation bots extensions' && has(sb.head, ['add-project']) && (sb.head.includes('view') || sb.groupView) && has(sb.account, ['account', 'connection', 'settings']) && sb.row, JSON.stringify(sb));
           // final review I3: 收起侧栏 shows with the pointer over the sidebar or the key focus on it, not at rest
           // (and the 项目 header's 显示 (when it has one) and +, the same way)
           const collapseOp = () => js(`['.sb-sec-h [data-id="view"]', '.sb-sec-h [data-id="add-project"]'].map((s) => document.querySelector('.sidebar ' + s)).filter(Boolean).map((e) => getComputedStyle(e).opacity).join(',')`);
@@ -4222,7 +4498,9 @@ function driver() {
         await click('.bg-page .bg-views [data-view="history"]');
         const listed = await waitFor(`!!document.querySelector('.bg-page .hx-body:not([hidden]) .hx-row[data-kind="workflow"].on') && document.querySelectorAll('.bg-page .hx-detail .bg-graph .ng-card').length >= 6`, 10000);
         const hx = await js(`(() => { const p = document.querySelector('.bg-page'); const row = p.querySelector('.hx-row[data-kind="workflow"]'); const body = p.querySelector('.hx-body').getBoundingClientRect(); const tabs = p.querySelector('.fam-tabs').getBoundingClientRect(); return { live: p.querySelector('.over-body.bg-body')?.hidden, side: !!p.querySelector('.over-side'), seg: !!p.querySelector('.bg-runview'), edge: Math.round(body.left - tabs.left), day: p.querySelector('.hx-day')?.textContent, title: row?.querySelector('b')?.textContent, chip: row?.querySelector('.hx-st')?.textContent, head: p.querySelector('.hx-detail .hx-dh b')?.textContent, stats: p.querySelector('.hx-detail .hx-stats')?.textContent ?? '', cards: p.querySelectorAll('.hx-detail .bg-graph .ng-card').length, failed: p.querySelectorAll('.hx-detail .bg-graph .ng-card[data-state="failed"]').length }; })()`);
-        check('跑过的: the whole width (no column of what runs beside it, no 列表 / 网吧), the list by day (今天), the run with its title and 1 个失败, opened beside it (how long, its agents, the failed one in its graph)', listed && hx.live === true && !hx.side && !hx.seg && Math.abs(hx.edge) <= 32 && hx.day === '今天' && hx.title === 'smoke-run' && hx.chip === '1 个失败' && hx.head === 'smoke-run' && /2:30/.test(hx.stats) && /3 个子代理/.test(hx.stats) && hx.failed >= 1, JSON.stringify(hx));
+        // The synthetic run starts 9 min before seeding. Its day can roll over before this phase.
+        const workflowDay = new Date(Number(E.SMOKE_WORKFLOW_STARTED)).toDateString() === new Date().toDateString() ? '今天' : '昨天';
+        check('跑过的: the whole width (no column of what runs beside it, no 列表 / 网吧), the list by local start day, the run with its title and 1 个失败, opened beside it (how long, its agents, the failed one in its graph)', listed && hx.live === true && !hx.side && !hx.seg && Math.abs(hx.edge) <= 32 && hx.day === workflowDay && hx.title === 'smoke-run' && hx.chip === '1 个失败' && hx.head === 'smoke-run' && /2:30/.test(hx.stats) && /3 个子代理/.test(hx.stats) && hx.failed >= 1, JSON.stringify(hx));
         await click('.bg-page .hx-detail .hx-play');
         await js(`window.__cwBackground.replay.pause()`);
         const moment = async (ms) => { await js(`window.__cwBackground.replay.seek(${ms})`); await sleep(400); return js(`(() => { const n = (s) => document.querySelectorAll('.bg-page .hx-detail .bg-graph .ng-card[data-state="' + s + '"]').length; return { time: document.querySelector('.bg-page .hx-detail .hx-time')?.textContent, queued: n('queued'), running: n('running'), done: n('done'), failed: n('failed') }; })()`); };
@@ -4461,13 +4739,18 @@ function driver() {
         await js(`window.__store.getState().dispatchLayout({ t: 'dock.set', patch: { open: false } })`);
         await js(`window.__store.getState().loadHistory(${tsid})`);
         const folded = await waitFor(`!!document.querySelector('.pane.focused .chat-inner[data-session-id=${tsid}] .turn.folded .turn-sum')`, 10_000);
-        const turn = await js(`(() => { const t = document.querySelector('.pane.focused .turn.folded'); if (!t) return null; const body = t.querySelector('.turn-body'); return { sum: t.querySelector('.turn-sum').textContent, expanded: t.querySelector('.turn-sum').getAttribute('aria-expanded'), hidden: body.hidden, answer: t.querySelector('.turn-answer .md')?.textContent ?? null, card: t.querySelector('.fcard .fcard-h .t')?.textContent ?? null, rows: [...t.querySelectorAll('.fcard .fcard-f[data-path]')].map((r) => r.querySelector('.p').textContent), steps: body.querySelectorAll('.tl').length }; })()`);
-        check('a finished turn folds to 「已处理 45 秒 · 读了 1 个文件 · 改了 1 个 · 运行 1 条命令」; the answer and 「改动了 1 个文件」 stay out', folded && turn && turn.sum === '已处理 45 秒 · 读了 1 个文件 · 改了 1 个 · 运行 1 条命令' && turn.expanded === 'false' && turn.hidden && /readme is tidy/.test(turn.answer ?? '') && turn.card === '改动了 1 个文件' && turn.rows.join() === 'README.md' && turn.steps >= 3, JSON.stringify(turn));
+        const turn = await js(`(() => { const t = document.querySelector('.pane.focused .turn.folded'); if (!t) return null; const body = t.querySelector('.turn-body'); return { sum: t.querySelector('.turn-sum').textContent, expanded: t.querySelector('.turn-sum').getAttribute('aria-expanded'), hidden: body.hidden, answer: t.querySelector('.turn-answer .md')?.textContent ?? null, card: t.querySelector('.fcard .fcard-h .t')?.textContent ?? null, rows: [...t.querySelectorAll('.fcard .fcard-f[data-path]')].map((r) => r.querySelector('.p').textContent), batch: body.querySelector('.activity-toggle')?.getAttribute('aria-expanded'), steps: body.querySelectorAll('[data-step]').length }; })()`);
+        check('a finished turn folds to 「已处理 45 秒 · 读了 1 个文件 · 改了 1 个 · 运行 1 条命令」; the answer and 「改动了 1 个文件」 stay out', folded && turn && turn.sum === '已处理 45 秒 · 读了 1 个文件 · 改了 1 个 · 运行 1 条命令' && turn.expanded === 'false' && turn.hidden && /readme is tidy/.test(turn.answer ?? '') && turn.card === '改动了 1 个文件' && turn.rows.join() === 'README.md' && turn.batch === 'false' && turn.steps === 0, JSON.stringify(turn));
         await shot('chat-folded');
         await click('.pane.focused .turn-sum');
         const opened = await js(`(() => { const t = document.querySelector('.pane.focused .turn.folded'); const body = t.querySelector('.turn-body'); return { expanded: t.querySelector('.turn-sum').getAttribute('aria-expanded'), hidden: body.hidden, visible: body.getBoundingClientRect().height > 40, thinking: body.querySelector('.trail.thinking .tl-head .lbl')?.textContent ?? null, diffs: body.querySelectorAll('.diff').length }; })()`);
         check('clicking the line opens the same timeline; the thinking says 「思考了 12 秒」 folded; no diff open by default', opened.expanded === 'true' && !opened.hidden && opened.visible && opened.thinking === '思考了 12 秒' && opened.diffs === 0, JSON.stringify(opened));
         await shot('chat-expanded');
+        const batch = '.pane.focused .turn.folded .turn-body .activity';
+        await click(batch + ' .activity-toggle');
+        const ids = await js(`[...document.querySelectorAll('${batch} [data-step]')].map(n => n.dataset.step)`);
+        check('the compact tool summary expands to the original read, edit and command, in order',
+          ids.join() === 'toolu_t_read,toolu_t_edit,toolu_t_bash', JSON.stringify(ids));
         // 在对话里直接展开改动 (ui.inlineDiffs): the edit step starts open
         await js('window.__store.getState().setSetting("ui.inlineDiffs", true)');
         const inline = await waitFor(`document.querySelectorAll('.pane.focused .turn.folded .turn-body .tl.open .diff').length === 1`, 3000);
@@ -4652,7 +4935,7 @@ function driver() {
         const docked = await askTool('smoke: please use a tool');
         await sleep(450); // the card's entrance (it rises into place): measure where it rests
         const dock = await js(`(() => { const c = document.querySelector('.pane.focused .composer'); const d = c.querySelector('.pdock'); if (!d) return null; return { title: d.querySelector('.pd-title')?.textContent, runCard: !!c.querySelector('.run-card'), inStream: !!document.querySelector('.pane.focused .chat .pdock, .pane.focused .chat .perm'), aboveBox: d.getBoundingClientRect().bottom <= c.querySelector('.composer-box').getBoundingClientRect().top + 1, allow: d.querySelector('[data-act="allow"]')?.textContent, always: !!d.querySelector('[data-act="always"]'), hint: d.querySelector('.pd-hint')?.textContent, placeholder: c.querySelector('textarea').placeholder, waitingStep: document.querySelector('.pane.focused .tl.waiting .tool-head .st.wait')?.textContent ?? null }; })()`);
-        check('a permission request docks above the composer (not in the conversation), replacing the run card; the step says 等你确认', docked && dock && /想读取/.test(dock.title) && !dock.runCard && !dock.inStream && dock.aboveBox && /允许一次/.test(dock.allow) && !dock.always && /也可以直接在下面输入/.test(dock.hint) && /允许一次/.test(dock.placeholder) && dock.waitingStep === '等你确认', JSON.stringify(dock));
+        check('a permission request docks above the composer (not in the conversation), replacing the run card; the step says 等你确认', docked && dock && /想读取/.test(dock.title) && !dock.runCard && !dock.inStream && dock.aboveBox && /允许一次/.test(dock.allow) && !dock.always && /保留草稿/.test(dock.hint) && /排队/.test(dock.placeholder) && dock.waitingStep === '等你确认', JSON.stringify(dock));
         // its status line (aria-live, not shown) reads out the title and what an empty Enter does (review M-6)
         await waitFor(`/空着按 Enter 允许一次/.test(document.querySelector('.pane.focused .composer .pdock .pd-live')?.textContent ?? '')`, 2000);
         const live = await js(`(() => { const l = document.querySelector('.pane.focused .composer .pdock .pd-live'); if (!l) return null; const r = l.getBoundingClientRect(); return { text: l.textContent, live: l.getAttribute('aria-live'), role: l.getAttribute('role'), w: r.width, h: r.height }; })()`);
@@ -4678,8 +4961,40 @@ function driver() {
         const attn2 = await js(attnCount);
         check('the sidebar 需要你 row for the request goes with the card', attn1 >= 1 && attn2 === attn1 - 1, JSON.stringify({ attn1, attn2 }));
         check('the turn folds once it is done', await waitFor(`[...document.querySelectorAll('.pane.focused .turn.folded .turn-sum')].some((s) => /^已处理/.test(s.textContent))`, 10_000));
+        // ACP takes an option id only. A typed message is queued, never dropped into a reason field
+        // the agent cannot receive. A denial by click must keep words still in the box.
+        await askTool('smoke: tool with an independent draft');
+        const taPerm = '.pane.focused .composer textarea';
+        await click(taPerm);
+        wc.insertText('smoke: keep this draft');
+        await sleep(250);
+        await click('.pane.focused .composer .pdock [data-act="deny"]');
+        await waitFor(`window.__store.getState().open[${pj}]?.state === 'idle'`, 15_000);
+        const keptReply = await lastSent();
+        check('ACP: deny selects a choice and keeps the draft', /"behavior":"deny"/.test(keptReply) && !/keep this draft/.test(keptReply)
+          && await js(`document.querySelector('${taPerm}').value === "smoke: keep this draft"`));
+        await js(`document.querySelector('${taPerm}').select(); document.execCommand('delete')`);
+        await askTool('smoke: tool while typing');
+        await click(taPerm);
+        wc.insertText('smoke: another message');
+        await sleep(250);
+        await key('Return');
+        check('ACP: Enter queues text without answering pending permission', await waitFor(`window.__store.getState().open[${pj}]?.queue.some(q=>q.text === 'smoke: another message')
+          && !!document.querySelector('.pane.focused .pdock [data-act="deny"]') && !document.querySelector('.pane.focused .pdock [data-act="deny-queued"]')`, 3000));
+        await click('.pane.focused .composer .pdock [data-act="deny"]');
+        check('ACP: queued message sent after the turn', await waitFor(`window.__store.getState().open[${pj}]?.state === 'idle'
+          && /Echo: smoke: another message/.test(document.querySelector('.pane.focused .chat-inner').textContent)`, 15_000));
+        // Stage a reason-capable card like Claude's on a real request. Keep the WS reply checks below.
+        const askWithReason = async (text) => {
+          if (!await askTool(text)) throw new Error('no tool card');
+          await js(`(() => { const st = window.__store; const o = st.getState().open[${pj}];
+            st.setState({ open: { ...st.getState().open, [${pj}]: { ...o, version: o.version + 1, pending: o.pending.map(({ acp, ...p }) => p) } } });
+          })()`);
+          check('reason-capable card: explains how to deny with text and allow once', await waitFor(`/也可以直接在下面输入/.test(document.querySelector('.pane.focused .pd-hint')?.textContent)
+            && /允许一次/.test(document.querySelector('${taPerm}')?.placeholder)`, 3000));
+        };
         // 2. words in the box + Enter = deny with those words (the old card's 拒绝理由 field)
-        await askTool('smoke: please use a tool again');
+        await askWithReason('smoke: please use a tool again');
         await click('.pane.focused .composer textarea');
         wc.insertText('smoke: use another way');
         await sleep(200);
@@ -4690,7 +5005,7 @@ function driver() {
         const boxAfter = await js(`document.querySelector('.pane.focused .composer textarea').value`);
         check('words in the box + Enter = deny with them as the reason; the box is cleared; the send slot says 拒绝并发送', denied && /"behavior":"deny"/.test(denySent) && /"message":"smoke: use another way"/.test(denySent) && boxAfter === '' && /拒绝并发送/.test(denyLabel ?? ''), JSON.stringify({ denySent, boxAfter, denyLabel }));
         // 3. the card's 拒绝 with words in the box sends them too
-        await askTool('smoke: a tool once more');
+        await askWithReason('smoke: a tool once more');
         await click('.pane.focused .composer textarea');
         wc.insertText('smoke: not now');
         await sleep(200);
@@ -5272,7 +5587,7 @@ window.desktop = {
   saveScreenshot: async () => null, pickHtmlFile: async () => null, importCookies: async () => false, clearBrowsingData: async () => true,
 };`);
         const bw = new BrowserWindow({ width: 1320, height: 860, show: false, webPreferences: { webviewTag: true, preload, contextIsolation: false, sandbox: false, backgroundThrottling: false } });
-        bw.showInactive();
+        require('./lib/test-window.cjs').present(bw, show);
         const bwc = bw.webContents;
         // as the desktop shell does: a page of the browser gets no preload, opens no window, and its profile is guarded
         bwc.on('will-attach-webview', (_e, prefs, params) => { delete prefs.preload; prefs.nodeIntegration = false; prefs.contextIsolation = true; guardSession(session.fromPartition(params.partition || ''), guard); });
@@ -5470,9 +5785,9 @@ try { const w = new Worker('app.js'); w.onerror = () => { window.__worker = 'ERR
         }
       }
 
-      // ---- stage E: the 文件 panel's empty state, 选机器 → 添加 SSH 机器…, 录屏's picker (no recording), the PR bar with
+      // ---- stage E: the 文件 panel's empty state, 选机器 → 添加 SSH 机器…, 截屏与录屏, the PR bar with
       // comments against the fake GitHub (scripts/fake-forge.cjs). A window of its own with a desktop-bridge stand-in
-      // (captureSources from the real desktopCapturer); nothing is sent to a model, nothing recorded.
+      // (synthetic sources + canvas stream). No real screen, microphone or model access.
       if (E.SMOKE_READONLY !== '1' && E.SMOKE_FAKE_FORGE) {
         phase = 'stage-e';
         const { ipcMain } = require('electron');
@@ -5503,9 +5818,23 @@ window.desktop = {
   notify() {}, setBadge() {}, setTitleBarColors() {}, getLoginItem: async () => false, setLoginItem: async () => {},
   onCommand: () => () => {}, onFocusSession: () => () => {},
   captureSources: () => ipcRenderer.invoke('smoke:captureSources'), chooseCapture: async () => false,
+};
+// The redesigned picker is hidden on a single-machine setup. Give this test window one offline
+// peer so the SSH entry is reachable on a Mac too. Do not add a real peer to the server.
+const sendReal = WebSocket.prototype.send;
+WebSocket.prototype.send = function(data) {
+  if (typeof data === 'string' && data.includes('peers.list')) {
+    const req = JSON.parse(data).request;
+    if (req?.req?.kind === 'peers.list') {
+      const reply = { id: req.id, ok: true, data: [{ id:'test', name:'Local test', state:'offline', enabled:true }] };
+      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message',{ data:JSON.stringify({ type:'reply',reply }) })));
+      return;
+    }
+  }
+  return sendReal.call(this,data);
 };`);
         const ew = new BrowserWindow({ width: 1320, height: 860, show: false, webPreferences: { preload: epre, contextIsolation: false, sandbox: false, backgroundThrottling: false } });
-        ew.showInactive();
+        require('./lib/test-window.cjs').present(ew, show);
         const ewc = ew.webContents;
         ewc.on('console-message', (a, b, c) => {
           const level = typeof a === 'object' && a && 'level' in a ? a.level : b;
@@ -5526,10 +5855,39 @@ window.desktop = {
 
           // 1. 文件: a conversation where Claude read and changed nothing → 本对话的文件's sentence and its two buttons
           await ejs(`window.__store.getState().loadHistory(${JSON.stringify(E.SMOKE_REVIEW_SID)})`);
-          await ewait(`!!document.querySelector('.sess-head .sh-more > button')`, 15_000);
-          await eclick('.sess-head .sh-more > button');
-          await ewait('!!document.querySelector(".menu.sess-menu [data-view=\\"files\\"]")', 3000);
-          await eclick('.menu.sess-menu [data-view="files"]');
+          // On desktop the header itself opens the file tree. The grid in the menu is phone-only.
+          const treeTool = '.sess-head [data-tool="explorer"]';
+          await ewait(`!!document.querySelector('${treeTool}')`, 15_000);
+          if (!await ejs(`document.querySelector('${treeTool}')?.getAttribute('aria-pressed') === 'true'`)) await eclick(treeTool);
+          await ewait(`!!document.querySelector('.dock-panel[data-panel="explorer"]:not([hidden]) .files-view')`, 4000);
+          // Start from a saved width that cannot fit the window. A single arrow must still
+          // move the divider, without spending many keystrokes on an invisible overhang.
+          const divider = async (panel, key, modifiers) => {
+            const selector = JSON.stringify('.' + panel + ' > .resizer[role=separator]');
+            const info = () => ejs(`(() => {
+              const el = document.querySelector(${selector});
+              if (!el) return { width: -1 };
+              el.focus({preventScroll:true});
+              const r = el.getBoundingClientRect();
+              return { width: +el.getAttribute('aria-valuenow'), max: +el.getAttribute('aria-valuemax'),
+                hit: r.width >= 8 && el.contains(document.elementFromPoint(r.left + 3, r.top + r.height / 2)) };
+            })()`);
+            const before = await info();
+            if (before.width < 0) return -1;
+            await ekey(key, modifiers);
+            const after = await info();
+            return { before, after };
+          };
+          await ejs(`window.__store.getState().dispatchLayout({ t: 'dock.set', patch: { width: 960 } })`);
+          await sleep(350);
+          const right = await divider('dock', 'Right');
+          const dockReset = await divider('dock', 'Return');
+          const left = await divider('sidebar', 'Right', ['shift']);
+          const sideReset = await divider('sidebar', 'Return');
+          check('stage-e 调整宽度: both dividers have a hittable edge, honor the visible width, Shift step and Enter to reset',
+            right.before?.hit && right.before.width === right.before.max && right.after.width === right.before.width - 16 &&
+            dockReset.after?.width === 440 && left.before?.hit && left.after.width === left.before.width + 48 && sideReset.after?.width === 264,
+            JSON.stringify({ right, dockReset, left, sideReset }));
           const fileEmpty = await ewait(`[...document.querySelectorAll('.dock .fv-touched .es-text')].some((e) => e.textContent === 'Claude 读过和改过的文件会显示在这里')`, 8000);
           const btns = await ejs(`[...document.querySelectorAll('.dock .fv-touched .es-act button')].map((b) => b.textContent.trim())`);
           await eshot('stage-e-files-empty');
@@ -5557,12 +5915,185 @@ window.desktop = {
           await eclick('.welcome .cb .plus');
           const recRow = await ewait(`!!document.querySelector('[data-id="record"]')`, 3000);
           await eclick('[data-id="record"]');
-          const thumbs = await ewait(`(() => { const p = document.querySelector('.rec-picker'); if (!p) return false; const h = [...p.querySelectorAll('.rec-h')].find((x) => x.textContent === '整个屏幕'); return !!h && !!h.nextElementSibling?.querySelector('.rec-src img'); })()`, 10_000);
+          const thumbs = await ewait(`(() => {
+            const p = document.querySelector('.rec-picker[data-compact="2"]');
+            const h = p && [...p.querySelectorAll('.rec-h')].find((x) => x.textContent === '整个屏幕');
+            return !!h?.nextElementSibling?.querySelector('.rec-src img')?.naturalWidth &&
+              p.querySelector('[aria-checked="true"]')?.textContent === '截屏' && !p.querySelector('[type=checkbox]').checked;
+          })()`, 10_000);
+          // The React commit that adds the thumbnails can still be the first transparent frame.
+          await ejs(`(async () => {
+            const p = document.querySelector('.rec-picker');
+            if (!p) return;
+            await Promise.allSettled([p, p.parentElement].flatMap(el => el.getAnimations().map(a => a.finished)));
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          })()`);
           await eshot('stage-e-rec-picker');
+          // The same dialog should refresh in place and filter a large window list without granting a source.
+          await ejs(`(() => {
+            window.__sources = window.desktop.captureSources;
+            window.desktop.captureSources = async () => Array.from({ length: 8 }, (_, i) => ({
+              id: 'window:' + i, kind: 'window', name: 'Example ' + i, thumb: ''
+            }));
+          })()`);
+          await eclick('.rec-head .icon-btn');
+          const searchable = await ewait(`!!document.querySelector('.rec-picker input[type=search]')`, 3000);
+          if (searchable) {
+            await ejs(`document.querySelector('.rec-picker input[type=search]').focus()`);
+            ewc.insertText('Example 5');
+          }
+          const filtered = await ewait(`document.querySelectorAll('.rec-src').length === 1 && document.querySelector('.rec-src').textContent === 'Example 5'`, 3000);
+          await ejs(`window.desktop.captureSources = window.__sources; delete window.__sources`);
+          check('stage-e 截屏: refresh in place and narrow eight windows to one by name', searchable && filtered);
           await ejs(`document.querySelector('.rec-picker')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
           const pickerGone = await ewait(`!document.querySelector('.rec-picker')`, 3000);
           const notRec = await ejs(`!document.querySelector('.rec-dot') && !document.querySelector('.rec-countdown')`);
           check('stage-e 录屏: the + menu has 录屏; the picker shows 整个屏幕 with a thumbnail; Esc closes it, nothing records', recRow && thumbs && pickerGone && notRec, JSON.stringify({ recRow, thumbs, pickerGone, notRec }));
+
+          // A real MediaStream, sourced exclusively from an in-memory canvas (no system permission prompt).
+          await ejs(`(() => {
+            const screen = document.createElement('canvas');
+            screen.width = 560; screen.height = 320;
+            const ctx = screen.getContext('2d');
+            window.__choices = [];
+            window.desktop.chooseCapture = async p => { window.__choices.push(p); return true; };
+            Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: async ({ audio }) => {
+              if (audio !== false) throw new Error('unexpected audio');
+              window.__atCapture = document.querySelector('.workbench')?.getBoundingClientRect().top;
+              const stream = screen.captureStream(12);
+              window.__track = stream.getVideoTracks()[0];
+              let i = 0;
+              const timer = setInterval(() => {
+                if (stream.getVideoTracks()[0].readyState === 'ended') return clearInterval(timer);
+                // A captured webview changes size with its dock. Catch videos that can decode their
+                // first frame, but break on the first change in resolution.
+                if (i === 14 || i === 36) screen.height = i === 14 ? 288 : 320;
+                i++;
+                ctx.fillStyle = screen.height === 320 ? '#182439' : '#30546e'; ctx.fillRect(0, 0, 560, 320);
+                ctx.fillStyle = '#e3effd'; ctx.font = '600 24px system-ui';
+                ctx.fillText('Claude Web', 34, 54);
+                ctx.fillStyle = '#94b8e7'; ctx.font = '15px system-ui';
+                ctx.fillText('录屏测试    /    ' + screen.width + ' × ' + screen.height, 34, 82);
+                for (let k = 0; k < 30; k++) {
+                  const h = Math.round(32 + 104 * Math.abs(Math.sin(k / 4 + i / 8)));
+                  ctx.fillStyle = k < i ? '#72d6c5' : '#445b89';
+                  ctx.fillRect(34 + 16.5 * k, screen.height - 34 - h, 11, h);
+                }
+              }, 60);
+              return stream;
+            } });
+          })()`);
+          const pickDemo = async video => {
+            await eclick('.welcome .cb .plus');
+            await ewait(`!!document.querySelector('[data-id="record"]')`, 1500);
+            await eclick('[data-id="record"]');
+            await ewait(`!!document.querySelector('.rec-src[data-src="window:1:0"]')`, 1500);
+            if (video) await eclick('.rec-head [role=radio]:last-child');
+          };
+          const demoWindow = '.rec-src[data-src="window:1:0"]';
+          await pickDemo(false);
+          await eclick(demoWindow);
+          const stillDraft = await ewait(`window.__track?.readyState === 'ended' && document.querySelectorAll('.welcome .att-img img').length === 1 && document.querySelector('.welcome .att-img img').naturalWidth === 560`, 8000);
+          await eclick('.welcome .att-img-x');
+          const cleared = await ewait(`!document.querySelector('.welcome .att-img') && document.activeElement?.matches('.welcome .composer textarea')`, 1500);
+          check('stage-e 截屏: one picture in the initiating composer, stream closed, removable', stillDraft && cleared);
+          await pickDemo(true);
+          await eclick(demoWindow);
+          const countdown = await ewait(`!!document.querySelector('.rec-countdown')`, 1500);
+          await ekey('Escape');
+          const cancelled = await ewait(`!document.querySelector('.rec-countdown') && window.__choices.length === 1`, 1000);
+          check('stage-e 录屏: cancel before any source is granted', countdown && cancelled);
+          await pickDemo(true);
+          await eclick('.rec-head input[type=checkbox]');
+          await eclick(demoWindow);
+          const recording = await ewait(`!!document.querySelector('.rec-dot')`, 3000);
+          const clearOfHeader = recording && await ejs(`(() => {
+            const stop = document.querySelector('.rec-dot');
+            const rect = stop.getBoundingClientRect();
+            const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            const top = document.querySelector('.workbench')?.getBoundingClientRect().top;
+            return stop.contains(hit) && rect.bottom <= top && top === window.__atCapture;
+          })()`);
+          check('stage-e 录屏: the stop button has a reserved row before capture, receives clicks and never resizes the source at start', clearOfHeader);
+          if (recording) await sleep(3150);
+          await eclick('.rec-dot');
+          const keyframe = await ewait(`window.__track?.readyState === 'ended' && !!document.querySelector('.welcome .att-rec-frame img')`, 8000);
+          const inFrame = `(() => {
+            const inside = sel => {
+              const el = document.querySelector('.welcome ' + sel), r = el?.getBoundingClientRect();
+              return !!r?.width && r.top >= 0 && r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+            };
+            return ['.send', 'textarea', '.att-rec-act', '.att-rec-play'].every(inside);
+          })()`;
+          check('stage-e 录屏: send and frame selection stay on screen with files docked', keyframe && await ewait(inFrame, 1800));
+          if (keyframe) await eshot('stage-e-attachment');
+          if (keyframe) {
+            const [w, h] = ew.getContentSize();
+            const draft = await ejs(`document.querySelector('.welcome .composer textarea').value`);
+            try {
+              ew.setContentSize(390, 565);
+              const tight = await ewait(`!!document.querySelector('.app.mobile .welcome .home-intro[data-compact] .ha-open') && ${inFrame}`, 3500);
+              if (tight) await eclick('.welcome .ha-open');
+              const period = '.ha-overlay .ha-period button:last-child';
+              const visible = tight && await ewait(`!!document.querySelector('${period}')`, 2200);
+              if (visible) { await eclick(period); await ekey('Escape'); }
+              const closed = visible && await ewait(`!document.querySelector('.ha-overlay') && document.activeElement?.matches('.welcome .ha-open')`, 1800);
+              if (closed) await eclick('.welcome .ha-open');
+              const held = closed && await ewait(`document.querySelector('${period}')?.getAttribute('aria-checked') === 'true'`, 1800);
+              if (await ejs(`!!document.querySelector('.ha-overlay')`)) await ekey('Escape');
+              const intact = await ejs(`document.querySelector('.welcome .composer textarea')?.value === ${JSON.stringify(draft)} && !!document.querySelector('.welcome .att-rec-frame img')`);
+              check('stage-e compact usage: choose 7 days, Esc returns focus, reopen with filters, draft and recording intact', tight && visible && closed && held && intact, JSON.stringify({ tight, visible, closed, held, intact }));
+            } finally {
+              ew.setContentSize(w, h);
+              await ewait(`!document.querySelector('.app.mobile') && !!document.querySelector('.welcome .att-rec-play')`, 2500);
+            }
+          }
+          const sizes = await ejs(`[...document.querySelectorAll('.welcome .att-rec-frame img')].map(i => [i.naturalWidth, i.naturalHeight])`);
+          check('stage-e 录屏: keyframes retain their own aspect ratios as the recorded source changes size',
+            sizes.some(([w, h]) => w === 560 && h === 320) && sizes.some(([w, h]) => w === 560 && h === 288), JSON.stringify(sizes));
+          await ejs(`document.querySelector('.welcome .att-rec-play')?.focus()`);
+          await eclick('.welcome .att-rec-play');
+          const played = await ewait(`(() => { const v = document.querySelector('.rec-viewer video'); return v?.videoWidth > 0 && v.src.startsWith('blob:') && v.muted; })()`, 3500);
+          if (played) await eshot('stage-e-playback');
+          const ended = played && await ewait(`document.querySelector('.rec-viewer video')?.ended === true`, 7200);
+          check('stage-e 录屏: playback reaches the end after two source resizes', ended);
+          await ejs(`document.querySelector('.rec-seek')?.focus()`);
+          await ekey('Home');
+          const atStart = await ejs(`document.activeElement?.matches('.rec-seek') && document.querySelector('.rec-viewer video')?.currentTime < 0.25`);
+          await ekey('Tab');
+          const speed = await ejs(`document.activeElement?.matches('.rec-rate')`);
+          await eclick('.rec-rate');
+          const faster = await ejs(`document.querySelector('.rec-viewer video')?.playbackRate === 1.25`);
+          await ekey('Tab');
+          const wrapped = await ejs(`document.activeElement?.matches('.rec-viewer a[download]')`);
+          await ejs(`document.querySelector('.rec-seek')?.focus()`);
+          await ekey('End');
+          await ekey('Escape');
+          const playerGone = await ewait(`!document.querySelector('.rec-viewer')`, 1500);
+          const backOnChip = await ejs(`document.activeElement?.matches('.welcome .att-rec-play')`);
+          check('stage-e 录屏: Home seeks to start, speed changes, Tab wraps inside, Esc on the slider returns focus to the video chip',
+            atStart && speed && faster && wrapped && playerGone && backOnChip, JSON.stringify({ atStart, speed, faster, wrapped, playerGone, backOnChip }));
+          await eclick('.welcome .att-rec-zoom');
+          const zoomed = await ewait(`!!document.querySelector('.viewer .viewer-stage img')?.naturalWidth`, 3000);
+          await ekey('Escape');
+          const restored = await ewait(`!document.querySelector('.viewer') && !!document.querySelector('.welcome .att-rec-play')`, 1800);
+          const n0 = await ejs(`document.querySelectorAll('.welcome .att-rec-frame').length`);
+          await eclick('.welcome .att-rec-drop');
+          const trimmed = await ewait(`document.querySelectorAll('.welcome .att-rec-frame').length === ${n0 - 1} && !!document.querySelector('.welcome .att-rec-play')`, 1600);
+          const selectedFrames = () => ejs(`[...document.querySelectorAll('.welcome .att-rec-frame img')].map(i => i.src)`);
+          const chosen = await selectedFrames();
+          await eclick('.welcome .att-rec-only');
+          const only = await ewait(`!document.querySelector('.att-rec-frame') && !!document.querySelector('.att-rec-undo')`, 1500);
+          await eclick('.welcome .att-rec-undo');
+          const selectionBack = await ewait(`document.querySelectorAll('.welcome .att-rec-frame').length === ${n0-1}`, 1500);
+          const samePictures = JSON.stringify(chosen) === JSON.stringify(await selectedFrames());
+          check('stage-e 录屏: undoing video-only restores the exact selection without reattaching a removed picture',
+            chosen.length > 0 && only && selectionBack && samePictures, JSON.stringify({ count: chosen.length, only, selectionBack, samePictures }));
+          await eclick('.welcome .att-rec-remove');
+          const removed = await ewait(`!document.querySelector('.welcome .att-rec-wrap') && document.activeElement?.matches('.welcome .composer textarea')`, 1500);
+          check('stage-e 录屏: play video, enlarge frames, remove one without losing the video, then remove the draft attachment',
+            played && playerGone && zoomed && restored && trimmed && removed, JSON.stringify({ played, playerGone, zoomed, restored, n0, trimmed, removed }));
+          check('stage-e 录屏: canvas video, stop, track released and keyframe preview in the draft', recording && keyframe, JSON.stringify({ recording, keyframe }));
 
           // 4. the PR bar against the fake GitHub: PR #12, 3 条评论 (自动处理评论 off), alice / dependabot (机器人), the CI menu has 自动处理评论
           const ghSid = await ejs(`window.__store.getState().openSession({ cwd: ${JSON.stringify(ghRepo)}, agent: 'acp:smoke', permissionMode: 'default' })`);

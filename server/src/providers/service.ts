@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { completedText, readResponses, responsesTestBody } from './responses.js';
 import { sameBase } from '../import/service.js';
 import { CLAUDE_PROVIDER_ID, type AgentKind, type ModelRefreshResult, type Provider, type ProviderType, type RuntimeKind } from '../protocol.js';
 import type { MetaStore } from '../meta/store.js';
@@ -212,9 +213,9 @@ function modelsUrl(type: ProviderType, baseUrl: string): string {
   return `${anthropicBase(b)}/v1/models`;
 }
 
-export interface ChatProbe { ok: boolean; runtime: RuntimeKind | 'api'; model: string; error?: string; ms: number; switched?: boolean; status?: number }
+export interface ChatProbe { ok: boolean; runtime: RuntimeKind | 'api'; model: string; error?: string; ms: number; switched?: boolean; status?: number; streaming?: boolean }
 /** `responses`: openai profiles whose default model is gpt-* — the /v1/responses check the cache shim relies on. */
-export interface ProbeResult { ok: boolean; status?: number; models: string[]; modelNames?: Record<string, string>; modelEfforts?: Provider['modelEfforts']; modelContext?: Provider['modelContext']; error?: string; ms: number; chat?: ChatProbe; responses?: ChatProbe }
+export interface ProbeResult { ok: boolean; status?: number; models: string[]; modelNames?: Record<string, string>; modelEfforts?: Provider['modelEfforts']; modelContext?: Provider['modelContext']; error?: string; ms: number; chat?: ChatProbe; responses?: ChatProbe; responsesOnly?: boolean; responsesStream?: boolean }
 
 /**
  * A model list's ids and the display names it gives where they differ from the id (DeepSeek / OpenRouter `name`,
@@ -326,14 +327,15 @@ export async function openaiChatProbe(p: Pick<Provider, 'baseUrl' | 'apiKey' | '
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders(p.authStyle, p.apiKey, 'bearer') },
       body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with exactly: ok' }], max_tokens: 16 }),
+      redirect: 'error',
       signal: AbortSignal.timeout(60_000),
     });
     const text = await r.text();
     let j: any = null;
     try { j = JSON.parse(text); } catch { /* not json */ }
     if (r.ok && Array.isArray(j?.choices)) return { ok: true, runtime: 'api', model, ms: Date.now() - t0 };
-    const err = String(j?.error?.message ?? j?.message ?? text ?? `HTTP ${r.status}`).replace(/\s+/g, ' ').trim().slice(0, 300);
-    return { ok: false, runtime: 'api', model, error: `HTTP ${r.status} ${err}`, ms: Date.now() - t0 };
+    const err = String(j?.error?.message ?? j?.message ?? text ?? `HTTP ${r.status}`);
+    return { ok: false, runtime: 'api', model, error: `HTTP ${r.status} ${redactProbe(err, p.apiKey)}`, status: r.status, ms: Date.now() - t0 };
   } catch (e: any) {
     return { ok: false, runtime: 'api', model, error: e?.message ?? String(e), ms: Date.now() - t0 };
   }
@@ -349,18 +351,32 @@ export async function openaiResponsesProbe(p: Pick<Provider, 'baseUrl' | 'apiKey
     const r = await fetch(`${viaPrivacy(openaiBase(p.baseUrl))}/responses`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...authHeaders(p.authStyle, p.apiKey, 'bearer') },
-      body: JSON.stringify({ model, input: 'Reply with exactly: ok', max_output_tokens: 16, store: false }),
+      body: JSON.stringify(responsesTestBody(model)),
       signal: AbortSignal.timeout(60_000),
+      redirect: 'error',
     });
+    const base = { runtime: 'api' as const, model, status: r.status };
+    if (r.ok && r.body) {
+      try {
+        const { data: j, streaming } = await readResponses(r.body);
+        if (completedText(j)) {
+          return { ...base, ok: true, streaming, ms: Date.now() - t0 };
+        }
+      } catch { /* do not expose upstream content or a malformed SSE frame */ }
+      return { ...base, ok: false, ms: Date.now() - t0, error: tr('Responses 没有返回完整的测试回复') };
+    }
     const text = await r.text();
     let j: any = null;
     try { j = JSON.parse(text); } catch { /* not json */ }
-    if (r.ok && (j?.object === 'response' || Array.isArray(j?.output))) return { ok: true, runtime: 'api', model, ms: Date.now() - t0, status: r.status };
-    const err = String(j?.error?.message ?? j?.message ?? (text || `HTTP ${r.status}`)).replace(/\s+/g, ' ').trim().slice(0, 300);
-    return { ok: false, runtime: 'api', model, error: `HTTP ${r.status} ${err}${j?.error?.code ? ` (${j.error.code})` : ''}`, ms: Date.now() - t0, status: r.status };
+    const err = redactProbe(String(j?.error?.message ?? j?.message ?? text), p.apiKey);
+    return { ...base, ok: false, error: `HTTP ${r.status} ${err}`.trim(), ms: Date.now() - t0 };
   } catch (e: any) {
     return { ok: false, runtime: 'api', model, error: e?.message ?? String(e), ms: Date.now() - t0 };
   }
+}
+
+function redactProbe(s: string, key: string) {
+  return (key ? s.replaceAll(key, '…') : s).replace(/sk-[\w-]{8,}/g, '…').replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
 /**
@@ -393,13 +409,13 @@ async function listModels(p: Pick<Provider, 'type' | 'baseUrl' | 'apiKey' | 'aut
     const ac = new AbortController();
     const to = setTimeout(() => ac.abort(), 20_000);
     // 隐私保护 on: the list request takes the same relay as the conversation (nothing to redact in a GET, same path)
-    const r = await fetch(viaPrivacy(url), { headers, signal: ac.signal });
+    const r = await fetch(viaPrivacy(url), { headers, signal: ac.signal, redirect: 'error' });
     const text = await r.text(); // still under the timeout: a relay that sends headers then stalls the body would hang the probe
     clearTimeout(to);
     let j: any = null;
     try { j = JSON.parse(text); } catch { /* not json */ }
     // `||`: an empty body is an empty string, which would otherwise become the whole error message
-    if (!r.ok) return { ok: false, status: r.status, models: [], error: j?.error?.message || j?.message || text.slice(0, 300) || `HTTP ${r.status}`, ms: Date.now() - t0 };
+    if (!r.ok) return { ok: false, status: r.status, models: [], error: redactProbe(String(j?.error?.message || j?.message || text || `HTTP ${r.status}`), p.apiKey), ms: Date.now() - t0 };
     const raw: any[] = Array.isArray(j?.data) ? j.data : Array.isArray(j?.models) ? j.models : Array.isArray(j) ? j : [];
     const { models, modelNames, modelEfforts, modelContext } = parseModelList(raw);
     if (!models.length && !j) return { ok: false, status: r.status, models: [], error: tr('返回不是 JSON 模型列表'), ms: Date.now() - t0 };
@@ -671,11 +687,20 @@ export class ProviderService {
     const key = draft?.apiKey && !draft.apiKey.includes('…') ? draft.apiKey : saved ? this.plainKey(saved) : '';
     const p = { type: draft?.type ?? saved?.type ?? 'anthropic', baseUrl: (draft?.baseUrl ?? saved?.baseUrl ?? '').trim(), apiKey: key.trim(), authStyle: draft?.authStyle ?? saved?.authStyle } as Pick<Provider, 'type' | 'baseUrl' | 'apiKey' | 'authStyle'>;
     if (!p.apiKey) return { ok: false, models: [], error: tr('没有 API Key'), ms: 0 };
+    // An editor may test another address/key, or save an update while the
+    // requests are in flight. Do not teach the saved profile about a draft.
+    // MetaStore mutates existing objects, so checking just the id is not enough.
+    const original = saved && { ...saved };
+    const testingSaved = !!original && original.type === p.type && original.baseUrl === p.baseUrl
+      && original.authStyle === p.authStyle && (!draft?.apiKey || draft.apiKey.includes('…'));
+    const current = () => testingSaved && saved && this.meta.provider(saved.id) === saved
+      && saved.type === original?.type && saved.baseUrl === original.baseUrl
+      && saved.apiKey === original.apiKey && saved.authStyle === original.authStyle;
     const r = await probeProvider(p);
-    if (r.ok && saved && r.models.length) await this.meta.upsertProvider({ id: saved.id, models: this.keepModels(saved.id, r.models), modelNames: (r.modelNames ?? null) as unknown as undefined, modelEfforts: (r.modelEfforts ?? null) as unknown as undefined, modelContext: (r.modelContext ?? null) as unknown as undefined, modelsAt: Date.now(), modelsError: null as unknown as undefined }, { mustExist: true });
+    if (r.ok && saved && current() && r.models.length) await this.meta.upsertProvider({ id: saved.id, models: this.keepModels(saved.id, r.models), modelNames: (r.modelNames ?? null) as unknown as undefined, modelEfforts: (r.modelEfforts ?? null) as unknown as undefined, modelContext: (r.modelContext ?? null) as unknown as undefined, modelsAt: Date.now(), modelsError: null as unknown as undefined }, { mustExist: true });
     if (opts.listOnly || !r.ok || (p.type !== 'anthropic' && p.type !== 'openai')) return r;
     // Real chat check, with automatic fallback to the official binary when the endpoint rejects ccb.
-    const full: Provider = { id: saved?.id ?? 'draft', name: draft?.name ?? saved?.name ?? 'draft', createdAt: 0, ...saved, ...p, defaultModel: draft?.defaultModel ?? saved?.defaultModel, modelMap: draft?.modelMap ?? saved?.modelMap };
+    const full: Provider = { id: original?.id ?? 'draft', name: draft?.name ?? original?.name ?? 'draft', createdAt: 0, ...original, ...p, defaultModel: draft?.defaultModel ?? original?.defaultModel, modelMap: draft?.modelMap ?? original?.modelMap };
     // Anthropic endpoints: a haiku (the check runs a whole CLI turn); OpenAI-compatible ones: a real chat model — the
     // list is sorted by name, and its first entry is as often an embedding or image model as anything
     // a key whose list has nothing to talk to (an image-only key: gpt-image-2 …) says so, instead of a chat check on an image model
@@ -684,25 +709,36 @@ export class ProviderService {
     // OpenAI-compatible relays don't fingerprint the client, so one tiny chat request proves the key; a CLI
     // round would cost a whole Claude Code system prompt (~50k tokens) per click.
     if (p.type === 'openai') {
-      const chat = await openaiChatProbe(full, model);
-      // the cache shim sends gpt-* to /v1/responses (unless switched off): check that path too, and record what it
-      // proves — works → clear a stale "no Responses API"; no such endpoint while chat works → remember it
-      const shimResponses = (draft?.cacheShim ?? saved?.cacheShim) !== false && (draft?.responsesApi ?? saved?.responsesApi) !== false;
-      let responses: ChatProbe | undefined;
-      if (shimResponses && wantsResponses(model)) {
-        responses = await openaiResponsesProbe(full, model);
-        const missing = !responses.ok && [404, 405, 501].includes(responses.status ?? 0) && !/model/i.test(responses.error ?? '');
-        if (saved && (responses.ok || (missing && chat.ok))) await this.meta.upsertProvider({ id: saved.id, noResponsesApi: responses.ok ? (null as unknown as undefined) : true }, { mustExist: true });
+      const enabled = (draft?.cacheShim ?? original?.cacheShim) !== false && (draft?.responsesApi ?? original?.responsesApi) !== false;
+      // A known Responses-only profile must not keep probing a dead /chat/completions on every test.
+      const only = enabled && (draft?.responsesOnly ?? (testingSaved && original?.responsesOnly)) === true;
+      const chat = only ? undefined : await openaiChatProbe(full, model);
+      const unsupported = chat && !chat.ok && (([404, 405, 501].includes(chat.status ?? 0) && !/model|模型/i.test(chat.error ?? ''))
+        || /(?:only|仅|只).*responses|responses.*only|wire_api.*responses/i.test(chat.error ?? ''));
+      const responses = enabled && (only || wantsResponses(model) || unsupported) ? await openaiResponsesProbe(full, model) : undefined;
+      const responsesOnly = !!(responses?.ok && (only || unsupported));
+      const responsesStream = !!(responses?.ok && responses.streaming);
+      const missing = responses && !responses.ok && [404, 405, 501].includes(responses.status ?? 0) && !/model/i.test(responses.error ?? '');
+      if (saved && current() && (responses?.ok || (missing && chat?.ok))) {
+        await this.meta.upsertProvider({
+          id: saved.id,
+          noResponsesApi: responses?.ok ? undefined : true,
+          responsesOnly: responsesOnly || undefined,
+          responsesStream: responsesStream || undefined,
+        }, { mustExist: true });
       }
-      return { ...r, ok: chat.ok, chat, ...(responses ? { responses } : {}), error: chat.ok ? undefined : chat.error };
+      const ok = !!(chat?.ok || responses?.ok);
+      return { ...r, ok, ...(chat ? { chat } : {}), ...(responses ? { responses, responsesOnly, responsesStream } : {}),
+        error: ok ? undefined : (only || unsupported) && responses ? responses.error : chat?.error };
+
     }
-    const explicit = (draft?.runtime ?? saved?.runtime) as RuntimeKind | undefined;
+    const explicit = (draft?.runtime ?? original?.runtime) as RuntimeKind | undefined;
     let chat = await chatProbe(full, explicit, model);
     if (!chat.ok && chat.runtime === 'ccb' && !explicit && worthOfficialRetry(chat.error)) {
       const again = await chatProbe(full, 'claude', model);
       if (again.ok) {
         chat = { ...again, switched: true };
-        if (saved) await this.meta.upsertProvider({ id: saved.id, runtime: 'claude' }, { mustExist: true });
+        if (saved && current()) await this.meta.upsertProvider({ id: saved.id, runtime: 'claude' }, { mustExist: true });
       } else chat = { ...again, error: tr('ccb: {error} · 官方: {error2}', { error: chat.error, error2: again.error }) };
     }
     return { ...r, ok: chat.ok, chat, error: chat.ok ? undefined : chat.error };

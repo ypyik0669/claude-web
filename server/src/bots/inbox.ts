@@ -27,9 +27,16 @@ export class Inbox extends EventEmitter {
   }
 
   list(botId?: string, includeDone = false): InboxItem[] {
-    return this.items.filter((i) => (!botId || i.botId === botId) && (includeDone || !i.done)).sort((a, b) => b.at - a.at);
+    // Disk order is append order. Stable sort should prefer later additions
+    // even when two concurrent bots finish within the same millisecond.
+    const rows = this.items.filter((i) => (!botId || i.botId === botId) && (includeDone || !i.done));
+    return rows.reverse().sort((a, b) => b.at - a.at);
   }
-  pendingCount(botId?: string) { return this.list(botId).length; }
+  pendingCount(botId?: string) {
+    let count = 0;
+    for (const item of this.items) if (!item.done && (!botId || item.botId === botId)) count++;
+    return count;
+  }
   get(id: string) { return this.items.find((i) => i.id === id); }
 
   add(item: Omit<InboxItem, 'id' | 'at'>): Promise<InboxItem> {

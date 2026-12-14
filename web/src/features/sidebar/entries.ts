@@ -6,11 +6,11 @@ import type { PanelId } from '@/model/layout';
 import { tr } from '@/i18n';
 
 /**
- * Top: the brand row and the five entries (redesign 2026-11 stage 1: no icon rail any more). The brand mark is the
- * application menu, then the sidebar's switch and ← →; under them 新对话 · 搜索 · Artifacts · 自动化 · 自定义 (自定义
+ * Top: the brand row and the entries (redesign 2026-11 stage 1: no icon rail any more). The brand mark is the
+ * application menu, then the sidebar's switch and ← →; under them 新对话 · 搜索 · Artifacts · 自动化 / Bot · 自定义 (自定义
  * keeps the id of the 扩展 page it opens). A phone's drawer has the same entries under a search box.
  */
-export const TOP = ['app-menu', 'collapse', 'back', 'forward', 'new', 'search', 'artifacts', 'automation', 'extensions'] as const;
+export const TOP = ['app-menu', 'collapse', 'back', 'forward', 'new', 'search', 'artifacts', 'automation', 'bots', 'extensions'] as const;
 /**
  * 自动化 opens one page with five tabs (stage 1: 后台 and Bot moved in) — 运行中 · 定时任务 · Bot · 目标 · 编排, the same
  * ids as `FAMILY_TABS` in features/automation/page.ts.
@@ -23,9 +23,9 @@ export const SECTIONS = ['attention', 'pinned', 'custom', 'projects', 'other', '
  * desktop's 显示 is on each project / folder / date header — the flat list has none — and on a phone this is the
  * list's one ≡).
  */
-export const PROJECTS_HEAD = ['view', 'add-project'] as const;
+export const PROJECTS_HEAD = ['view', 'project-shelf', 'project-style', 'add-project'] as const;
 /** A project / folder / date header (stage 3, 图 7): on hover 显示 and ＋ (a new conversation there). */
-export const GROUP_HEAD = ['group-view', 'new-here'] as const;
+export const GROUP_HEAD = ['group-view', 'new-here', 'project-menu'] as const;
 /**
  * The 显示 menu (stage 3, 图 7): six rows — 分组方式 › · 排序 › · 显示 › · 新建分区 · 恢复默认 · 查看全部; 显示 › holds
  * 已归档的对话, 其它 Agent 的对话, 每组, 来源 › (with 管理来源 at its end) and 机器 › (when another machine has
@@ -39,7 +39,7 @@ export const CUSTOM = ['custom-section', 'custom-rename', 'custom-delete', 'cust
  * A project's right-click menu (a phone: a long press on its header), and a folder's (stage 3: its header shows 显示
  * and ＋ like a project's, 设为项目 moved into the menu — still written out on the header while there is no project).
  */
-export const PROJECT_MENU = ['new-here', 'worktree', 'terminal', 'move-top', 'move-up', 'move-down', 'edit', 'rename', 'explorer', 'vscode', 'remove', 'make-project'] as const;
+export const PROJECT_MENU = ['new-here', 'worktree', 'terminal', 'cover', 'browse', 'move-top', 'move-up', 'move-down', 'edit', 'rename', 'explorer', 'vscode', 'remove', 'make-project'] as const;
 /** A conversation row's ··· / right-click menu (shown by capability); 选择 starts the multi-select with this row. */
 export const ROW_MENU = ['open-tab', 'open-split', 'resume', 'pin', 'select', 'kids', 'explorer', 'vscode', 'stop', 'reference', 'rename', 'fork', 'archive', 'handoff', 'handoff-peer', 'native-cli', 'copy-id', 'delete', 'section-add', 'section-out'] as const;
 /** In the list: on the rows themselves, and the filter box / opens at its top (stage 3). */
@@ -135,7 +135,7 @@ export const LEGACY: { old: string; now: `${Place}:${string}`[] }[] = [
   { old: tr('图标栏 · 对话'), now: ['top:new', 'section:projects'] },
   { old: tr('图标栏 · 后台'), now: ['top:automation', 'automation:running'] },
   { old: tr('图标栏 · 自动化'), now: ['top:automation', 'automation:schedules', 'automation:goals', 'automation:orchestra'] },
-  { old: tr('图标栏 · Bot'), now: ['top:automation', 'automation:bots'] },
+  { old: tr('图标栏 · Bot'), now: ['top:bots', 'top:automation', 'automation:bots'] },
   { old: tr('图标栏 · 模型'), now: ['account:settings'] },
   { old: tr('图标栏 · 扩展'), now: ['top:extensions'] },
   { old: tr('图标栏 · 更多 · 用量与账本'), now: ['account:usage'] },
@@ -155,7 +155,7 @@ export const LEGACY: { old: string; now: `${Place}:${string}`[] }[] = [
 ];
 
 /** Where the spec's new L0 / L1 entries live (§4.2 / §5.1), beyond the old ones. */
-export const ADDED: `${Place}:${string}`[] = ['top:back', 'top:forward', 'top:artifacts', 'automation:running', 'automation:schedules', 'automation:bots', 'automation:goals', 'automation:orchestra', 'section:attention', 'section:projects', 'head:view', 'account:account', 'account:today', 'account:shortcuts', 'account:language', 'account:help', 'account:whats-new', 'view:library', 'view:group-by', 'view:sort-by', 'view:other-agents', 'view:per-group', 'view:new-section', 'view:reset', 'view:all', 'section:custom', 'custom:custom-section', 'custom:custom-rename', 'custom:custom-delete', 'custom:custom-out', 'row:less', 'project:move-top', 'project:move-up', 'project:move-down', 'project:edit', 'account:ascii-themes', 'account:expired', 'account:login', 'account:logout', 'rowMenu:handoff-peer', 'rowMenu:section-add', 'rowMenu:section-out', 'row:select-section', 'view:show', 'groupHead:group-view', 'groupHead:new-here', 'rowMenu:select', 'row:filter', 'account:devices'];
+export const ADDED: `${Place}:${string}`[] = ['top:back', 'top:forward', 'top:artifacts', 'automation:running', 'automation:schedules', 'automation:bots', 'automation:goals', 'automation:orchestra', 'section:attention', 'section:projects', 'head:view', 'head:project-shelf', 'head:project-style', 'groupHead:project-menu', 'project:cover', 'project:browse', 'account:account', 'account:today', 'account:shortcuts', 'account:language', 'account:help', 'account:whats-new', 'view:library', 'view:group-by', 'view:sort-by', 'view:other-agents', 'view:per-group', 'view:new-section', 'view:reset', 'view:all', 'section:custom', 'custom:custom-section', 'custom:custom-rename', 'custom:custom-delete', 'custom:custom-out', 'row:less', 'project:move-top', 'project:move-up', 'project:move-down', 'project:edit', 'account:ascii-themes', 'account:expired', 'account:login', 'account:logout', 'rowMenu:handoff-peer', 'rowMenu:section-add', 'rowMenu:section-out', 'row:select-section', 'view:show', 'groupHead:group-view', 'groupHead:new-here', 'rowMenu:select', 'row:filter', 'account:devices'];
 
 export function resolves(ref: `${Place}:${string}`): boolean {
   const [place, id] = ref.split(':') as [Place, string];

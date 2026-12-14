@@ -226,6 +226,16 @@ describe('the cache shim asks the local model too', () => {
       req.on('data', (d) => (b += d));
       req.on('end', () => {
         seen.push(b);
+        // Reply in the protocol the shim actually used. A Chat-shaped 200 on
+        // /responses must not be accepted as an empty successful answer.
+        if (req.url?.endsWith('/responses')) {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+            id: 'resp_1', object: 'response', status: 'completed', model: 'gpt-x',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+            usage: { input_tokens: 1, output_tokens: 1 },
+          }));
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'c1', object: 'chat.completion', created: 1, model: 'gpt-x', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
       });
     });
@@ -249,6 +259,7 @@ describe('the cache shim asks the local model too', () => {
     const s = await setup(model);
     const r = await s.send();
     expect(r.status).toBe(200);
+    expect(JSON.parse(r.text).choices[0].message.content).toBe('ok');
     expect(s.seen).toHaveLength(1);
     expect(s.seen[0]).not.toContain(NAME);
     for (const v of SECRETS) expect(s.seen[0]).not.toContain(v);

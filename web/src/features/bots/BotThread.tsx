@@ -9,10 +9,12 @@ import { PaneContext } from '@/store/paneContext';
 import { ChatView } from '@/features/chat/ChatView';
 import { Composer } from '@/features/composer/Composer';
 import { tr } from '@/i18n';
+import { dlg } from '@/ui/dialog';
+import { Icon } from '@/ui/icons';
 import { BotAvatar, type BotAvatarState } from './BotAvatar';
 import { pendingByBot, rowState } from './model';
 import { threadOnScreen } from './roster-model';
-import { loadRuns, openThread, markSeen, useBots } from './state';
+import { draftForRoom, loadRuns, openRoom, openThread, markSeen, useBots } from './state';
 import { useThreadExtras } from './useThreadExtras';
 import { ThreadNavContext, type ThreadNav } from './cards/nav';
 import { RunView } from './cards/RunView';
@@ -68,9 +70,10 @@ export function BotThread({ bot }: { bot: BotStatus }) {
   // shown but not open in this window (a reload, a bot picked elsewhere): open it, once per bot
   const tried = useRef('');
   useEffect(() => {
-    if (!visible || loaded || tried.current === id) return;
+    if (!visible) { tried.current = ''; return; }
+    if (loaded || tried.current === id) return;
     tried.current = id;
-    void openThread(id);
+    void openThread(id, 'restore');
   }, [visible, loaded, id]);
 
   // its runs, once per bot when its conversation first shows: the run cards need the records (until then they say the
@@ -85,19 +88,40 @@ export function BotThread({ bot }: { bot: BotStatus }) {
   // seen while it is on screen: new entries as they come
   useEffect(() => { if (visible && bot.unseen > 0) void markSeen(id); }, [visible, bot.unseen, id]);
 
-  const nav = useMemo<ThreadNav>(() => ({ openRun: (sid, title) => setRunView({ sessionId: sid, title }) }), []);
+  const link = useBots((s) => sessionId ? s.roomLinks[sessionId] : undefined);
+  const roomId = link?.id;
+  const name = useBots((s) => roomId ? s.rooms.find((r) => r.id === roomId && r.members.includes(id))?.name : undefined);
+  const nav = useMemo<ThreadNav>(() => ({
+    openRun: (sid, title) => setRunView({ sessionId: sid, title }),
+    returnDraft: name && roomId && sessionId ? {
+      name,
+      async quote(text) {
+        const excerpt = await dlg.prompt(tr('带回「{name}」的内容', { name }), text, {
+          multiline: true, message: tr('请先删掉私人信息。只会把下方文字放入群聊草稿，你可以再修改和决定是否发送。'),
+          okLabel: tr('放入群聊草稿'),
+        });
+        if (excerpt?.trim()) await draftForRoom(sessionId, roomId, excerpt);
+      },
+    } : undefined,
+  }), [name, roomId, sessionId]);
   const runLive = !!runView && runs.some((r) => r.sessionId === runView.sessionId && !r.endedAt && !r.skipped);
   const ctx = useMemo(() => ({ paneId: `bot:${id}`, tileId: 'bot', sessionId }), [id, sessionId]);
 
   return (
     <section className="bot-thread" data-bot={id} aria-label={tr('和「{name}」的对话', { name: bot.name })}>
-      <button className="bt-head" aria-expanded={profileOpen} title={tr('资料')} onClick={() => useBots.setState((s) => ({ profileOpen: !s.profileOpen }))}>
-        <BotAvatar name={bot.name} avatar={bot.avatar} size={30} state={faceState(bot)} />
-        <span className="bt-head-text">
-          <span className="bt-head-name">{bot.name}</span>
-          <span className="bt-head-act" aria-live="polite" data-error={bot.error ? '' : undefined}>{activityLine(bot)}</span>
-        </span>
-      </button>
+      <div className="bt-heading">
+        <button className="bt-head" aria-expanded={profileOpen} title={tr('资料')} onClick={() => useBots.setState((s) => ({ profileOpen: !s.profileOpen }))}>
+          <BotAvatar name={bot.name} avatar={bot.avatar} size={30} state={faceState(bot)} />
+          <span className="bt-head-text">
+            <span className="bt-head-name">{bot.name}</span>
+            <span className="bt-head-act" aria-live="polite" data-error={bot.error ? '' : undefined}>{activityLine(bot)}</span>
+          </span>
+        </button>
+        {roomId && name && !runView && <button type="button" className="btn sm ghost bt-room-back"
+          title={tr('返回「{name}」，保留这份私聊草稿', { name })} onClick={() => void openRoom(roomId, link?.messageId)}>
+          <Icon name="chevronLeft" size={14} /><span>{tr('返回群聊')}</span>
+        </button>}
+      </div>
       <OthersBanner botId={id} />
       {runView && (
         <div className="bt-runview">

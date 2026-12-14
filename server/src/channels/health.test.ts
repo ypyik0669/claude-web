@@ -27,6 +27,24 @@ function setup(responses: ((url: string, init: any) => Response)[]) {
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) => () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
 describe('request shapes', () => {
+  it('runs health checks over stream-only Responses and does not accept an unterminated stream as healthy', async () => {
+    const p = { ...kilo, responsesOnly: true, responsesStream: true };
+    for (const ok of [false, true]) {
+      const calls: string[] = [];
+      const svc = new SourceHealth({
+        providers: { list: () => [p], member: () => p }, quota: new QuotaTracker(),
+        fetch: async (url, init) => {
+          calls.push(String(url));
+          if (String(url).endsWith('/models')) return Response.json({ data: [{ id: 'test' }] });
+          expect(JSON.parse(String(init?.body)).stream).toBe(true);
+          const event = { type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] } };
+          return new Response(ok ? 'data: ' + JSON.stringify(event) + '\n\n' : 'data: [DONE]\n\n');
+        },
+      });
+      expect((await svc.probe(p.id, true)).chat?.ok).toBe(ok);
+      expect(calls.map(s => new URL(s).pathname.split('/').at(-1))).toEqual(['models', 'responses']);
+    }
+  });
   it('models + one-token call use the session\'s base and credential style', () => {
     expect(modelsRequest(kilo).url).toBe('https://api.kilo.ai/api/gateway/v1/models');
     expect(modelsRequest(kilo).headers.authorization).toBe('Bearer anonymous');

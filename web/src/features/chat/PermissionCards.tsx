@@ -14,6 +14,7 @@ import { SITE_TOOL, alwaysDetails, alwaysLabel, asAsked, denyResponse, dockKind,
 import { ACCESS_NOTE, accessAsk } from '@/features/computer/computer-tools';
 import { webToolOf } from '@/features/browser/web-tools';
 import { tr } from '@/i18n';
+import { resumeDraft } from '@/features/composer/return-focus';
 
 // The card a permission request or an ExitPlanMode docks above the composer (redesign phase 5; an AskUserQuestion is
 // a card in the conversation since stage C1, AskCard.tsx,
@@ -115,10 +116,12 @@ const Enter = () => <kbd className="pd-kbd" aria-hidden>↵</kbd>;
 function ToolPermission({ p, agent, cwd, more, reason, onReasonUsed, scope, note, onDenyQueued }: CardProps) {
   const { busy, send } = useRespond(p);
   const inp = p.input as Record<string, any>;
-  const allowOnce = () => send({ behavior: 'allow' });
+  const canAllow = !p.acp || p.acp.allowOnce;
+  const allowOnce = () => canAllow && send({ behavior: 'allow' });
   usePrimary(scope, p.requestId, allowOnce);
   const always = alwaysLabel(p.suggestions);
-  const deny = () => { if (send(denyResponse(p, reason)) && reason.trim()) onReasonUsed(); };
+  const reply = p.acp ? '' : reason;
+  const deny = () => { if (send(denyResponse(p, reply)) && reply.trim()) onReasonUsed(); };
   const shell = p.toolName === 'Bash' || p.toolName === 'PowerShell';
   const edit = p.toolName === 'Edit' || p.toolName === 'MultiEdit';
   return (
@@ -144,11 +147,11 @@ function ToolPermission({ p, agent, cwd, more, reason, onReasonUsed, scope, note
         {p.decisionReason && <div className="pd-note">{p.decisionReason}</div>}
       </div>
       <div className="pd-actions">
-        <Hint hint={DOCK_HINT.tool(agent)} note={note} />
+        <Hint hint={p.acp ? canAllow ? tr('拒绝后保留草稿，发送消息则排队') : dockStatus(p) : DOCK_HINT.tool(agent)} note={note} />
         <DenyQueued p={p} busy={busy} onDenyQueued={onDenyQueued} />
-        <button className="btn" data-act="deny" disabled={busy} onClick={deny} title={reason.trim() ? tr('拒绝，并把输入框里的话告诉 {agent}', { agent }) : tr('拒绝这次操作')}>{tr('拒绝')}</button>
+        <button className="btn" data-act="deny" disabled={busy} onClick={deny} title={reply.trim() ? tr('拒绝，并把输入框里的话告诉 {agent}', { agent }) : tr('拒绝这次操作')}>{tr('拒绝')}</button>
         {always && <button className="btn" data-act="always" disabled={busy} title={tr("允许，并写进权限规则，之后同样的操作不再询问：\n{alwaysDetails}", { alwaysDetails: alwaysDetails(p.suggestions).join('\n') })} onClick={() => send({ behavior: 'allow', updatedPermissions: p.suggestions })}>{always}</button>}
-        <button className="btn primary pd-main" data-act="allow" disabled={busy} onClick={allowOnce} title={tr('允许这一次（输入框空着时按 Enter 也是）')}>{tr('允许一次')} <Enter /></button>
+        {canAllow && <button className="btn primary pd-main" data-act="allow" disabled={busy} onClick={allowOnce} title={tr('允许这一次（输入框空着时按 Enter 也是）')}>{tr('允许一次')} <Enter /></button>}
       </div>
     </>
   );
@@ -312,7 +315,11 @@ export function PermissionDock({ sessionId, reason, onReasonUsed, scope, note, o
   const kind = dockKind(p);
   const title = permissionTitle(p, agent);
   return (
-    <div ref={setDock} className={clsx('pdock', kind)} role="region" aria-label={title} data-request={p.requestId} data-kind={kind}>
+    <div ref={setDock} className={clsx('pdock', kind)} role="region" aria-label={title} data-request={p.requestId} data-kind={kind}
+      onClick={(event) => {
+        // The answered card (and its focused button) disappears. Only a decision made here returns to this editor.
+        if ((event.target as Element).closest('.pd-actions button[data-act]')) resumeDraft(event.currentTarget);
+      }}>
       <DockLive text={note ?? `${title}。${dockStatus(p)}`} />
       {/* before the card: its cleanup must run first, while the card's own nodes are still there */}
       <CardLeave key={`leave:${p.requestId}`} dock={dock} />
@@ -326,6 +333,7 @@ export function PermissionDock({ sessionId, reason, onReasonUsed, scope, note, o
  * (`asAsked`); the answer still goes back by the request's id, for the request as it came.
  */
 export function DockCard(asked: CardProps) {
+  if (asked.p.acp) return <ToolPermission {...asked} />;
   const inner = asAsked(asked.p);
   // the wrapper's suggestions are a rule for ExecuteExtraTool — every deferred tool — while the card reads as one
   // narrow action: no 总是允许 on it (only 允许一次 / 拒绝), and no rule made up for the tool inside either

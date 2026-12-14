@@ -11,17 +11,22 @@ import { makeGate } from './policy/gate.js';
 import { fingerprint, runScript } from './precheck.js';
 import { summarize } from './policy/classify.js';
 import { DEFAULT_RULES } from './policy/rules.js';
+import { turnStop, stopMessage } from '../harness/outcome.js';
+import { excerpt, relevance } from '../harness/recall.js';
 import { tr } from '../i18n/index.js';
 import { claudePrice } from '../usage/pricing.js';
 
 /** the slice of RunnerPool / services the pipeline needs — tests fake it */
 export interface PipelineDeps {
+  discussionSlots?: import('../harness/slots.js').ExecutionSlots;
+  discussionModels?: import('../harness/model.js').ModelPort;
+  localSpeaker?: import('./room-local.js').LocalLookup;
   store: BotStore; audit: AuditLog; inbox: Inbox;
   open(params: OpenSessionParams): AgentDriver;
   /** texts, ≤ 8 (MemoryService.search, scope 'bot') */
   memories(botId: string, q: string): string[];
   /** the conversation's cost so far (ledgerCost of its ledger rows) */
-  costOf(sessionId: string): Promise<{ usd: number; estimated?: boolean }>;
+  costOf(sessionId: string): Promise<{ usd: number; estimated?: boolean; tokens?: number; unpriced?: boolean }>;
   /** settings 'bots.defaultProvider' */
   defaultProvider(): string | undefined;
   now?: () => number;
@@ -70,10 +75,29 @@ export function ledgerCost(rows: Pick<LedgerEntry, 'costUsd' | 'costUnknown' | '
   return { usd, estimated };
 }
 
+/** A partial sum makes a short conversation look artificially cheap. */
+export function speechUsage(rows: Pick<LedgerEntry, 'costUsd' | 'costUnknown' | 'input' | 'output' | 'cacheRead' | 'cacheWrite'>[]) {
+  let total = 0, known = !!rows.length, unpriced = !rows.length;
+  for (const r of rows) {
+    const counts = [r.input, r.output, r.cacheRead ?? 0, r.cacheWrite ?? 0];
+    const valid = counts.every(v => Number.isSafeInteger(v) && v! >= 0) && counts.some(v => v! > 0);
+    if (!valid) known = false;
+    else total += r.input! + r.output! + (r.cacheRead ?? 0) + (r.cacheWrite ?? 0);
+    if (r.costUnknown ? !valid : !Number.isFinite(r.costUsd)) unpriced = true;
+  }
+  return { ...ledgerCost(rows), tokens: known ? total : undefined, unpriced };
+}
+
 export function buildPrompt(bot: Bot, routine: Routine, state: RoutineState, memories: string[], checkpointFile: string): string {
   const c = bot.charter;
+  // Reuse the private memory search order. Never truncate the current job,
+  // source restrictions, checkpoint, policy or personality.
+  const notes = [...new Set(memories.filter(Boolean))];
+  const score = relevance(routine.name + ' ' + routine.prompt);
+  const allowance = Math.floor(3600 / Math.max(1, notes.length));
   return [
     `你是「${bot.name}」。${c.role}`,
+    bot.persona ? `你的性格与表达风格（不改变权限或职责）：${JSON.stringify(bot.persona)}` : '',
     c.audience ? `服务对象：${c.audience}` : '',
     c.sources.length ? `只用这些来源：${c.sources.join('、')}` : '',
     c.report ? `报告格式：${c.report}` : '',
@@ -81,7 +105,7 @@ export function buildPrompt(bot: Bot, routine: Routine, state: RoutineState, mem
     '', `## 这次要做的（例行「${routine.name}」）`, routine.prompt,
     '', '## 上次的结论', state.lastSummary || '无',
     '', '## 检查点（上次没做完的从这里接着）', state.checkpoint || '无',
-    '', '## 你记住的', ...(memories.length ? memories.map((m) => `- ${m}`) : ['- 无']),
+    '', '## 你记住的', ...(notes.length ? notes.map((m) => `- ${excerpt(m, allowance, score)}`) : ['- 无']),
     '', '## 规则',
     // the gate lets the Write tool into the bot's own state/ but asks for any shell command naming the bots dir
     `- 长任务每完成一步就用 Write 工具把进度写进 ${checkpointFile}（覆盖写），做完后用 Write 把它写成空的。`,
@@ -94,14 +118,27 @@ export function buildPrompt(bot: Bot, routine: Routine, state: RoutineState, mem
   ].filter((l, i, a) => l !== '' || (i > 0 && a[i - 1] !== '')).join('\n');
 }
 
-const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
-const waitStarted = async (r: AgentDriver, signal?: AbortSignal) => {
-  for (let i = 0; i < 60 && r.state === 'starting' && !signal?.aborted; i++) await sleep(500);
+/** Wake on the driver's event, including synchronous readiness and abort.
+ * A polling interval used to tax every new member, even on a fast local model. */
+export const waitStarted = (r: AgentDriver, signal?: AbortSignal) => {
+  if (r.state !== 'starting' || signal?.aborted) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      r.off('state', onState);
+      resolve();
+    };
+    const timer = setTimeout(finish, 30_000);
+    const onState = (s: string) => { if (s !== 'starting') finish(); };
+    r.on('state', onState);
+    signal?.addEventListener('abort', finish, { once: true });
+  });
 };
 
 type Outcome = { isError: boolean; text: string; timedOut?: boolean; stopped?: boolean; died?: string };
 /** the turn's result; or the timeout / the stop / the process dying, whichever comes first */
-function waitResult(r: AgentDriver, timeoutMs: number, signal?: AbortSignal): Promise<Outcome> {
+export function waitResult(r: AgentDriver, timeoutMs: number, signal?: AbortSignal): Promise<Outcome> {
   return new Promise((resolve) => {
     let done = false;
     const end = (o: Outcome) => {
@@ -111,7 +148,13 @@ function waitResult(r: AgentDriver, timeoutMs: number, signal?: AbortSignal): Pr
       resolve(o);
     };
     const t = setTimeout(() => end({ isError: true, text: '', timedOut: true }), timeoutMs);
-    const onMsg = (m: any) => { if (m?.type === 'result') end({ isError: !!m.is_error, text: typeof m.result === 'string' ? m.result : '' }); };
+    const onMsg = (m: any) => {
+      if (m?.type !== 'result') return;
+      const reason = turnStop(m);
+      const complete = reason === 'done' || reason === 'failed';
+      end({ isError: reason !== 'done', stopped: reason === 'cancelled',
+        text: complete ? (typeof m.result === 'string' ? m.result : '') : stopMessage(reason) });
+    };
     const onState = (s: string, error?: string) => { if (s === 'closed' || s === 'error') end({ isError: true, text: '', died: error || s }); };
     const onAbort = () => end({ isError: true, text: '', stopped: true });
     r.on('message', onMsg);
@@ -122,7 +165,7 @@ function waitResult(r: AgentDriver, timeoutMs: number, signal?: AbortSignal): Pr
 
 const drafts = (text: string) => [...text.matchAll(/<draft>([\s\S]*?)<\/draft>/g)].map((m) => m[1].trim()).filter(Boolean);
 /** only a Claude SessionRunner opened with `gated` answers every tool call through `gate` (Codex / ACP drivers ignore it) */
-const honoursGate = (r: AgentDriver) => r.info?.agent === 'claude' && (r as AgentDriver & { gated?: boolean }).gated === true;
+export const honoursGate = (r: AgentDriver) => r.info?.agent === 'claude' && (r as AgentDriver & { gated?: boolean }).gated === true;
 
 /** a relay / source that can't serve the model (Task 22: new-api's 503 "No available channel for model … under group …") */
 const NO_MODEL = /no available channel|no channel for model|model_not_found|model[\s\S]{0,80}\b(?:not (?:available|found|supported)|does not exist)|无可用渠道|没有可用的?渠道|模型不存在/i;
@@ -229,17 +272,21 @@ export async function runRoutine(d: PipelineDeps, bot: Bot, routine: Routine, tr
   if (o.signal?.aborted) { await close(); return stopped(); }
 
   let res: Outcome;
+  const end = new AbortController();
   try {
+    if (runner.state === 'starting' || runner.state === 'closed' || runner.state === 'error') throw new Error(tr('Bot 启动失败，请检查模型来源'));
+    const pending = waitResult(runner, (routine.timeoutMin ?? RUN_TIMEOUT_MIN) * 60_000,
+      o.signal ? AbortSignal.any([end.signal, o.signal]) : end.signal);
     if (o.resume) {
       for (const a of o.resume.approved) g.approveOnce(a.toolName, a.input);
       runner.send(tr('你之前要做的「{summary}」已经批准，现在执行它，然后接着完成例行任务。', { summary: o.resume.approved.map((a) => summarize(a.toolName, a.input)).join('」「') }));
     } else {
       runner.send(buildPrompt(bot, routine, d.store.stateOf(bot.id, routine.id), d.memories(bot.id, routine.name).slice(0, 8), checkpointFile));
     }
-    res = await waitResult(runner, (routine.timeoutMin ?? RUN_TIMEOUT_MIN) * 60_000, o.signal);
+    res = await pending;
   } catch (e) {
     res = { isError: true, text: '', died: e instanceof Error ? e.message : String(e) };
-  }
+  } finally { end.abort(); }
   if (res.timedOut || res.stopped) await runner.interrupt({ closing: true }).catch(() => { /* gone */ });
   await close();
   run.sessionId = runner.sessionId;

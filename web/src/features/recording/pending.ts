@@ -4,14 +4,40 @@ import type { PendingRecording } from './recorder';
 
 export type Frame = { mediaType: 'image/jpeg'; data: string };
 /** frames: taken (possibly trimmed by the user); undefined = still being taken; framesFailed = could not be taken */
-export type ComposerRecording = PendingRecording & { frames?: Frame[]; framesFailed?: boolean };
+export type ComposerRecording = PendingRecording & {
+  frames?: Frame[];
+  framesFailed?: boolean;
+  /** Local undo only. Array snapshots share the original JPEGs and never enter sendRecordings. */
+  priorFrames?: Frame[][];
+};
 
-export function withFrames(list: readonly ComposerRecording[], id: string, frames: Frame[] | null): ComposerRecording[] {
-  return list.map((r) => (r.id !== id ? r : frames ? { ...r, frames, framesFailed: false } : { ...r, frames: undefined, framesFailed: true }));
+export function withFrames(list: readonly ComposerRecording[], id: string, frames: Frame[] | null, durationMs?: number): ComposerRecording[] {
+  return list.map((r) => {
+    if (r.id !== id || framesState(r) !== 'pending') return r;
+    return { ...r, ms: durationMs ?? r.ms, frames: frames ?? undefined, framesFailed: frames === null };
+  });
 }
 
-export function withoutFrame(list: readonly ComposerRecording[], id: string, index: number): ComposerRecording[] {
-  return list.map((r) => (r.id === id && r.frames ? { ...r, frames: r.frames.filter((_, i) => i !== index) } : r));
+/** No index = keep just the video. Undo restores the last selection, including any earlier omissions. */
+export function withoutFrame(list: readonly ComposerRecording[], id: string, index?: number): ComposerRecording[] {
+  return list.map((r) => {
+    if (r.id !== id || !r.frames?.length || (index != null && !r.frames[index])) return r;
+    const next = index == null ? [] : r.frames.filter((_, i) => i !== index);
+    return { ...r, frames: next, priorFrames: [...(r.priorFrames ?? []), r.frames] };
+  });
+}
+
+export function restoreFrames(list: readonly ComposerRecording[], id: string): ComposerRecording[] {
+  return list.map((r) => {
+    if (r.id !== id || !r.priorFrames?.length) return r;
+    return { ...r, frames: r.priorFrames.at(-1), priorFrames: r.priorFrames.slice(0, -1) };
+  });
+}
+
+/** The user stopped the first pass before any pictures existed, or decoding failed. */
+export function retryFrames(list: readonly ComposerRecording[], id: string): ComposerRecording[] {
+  return list.map((r) => r.id === id && !r.frames?.length && !r.priorFrames?.length && framesState(r) !== 'pending'
+    ? { ...r, frames: undefined, framesFailed: undefined } : r);
 }
 
 /** What a recording sends: its shown frames ('ready'), none because they could not be taken ('failed'), or not yet taken ('pending'). */

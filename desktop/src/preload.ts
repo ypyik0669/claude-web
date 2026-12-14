@@ -64,6 +64,7 @@ contextBridge.exposeInMainWorld('desktop', {
   onZoom: on('desktop:zoom'),
   // the built-in browser: a page's new window arrives as a new tab; a picture of one of its pages
   onBrowserPopup: on('desktop:browserPopup'),
+  guestCanSleep: (id: number) => ipcRenderer.invoke('desktop:browser:canSleep', id),
   captureGuest: (id: number) => ipcRenderer.invoke('desktop:browser:capture', id),
   // a file:/// page the app opens in it next (file-guard.ts: any other file: load there is refused)
   allowFileOnce: (url: string) => ipcRenderer.invoke('desktop:browser:allowFile', url),

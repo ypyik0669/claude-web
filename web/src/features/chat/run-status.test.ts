@@ -40,6 +40,13 @@ describe('runStatus: what the tab on the composer says while a turn is in flight
     expect(runStatus(conv([tool('t1', 'Bash', { command: 'npm run build -w web' })]), 'running', label)).toMatchObject({ kind: 'tool', text: '运行命令:', target: 'npm run build -w web' });
   });
 
+  it('shows the same literal file as a shell read in the timeline and keeps the actual command', () => {
+    const command = "/bin/zsh -lc 'cat backend/agent.go'";
+    const c = conv([tool('t1', 'Bash', { command })]);
+    expect(runStatus(c, 'running', label)).toMatchObject({ text: '读取文件:', target: 'agent.go' });
+    expect(c.toolIndex.get('t1')?.input.command).toBe(command);
+  });
+
   it('a tool without a verb of its own goes by its name; one without an argument has no target', () => {
     expect(runStatus(conv([tool('t1', 'mcp__x__do', {})]), 'running', label)).toMatchObject({ kind: 'tool', text: 'mcp__x__do', target: '' });
     expect(runStatus(conv([tool('t1', 'ExitPlanMode', {})]), 'running', label)).toMatchObject({ text: '请求批准计划', target: '' });

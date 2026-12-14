@@ -4,18 +4,23 @@ import { tr } from '@/i18n';
 
 export const INFO_CARDS = ['env', 'context', 'connectors', 'changes', 'background', 'pins'] as const;
 export type InfoCard = (typeof INFO_CARDS)[number];
-export interface InfoLayout { order: InfoCard[]; collapsed: InfoCard[] }
+export interface InfoLayout { order: InfoCard[]; collapsed: InfoCard[]; autoFold?: InfoCard[] }
+const AUTO_FOLD: InfoCard[] = ['connectors', 'changes', 'background'];
 
 const isCard = (x: unknown): x is InfoCard => typeof x === 'string' && (INFO_CARDS as readonly string[]).includes(x);
 
 /** The stored layout, repaired: unknown ids dropped, duplicates removed, cards added since appended. */
 export function normInfoLayout(v: unknown): InfoLayout {
-  const o = (v && typeof v === 'object' ? v : {}) as { order?: unknown; collapsed?: unknown };
+  const o = (v && typeof v === 'object' ? v : {}) as { order?: unknown; collapsed?: unknown; autoFold?: unknown };
   const order = [...new Set((Array.isArray(o.order) ? o.order : []).filter(isCard))];
   for (const c of INFO_CARDS) if (!order.includes(c)) order.push(c);
   // folded by default: the context breakdown is long (the official app opens it on a click)
   const collapsed = Array.isArray(o.collapsed) ? [...new Set(o.collapsed.filter(isCard))] : ['context' as InfoCard];
-  return { order, collapsed };
+  // Existing saved layouts are manual choices. For a new layout only hide these bodies while empty.
+  const autoFold = Array.isArray(o.autoFold)
+    ? [...new Set(o.autoFold.filter(isCard))].filter((card) => AUTO_FOLD.includes(card) && !collapsed.includes(card))
+    : Array.isArray(o.collapsed) ? [] : [...AUTO_FOLD];
+  return autoFold.length ? { order, collapsed, autoFold } : { order, collapsed };
 }
 
 /** `card` moved to where `before` is (null: to the end). */
@@ -37,8 +42,14 @@ export function nudgeCard(l: InfoLayout, card: InfoCard, dir: -1 | 1): InfoLayou
   return { ...l, order };
 }
 
-export function toggleCard(l: InfoLayout, card: InfoCard): InfoLayout {
-  return { ...l, collapsed: l.collapsed.includes(card) ? l.collapsed.filter((c) => c !== card) : [...l.collapsed, card] };
+export function cardFolded(l: InfoLayout, card: InfoCard, hasContent: boolean): boolean {
+  return l.collapsed.includes(card) || (!hasContent && !!l.autoFold?.includes(card));
+}
+
+export function toggleCard(l: InfoLayout, card: InfoCard, folded = l.collapsed.includes(card)): InfoLayout {
+  const autoFold = l.autoFold?.filter((c) => c !== card);
+  const collapsed = folded ? l.collapsed.filter((c) => c !== card) : [...l.collapsed, card];
+  return autoFold?.length ? { order: l.order, collapsed, autoFold } : { order: l.order, collapsed };
 }
 
 // ---------- the 上下文 card ----------

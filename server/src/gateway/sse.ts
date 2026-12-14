@@ -6,6 +6,7 @@ export interface SseEvent { event?: string; data: string }
 
 export class SseParser {
   private buf = '';
+  private offset = 0;
   private event: string | undefined;
   private data: string[] = [];
 
@@ -18,6 +19,7 @@ export class SseParser {
       const line = this.buf.slice(0, i);
       const len = this.buf[i] === '\r' && this.buf[i + 1] === '\n' ? 2 : 1;
       this.buf = this.buf.slice(i + len);
+      this.offset = 0;
       this.line(line, out);
     }
     return out;
@@ -28,15 +30,22 @@ export class SseParser {
     const out: SseEvent[] = [];
     if (this.buf) { this.line(this.buf, out); this.buf = ''; }
     this.line('', out);
+    this.offset = 0;
     return out;
   }
 
   private nextBreak(): number {
-    for (let i = 0; i < this.buf.length; i++) {
+    // A large Responses snapshot can span hundreds of chunks. Scan only
+    // the new bytes and recheck a trailing CR when the next chunk arrives.
+    for (let i = this.offset; i < this.buf.length; i++) {
       const c = this.buf[i];
       if (c === '\n') return i;
-      if (c === '\r') return i + 1 < this.buf.length ? i : -1;
+      if (c === '\r') {
+        this.offset = i;
+        return i + 1 < this.buf.length ? i : -1;
+      }
     }
+    this.offset = this.buf.length;
     return -1;
   }
 

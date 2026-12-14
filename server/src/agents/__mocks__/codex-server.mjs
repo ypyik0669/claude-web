@@ -170,7 +170,14 @@ rl.on('line', async (line) => {
     }
     case 'thread/start': reply({ thread: { id: 'thr-1', sessionId: 'thr-1', preview: '' }, model: 'gpt-5-codex', modelProvider: 'openai', cwd: m.params.cwd, approvalPolicy: m.params.approvalPolicy ?? 'untrusted', sandbox: {}, reasoningEffort: null }); break;
     case 'thread/resume': usageTotal = bd(900_000, 800_000, 0, 5_000); reply({ thread: { id: m.params.threadId }, model: 'gpt-5-codex' }); break;
-    case 'model/list': reply({ data: [{ id: 'gpt-5-codex', model: 'gpt-5-codex', displayName: 'GPT-5 Codex', description: '', hidden: false, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], isDefault: true }], nextCursor: null }); break;
+    case 'model/list': {
+      if (m.params?.cursor === 'astra') {
+        reply({ data: [{ id: 'gpt-6.3-astra', supportedReasoningEfforts: ['high', 'ultra', { reasoningEffort: 'persistent' }] }], nextCursor: null });
+        break;
+      }
+      reply({ data: [{ id: 'gpt-5-codex', model: 'gpt-5-codex', displayName: 'GPT-5 Codex', description: '', hidden: false, supportedReasoningEfforts: [{ reasoningEffort: 'medium' }], isDefault: true }], nextCursor: process.env.CW_MOCK_SECOND_PAGE ? 'astra' : null });
+      break;
+    }
     case 'turn/start': {
       const threadId = m.params.threadId;
       const text = m.params.input.map((i) => i.text ?? '').join('');
@@ -228,6 +235,18 @@ rl.on('line', async (line) => {
         notify('item/completed', { threadId, turnId: 'turn-1', item: { type: 'contextCompaction', id: 'cc-1' } });
         notify('thread/compacted', { threadId, turnId: 'turn-1' });
       }
+      if (text.includes('COMPACTREVERSE')) {
+        const here = { threadId, turnId: 'turn-1' };
+        for (const id of ['first', 'second']) {
+          const event = { ...here, item: { type: 'contextCompaction', id } };
+          notify('item/started', event);
+          notify('thread/compacted', here);
+          notify('item/completed', event);
+          notify('item/completed', event);
+        }
+        notify('item/completed', { ...here, threadId: 'thr-subagent', item: { type: 'contextCompaction', id: 'child' } });
+      }
+      if (text.includes('COMPACTLEGACY')) notify('thread/compacted', { threadId, turnId: 'turn-1' });
       // a sub-agent thread's usage arrives on the same connection: it is not this thread's turn
       notify('thread/tokenUsage/updated', { threadId: 'thr-subagent', turnId: 'turn-x', tokenUsage: { total: bd(777_000, 1, 0, 5), last: bd(777_000, 1, 0, 5), modelContextWindow: 200000 } });
       for (const call of TURN_CALLS) {

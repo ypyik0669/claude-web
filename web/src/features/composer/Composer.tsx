@@ -1,6 +1,6 @@
 import { cloneElement, isValidElement, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ownClaudeName } from '@/store/auth';
-import { ModeChangedError, useScopedSession, useStore } from '@/store';
+import { ModeChangedError, noteComposerInput, useScopedSession, useStore } from '@/store';
 import { ws } from '@/ws/client';
 import { desktop } from '@/desktop';
 import { basename, clsx, shortModel } from '@/util';
@@ -8,7 +8,7 @@ import { parsePeerId, policyOfModel, LIVE_FEATURES, type AgentKind, type Attachm
 import { MachineChip } from './MachineChip';
 import { machineOf } from './machine';
 import { installClaudeInWsl } from '@/features/remote/wsl-install';
-import { bundleParts, compressImage, expandDataTransfer, fmtSize, isLongPaste, pasteAsAttachment, uploadAttachment, type DroppedFile, type ExpandedFiles, type PendingBundle, type PendingImage } from '@/model/attachments';
+import { bundleParts, compressImage, expandDataTransfer, isLongPaste, pasteAsAttachment, uploadAttachment, type DroppedFile, type ExpandedFiles, type PendingBundle, type PendingImage } from '@/model/attachments';
 import { addPathRefs, isPathRef, planPaste, resolvePaste, snapshotPaste, splitDropped, type PasteResult } from './paste-files';
 import { AttachmentCard } from './AttachmentCard';
 import { dirsOff, withDir, withoutDir } from './extra-dirs';
@@ -20,7 +20,7 @@ import { openSideChat } from '@/features/chat/side-chat';
 import { useBots } from '@/features/bots/state';
 import { parseBtw } from '@/features/chat/side-chat-model';
 import { atQueryAt, pickAt } from './at-mention';
-import { NO_MENU, buildCommands, slashMenu, typedExactly } from './slash';
+import { NO_MENU, buildCommands, parsePersistent, slashMenu, typedExactly } from './slash';
 import { useSlashFallback } from './slash-fallback';
 import { SlashMenu } from './SlashMenu';
 import { RunCard } from '@/features/chat/RunCard';
@@ -32,14 +32,16 @@ import { attachmentFolderPath, joinPath, parentDir, projectRoots } from '@/featu
 import { Icon } from '@/ui/icons';
 import { imeComposing } from '@/ui/ime';
 import { haptic } from '@/ui/haptics';
-import { CATALOG, effortLevels, modelsFor } from '@catalog';
+import { CATALOG, effortLevels, modelsFor, supportsChatOnly } from '@catalog';
+import { Companions } from './Companions';
 import { usePaneCtx } from '@/store/paneContext';
 import { activeGroup } from '@/model/layout';
-import { sessionRefMarker } from '@/model/conversation';
+import { decodeAttachments, sessionRefMarker } from '@/model/conversation';
 import { SessionRefChip } from '@/features/chat/ChatView';
 import { REFERENCE_EVENT, handOver, type ReferenceDetail } from '@/features/sidebar/session-actions';
 import { ModelChip, type EffortSeg } from '@/features/models/ModelMenu';
 import { EffortChip, type EffortChipProps } from '@/features/models/EffortChip';
+import { SwarmReady } from '../swarm/SwarmReady';
 import { SubagentChip, subagentLabel } from '@/features/models/SubagentChip';
 import { subagentModelFor } from '../../../../server/src/models/subagent';
 import { OWN_PROVIDER, agentModels, effectiveRuntime, routingPolicyLabel, usableProfile, type AgentSource, type ModelMenuItem } from '@/features/models/menu';
@@ -70,15 +72,16 @@ import { FILL_EVENT, MENTION_EVENT, type FillDetail, type MentionDetail } from '
 import { mentionText } from './at-mention';
 import { filePayload } from '@/features/workbench/dnd';
 import { QUOTE_EVENT, withLine, withQuote, type QuoteDetail } from './quote';
+import { EngineNotice } from '@/features/home/EngineNotice';
 import { applyStarter, initialCwd } from '@/features/home/model';
 import { usePageOpen } from '@/features/sections';
 import { composerCovered } from './covered';
 import { glowing, sendFace } from './send-state';
 import { dateLocale, tr } from '@/i18n';
 import { ProcessGlyph } from '@/themes/ProcessGlyph';
-import { onRecorded, openPicker } from '@/features/recording/recorder';
-import { framesState, withFrames, withoutFrame, type ComposerRecording } from '@/features/recording/pending';
-import { extractKeyframes } from '@/features/recording/extract';
+import { onRecorded, onScreenshot, openPicker } from '@/features/recording/recorder';
+import { framesState, type ComposerRecording } from '@/features/recording/pending';
+import { RecordingAttachment } from '@/features/recording/RecordingAttachment';
 import { fmtDuration } from '@/features/recording/keyframes';
 import { pickFolder } from '@/ui/pick-folder';
 // review X1: the SSH dialog loads when it is opened
@@ -173,10 +176,15 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   // 交给常开机器继续 (stage F1): handed to another machine, read-only here
   const handedOff = useStore((s) => (active ? s.sessionMeta[active.sessionId]?.handedOff : undefined));
   const ta = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState(welcome ? '' : active?.draft ?? '');
+  const statsTrigger = useRef<HTMLButtonElement>(null);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const draft = useStore(s => !welcome && active ? s.open[active.sessionId]?.draft : undefined);
+  const [text, setText] = useState(draft ?? '');
   const [imgs, setImgs] = useState<PendingImage[]>([]);
+  const [modelOpen, setModelOpen] = useState(0);
   const [subOpen, setSubOpen] = useState(0);
   const [effortOpen, setEffortOpen] = useState(0);
+  const [lastFixed, setLastFixed] = useState<{ scope: string; level: EffortLevel }>();
   const [atts, setAtts] = useState<AttachmentRef[]>([]); // inline text attachments
   // a picture with its words, one chip (the browser's 页面标注): handed over through the store's inbox
   const [bundles, setBundles] = useState<PendingBundle[]>([]);
@@ -207,7 +215,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   const settings = useStore((s) => s.settings);
   // an explicit 「新对话默认权限」 (settings, or 「设为新对话的默认…」 in the permission menu) wins over the last one used
   const defaultMode = settings['ui.defaultMode'] as PermissionMode | undefined;
-  const [wMode, setWMode] = useState<PermissionMode>(() => defaultMode || (localStorage.getItem('cw.lastMode') as PermissionMode) || 'default');
+  const [chosenMode, setWMode] = useState<PermissionMode>(() => defaultMode || (localStorage.getItem('cw.lastMode') as PermissionMode) || 'default');
   const modeTouched = useRef(false);
   useEffect(() => { if (welcome && defaultMode && !modeTouched.current) setWMode(defaultMode); }, [welcome, defaultMode]);
   const [wEffort, setWEffort] = useState<EffortLevel | ''>('');
@@ -262,6 +270,9 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   const agent = wAgent !== 'claude' ? agents.find((a) => a.kind === wAgent) : undefined;
   const foreign = !!agent;
   const wKind: AgentKind = foreign ? wAgent : 'claude';
+  const agyModes: PermissionMode[] = ['default', 'acceptEdits', 'plan'];
+  const wModes = wKind === 'agy' ? agyModes : undefined;
+  const wMode = wModes && !wModes.includes(chosenMode) ? 'default' : chosenMode;
   // a remembered profile the chosen agent cannot use (or one since deleted) falls back to the agent's own login
   const engine = useStore((s) => s.engine);
   const gatewayView = useGatewayStatus();
@@ -301,7 +312,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   }, [welcome, foreign, wProvider, provider, providers, usableKey, settings.defaultProviderId, loggedIn]);
   // effort is per agent AND per model (Codex alone has `ultra`, Opus/Sonnet 4.6 have no `xhigh`); Claude on a provider,
   // on our engine: every model, native or through the prompt (claudeEffortView)
-  const wView = claudeEffortView({ agent: wKind, providers, providerId: wProvider, model: wModel, runtime: provider ? effectiveRuntime(provider, engine) : undefined });
+  const wView = claudeEffortView({ agent: wKind, providers, providerId: wProviderId, model: wModel, reported: agent?.reportedModels, agentDefault: agent?.model || undefined, runtime: provider ? effectiveRuntime(provider, engine) : undefined });
   const wEfforts = wView.levels;
   // a level picked for another model that this one lacks falls back to the default (not sent, not shown)
   const wEffortOk = wEffort && wEfforts.includes(wEffort) ? wEffort : undefined;
@@ -331,12 +342,12 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   // a session draft may arrive after mount (loadHistory → loadDraft); under a docked card those are words from
   // before it (the user's next message), not an answer to it (review M-9)
   useEffect(() => {
-    if (!welcome && active?.draft && !text) {
-      setText(active.draft);
-      if (seenRef.current && active.draft.trim()) setSeen({ carried: true });
+    if (draft && !text) {
+      setText(draft);
+      if (seenRef.current && draft.trim()) setSeen({ carried: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active?.draft]);
+  }, [draft]);
 
   const toggleVoice = () => {
     if (listening) { recRef.current?.stop(); return; }
@@ -446,10 +457,6 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   const slashAgent = welcome ? wKind : active?.info?.agent ?? (slashQuery === null ? undefined : sessions.find((x) => x.sessionId === active?.sessionId)?.agent) ?? 'claude';
   const slashCwd = slashQuery === null || slashAgent !== 'claude' || remote || (welcome ? !!(wPeer || wWsl) : !!active?.info?.wsl) ? null : welcome ? cwd.trim() : active?.cwd ?? '';
   const diskCommands = useSlashFallback(slashCwd);
-  const commands = useMemo(() => buildCommands(engineCommands, slashAgent === 'claude' ? diskCommands : undefined, welcome ? [] : [{ name: 'btw', description: tr('旁聊：问一个不进对话的小问题'), argumentHint: tr('问题'), source: 'builtin' }]), [engineCommands, diskCommands, slashAgent, welcome]);
-  const menu = useMemo(() => (slashQuery === null ? NO_MENU : slashMenu(commands, slashQuery)), [slashQuery, commands]);
-  const matches = menu.flat;
-  const palSel = Math.min(palIdx, Math.max(0, matches.length - 1));
   useEffect(() => setPalIdx(0), [slashQuery]);
   // @ file completion (phase 2 spec §4): the @word at the caret, the project's files matching it (not for a
   // conversation on another machine — its files are there)
@@ -482,7 +489,8 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   };
 
   const busy = !welcome && !!active && (active.state === 'running' || active.state === 'waiting' || active.state === 'starting');
-  const canSend = (text.trim().length > 0 || imgs.length > 0 || atts.length > 0 || bundles.length > 0 || files.length > 0 || refs.length > 0 || recordings.length > 0) && !starting && !upload && !disabled;
+  const sampling = recordings.some((r) => framesState(r) === 'pending');
+  const canSend = !sampling && (text.trim().length > 0 || imgs.length > 0 || atts.length > 0 || bundles.length > 0 || files.length > 0 || refs.length > 0 || recordings.length > 0) && !starting && !upload && !disabled;
   // a permission / question / plan card docked above the box (redesign phase 5): words typed here are its 拒绝理由 /
   // 修改意见 — sending them denies with them (the old card's reason field, same response); an empty Enter presses the
   // card's main button (允许一次 ↵). What exactly Enter does is `dockAction` (review I3: not in a card's first 600 ms,
@@ -544,7 +552,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   const dockClick = docked ? dockAction(docked, { text, attachments: hasAttachments, seen: seenRef.current, now: Date.now() }) : 'send';
   // words from before the card that an Enter queued: the card offers a button to answer with them instead, while
   // that message is still waiting in the queue (sent already → nothing to take back)
-  const queuedOffer = docked && seenRef.current?.queued && active?.queue.some((q) => q.id === seenRef.current?.queued?.id) ? seenRef.current.queued : undefined;
+  const queuedOffer = docked && !docked.acp && seenRef.current?.queued && active?.queue.some((q) => q.id === seenRef.current?.queued?.id) ? seenRef.current.queued : undefined;
   const dockNote = !docked ? undefined
     : enterNote?.requestId === docked.requestId && !text.trim() ? DOCK_ENTER_IGNORED[enterNote.why]
     : dockClick === 'blocked' ? DOCK_BLOCKED
@@ -593,6 +601,32 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   // 右键 → 引用到输入框 (quote.ts): the same composer as for REFERENCE_EVENT above takes the selection as `> …`
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  // When the client couldn't start, the question is still in the local transcript. Only this
+  // window's most recent send can be put back, and only into an empty box. Never resend on login.
+  const recoverable = !welcome && !remote && !disabled && !text && !hasAttachments && !upload && !listening
+    && active?.info?.agent === 'agy' && active.state === 'error' && active.lastSent
+    && active.lastSent.id === active.conv.items.at(-1)?.id ? active.lastSent : undefined;
+  const restoreQuestion = () => {
+    if (!recoverable || textRef.current) return;
+    const parsed = decodeAttachments(recoverable.text);
+    const sessions = parsed.attachments.flatMap((a) => a.kind === 'session' && a.sessionId ? [{ id: a.sessionId, title: a.name }] : []);
+    // Rebuild only a suffix added by withRefs. A literal example of a marker in the text stays text.
+    const suffix = sessions.map((s) => sessionRefMarker(s.id, s.title)).join('\n');
+    const split = !!suffix && recoverable.text === (parsed.text ? parsed.text + '\n\n' : '') + suffix;
+    onChange(split ? parsed.text : recoverable.text);
+    if (split) setRefs(sessions);
+    setImgs((recoverable.images ?? []).map((im) => ({ ...im, url: `data:${im.mediaType};base64,${im.data}` })));
+    setAtts(recoverable.attachments ?? []);
+    ta.current?.focus();
+  };
+  // A group reply is staged as a quote in one private bot's composer. Only the user can send it.
+  const roomQuote = useBots((s) => bot && active && s.roomQuote?.sessionId === active.sessionId ? s.roomQuote : undefined);
+  useEffect(() => {
+    if (!roomQuote || !visible || disabled || roomQuote !== useBots.getState().roomQuote) return;
+    useBots.setState({ roomQuote: undefined });
+    onChangeRef.current(withQuote(textRef.current, roomQuote.text));
+    requestAnimationFrame(() => { const el = ta.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+  }, [roomQuote, disabled, visible]);
   useEffect(() => {
     const on = (ev: Event) => {
       const d = (ev as CustomEvent<QuoteDetail>).detail;
@@ -644,12 +678,12 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   /** a phone: a tick under the finger as a message leaves the box (UI refresh §8 触感) */
   const sendTick = () => { if (useStore.getState().mobile) haptic('tap'); };
 
-  // 录屏: this box's own recordings (the welcome page's are 'welcome'); the built-in browser's go elsewhere
-  const recTarget = welcome ? 'welcome' : active?.sessionId ?? '';
+  // Two visible welcome pages or copies of one conversation must never both receive the same capture.
+  const recTarget = `draft:${dockScope}:${welcome ? 'welcome' : active?.sessionId ?? ''}`;
+  useEffect(() => onScreenshot(recTarget, (image) => setImgs((cur) => [...cur, image])), [recTarget]);
   useEffect(() => onRecorded((r) => {
     if (r.target !== recTarget) return;
     setRecordings((cur) => [...cur, r]);
-    extractKeyframes(r.blob, r.ms).then((fs) => setRecordings((cur) => withFrames(cur, r.id, fs)), () => setRecordings((cur) => withFrames(cur, r.id, null)));
   }), [recTarget]);
   /** each recording: the video uploaded into the conversation's folder, its keyframes as pictures, a line saying so */
   const sendRecordings = async (sid: string, recs: ComposerRecording[]) => {
@@ -660,12 +694,9 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     for (const r of recs) {
       const up = await uploadAttachment(sid, r.blob, `recordings/rec-${r.start}.${r.ext}`);
       refs2.push({ kind: 'file', name: tr('录屏 {d}.{ext}', { d: fmtDuration(r.ms), ext: r.ext }), path: up.path, size: up.size });
-      // the frames shown under the chip (the user may have removed some); still being taken: take them now
-      let frames: { mediaType: string; data: string }[] = [];
-      const st = framesState(r);
-      if (st === 'ready') frames = r.frames!;
-      else if (st === 'pending') { try { frames = await extractKeyframes(r.blob, r.ms); } catch { failedFrames = true; } }
-      else failedFrames = true;
+      // The visible frames are final. Never sample a second time after the user removes a frame.
+      const frames = r.frames ?? [];
+      if (r.framesFailed) failedFrames = true;
       lines.push(frames.length ? tr('（附了一段录屏，视频在 {path}；下面的图片是从里面挑的关键帧）', { path: up.path }) : tr('（附了一段录屏，视频在 {path}）', { path: up.path }));
       images.push(...frames);
     }
@@ -674,8 +705,27 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   };
   const withPrefix = (prefix: string, body: string) => (prefix ? (body ? `${prefix}\n${body}` : prefix) : body);
 
+  // Sending replaces the welcome tile and its textarea. Continue in its successor only
+  // if it is still in front and no menu, dialog, other pane or field took the focus.
+  const continueHere = (id: string) => {
+    if (!target || mobile) return;
+    requestAnimationFrame(() => {
+      const s = useStore.getState();
+      if (s.mobile || document.activeElement !== document.body) return;
+      const g = activeGroup(s.layout);
+      const p = g.panes[target.paneId];
+      const t = p?.tiles.find((x) => x.id === target.tileId);
+      if (!p || t?.kind !== 'chat' || g.focusedPaneId !== target.paneId || (p.activeTileId ?? p.tiles[0]?.id) !== t.id || t.sessionId !== id) return;
+      const el = document.querySelector<HTMLTextAreaElement>(`.pane.focused[data-pane-id="${CSS.escape(target.paneId)}"] .composer[data-session="${CSS.escape(id)}"] .composer-box textarea`);
+      if (el?.getClientRects().length && !el.closest('[inert], [hidden]')) el.focus({ preventScroll: true });
+    });
+  };
   const doSend = async () => {
     if (!canSend) return;
+    if (welcome && wChatOnly && (wPeer || wWsl || !supportsChatOnly(wKind))) {
+      toast(tr('当前选择无法关闭所有工具，请选本机的 Claude，或者手动关闭「只聊天」。'));
+      return;
+    }
     const act = docked ? dockAction(docked, { text, attachments: hasAttachments, seen: seenRef.current, now: Date.now() }) : 'send';
     if (act === 'deny') { denyDocked(); return; }
     if (act === 'blocked') { toast(DOCK_BLOCKED); return; }
@@ -684,9 +734,32 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     const btw = parseBtw(text);
     if (btw !== null && active && !welcome) { openSideChat(active.sessionId, btw || undefined); setText(''); setDraft(active.sessionId, ''); return; }
     // words from before the card go out as an ordinary (queued) message; the card then offers to take them back
-    const requeue = !!docked && !!seenRef.current?.carried && !hasAttachments && !imgs.length && !isSlashCommand(text);
-    const t = text;
-    if (/^\/goal\s+\S/.test(t.trim())) {
+    const requeue = !!docked && !docked.acp && !!seenRef.current?.carried && !hasAttachments && !imgs.length && !isSlashCommand(text);
+    const shortcut = parsePersistent(text);
+    if (shortcut) {
+      if (!persistentControl) {
+        // A user or plugin command of the same name is still usable on another agent.
+        if (!commands.some(c => c.name === 'persistent')) { toast(tr('当前模型不支持 Persistent。请选择支持该模式的 GPT 或 Codex 模型。')); return; }
+      } else {
+        if (busy || swapping || docked) { toast(tr('请等当前任务结束后再切换 Persistent。')); return; }
+        const level = shortcut.enable ? 'persistent' : persistentControl.restore;
+        if (shortcut.enable !== persistentControl.on) {
+          if (liveOk) {
+            // The task must never start in the old mode after a failed or delayed switch.
+            setStarting(true);
+            try {
+              await ws.request({ kind: 'session.setEffort', sessionId: active!.sessionId, effort: level });
+              persistentControl.remember(level);
+            } catch (e: any) { toast(e.message); return; }
+            finally { setStarting(false); }
+            if (ta.current?.value !== text) return;
+          } else persistentControl.change(level);
+        }
+        if (!shortcut.prompt) { onChange(''); return; }
+      }
+    }
+    const t = shortcut && persistentControl ? shortcut.prompt : text;
+    if (!shortcut && /^\/goal\s+\S/.test(t.trim())) {
       // the text stays: the user may still want to send it as a plain message, or copy it over there
       if (remote) { toast(REMOTE_GOAL); return; }
       const objective = t.trim().replace(/^\/goal\s+/, '');
@@ -716,13 +789,15 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
       if (wWsl) return void startOnWsl();
       let providerId = provider ? provider.id : 'claude';
       let model = wModel || undefined;
-      let effort = wEffortOk;
+      const persistentTask = shortcut?.enable && !!persistentControl;
+      let effort: EffortLevel | undefined = persistentTask ? 'persistent' : wEffortOk;
       // the Claude account is logged out: this would only come back as 「Not logged in」 — connect a model (or pick
       // one already added) and the message goes out on it; closing the dialog keeps the text (the same ask as every
       // other way into a new conversation, new-conversation.ts)
       const ready = await withUsableModel({ providerId, model, agent: foreign ? wAgent : undefined }, 'send');
       if (!ready) return;
       if (ready.providerId !== providerId) {
+        if (persistentTask) { toast(tr('来源已更换，请重新选择支持 Persistent 的模型再发送。')); return; }
         providerPicked.current = true;
         setWProvider(ready.providerId);
         setWModel('');
@@ -739,7 +814,8 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
         localStorage.setItem('cw.lastProvider', providerId);
         localStorage.setItem('cw.lastAgent', wAgent);
         if (wAgent !== 'claude' && !agent) throw new Error(tr('选中的 agent 已不可用'));
-        const id = await openSession({ cwd: cwd.trim(), model, permissionMode: wMode, effort, ultracode: wUltracode && wUltra ? true : undefined, subagentModel: foreign ? undefined : wSubModel, worktree: wWorktree || undefined, providerId, features: foreign ? {} : wChatOnly ? { chatOnly: true } : featDefaults, agent: foreign ? wAgent : undefined, ...(wDirs.length && !dirsWhy ? { extraDirs: [...wDirs] } : {}) }, target);
+        const id = await openSession({ cwd: cwd.trim(), model, permissionMode: wMode, effort, ultracode: !persistentTask && wUltracode && wUltra ? true : undefined, subagentModel: foreign ? undefined : wSubModel, worktree: wWorktree || undefined, providerId, features: wChatOnly ? { chatOnly: true } : foreign ? {} : featDefaults, agent: foreign ? wAgent : undefined, ...(wDirs.length && !dirsWhy ? { extraDirs: [...wDirs] } : {}) }, target);
+        continueHere(id);
         setWChatOnly(false);
         setWDirs(NO_DIRS); // they are that conversation's now (its 环境 card lists them)
         // what is asked for anew for every conversation (操控电脑) is off again for the next one
@@ -967,6 +1043,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     setStarting(true);
     try {
       const id = await openSession({ cwd: cwd.trim(), env: { kind: 'wsl', distro: wWsl }, permissionMode: wMode, worktree: wWorktree || undefined }, target);
+      continueHere(id);
       await send(id, withRefs(t), imgs.map(({ mediaType, data }) => ({ mediaType, data })), false, []);
       setRefs([]);
       saveDraft('welcome', '');
@@ -983,6 +1060,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     setStarting(true);
     try {
       const id = await openSession({ peer: wPeer, cwd: cwd.trim(), permissionMode: wMode, worktree: wWorktree || undefined }, target);
+      continueHere(id);
       await send(id, withRefs(t), imgs.map(({ mediaType, data }) => ({ mediaType, data })), false, []);
       setRefs([]);
       saveDraft('welcome', '');
@@ -1028,10 +1106,15 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   const liveProvider = info?.providerId && info.providerId !== 'claude' ? info.providerId : 'claude';
   // a conversation already going with nothing to send on (spec 2026-10-26 §2.4): the Claude account logged out, or
   // its profile deleted since — the 添加来源 line shows over the box (on this machine's Claude conversations only)
-  const convProvider = info?.providerId ?? (active ? sessionMeta[active.sessionId]?.providerId : undefined) ?? 'claude';
+  // The warning, model chip and next send must agree, including an unsent choice on an imported conversation.
+  const cont = inClaude && active ? sessionMeta[active.sessionId]?.continuedAs : undefined;
+  const nextPick = active && !welcome && !liveOk && !disabled && active.state !== 'starting'
+    ? resumeView(active, !inClaude ? sessionMeta[active.sessionId] : cont ? sessionMeta[cont] ?? {} : { providerId: (settings.defaultProviderId as string | undefined) || 'claude' }, remote ? undefined : defaultMode, inClaude ? undefined : serverMode)
+    : undefined;
+  const convProvider = nextPick?.providerId ?? liveProvider;
   // the status strip's 「not logged in」 chip already offers 添加来源 (and resends): then only it shows
   const stripAsks = useStore((s) => (active ? noLoginChipShown(s.open[active.sessionId]) : false));
-  const liveNoSource = !welcome && !!active && !remote && !disabled && sessionAgent === 'claude' && !stripAsks
+  const liveNoSource = (liveOk || nextPick) && !welcome && !!active && !remote && !disabled && sessionAgent === 'claude' && !stripAsks
     && (convProvider === 'claude' ? needsModel({ provider: 'claude', foreignAgent: false, loggedIn }) : providers.length > 0 && !providers.some((p) => p.id === convProvider)); // (an empty list may just not be loaded yet)
   const liveAgentDefault = liveAgent !== 'claude' ? agents.find((a) => a.kind === liveAgent)?.model || undefined : undefined;
   // the account's default model by name for a chip with no model (final review §9 #2): this conversation's CLI says
@@ -1045,7 +1128,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     if (act.kind === 'error') { toast(act.message); return false; }
     if (act.kind === 'setModel') {
       // with the provider this pick was for: a switch from another window in between drops it (server-side check)
-      try { await ws.request({ kind: 'session.setModel', sessionId: active.sessionId, model: act.model, providerId: remote ? undefined : liveProvider }); toast(switchedNote(it.label, active.conv.items.length > 0), true); return true; } catch (e: any) { toast(e.message); return false; }
+      try { await ws.request({ kind: 'session.setModel', sessionId: active.sessionId, model: act.model, providerId: remote ? undefined : liveProvider }); toast(switchedNote(it.label, liveAgent !== 'agy' && active.conv.items.length > 0), true); return true; } catch (e: any) { toast(e.message); return false; }
     }
     if (act.kind === 'handover') {
       // the same hand-over as ··· 「交给其它 Agent 继续」 (same confirm, same refresh), on the picked model
@@ -1091,6 +1174,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
       setWEffort('');
       return true;
     }
+    if (wEffort === 'persistent' && (wModel !== it.model || wProvider !== it.providerId)) setWEffort('');
     setWProvider(it.providerId);
     setWModel(it.model);
     return true;
@@ -1135,9 +1219,10 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   // box went with it (2026-11-17, a community user). Who can: extra-dirs.ts `dirsOff`.
   const dirsAgent: AgentKind = welcome ? wKind : sessionAgent;
   const dirsAgentInfo = dirsAgent !== 'claude' ? agents.find((a) => a.kind === dirsAgent) : undefined;
+  const onWsl = welcome ? !!wWsl : !!(active?.info?.wsl || (active && sessionMeta[active.sessionId]?.env?.kind === 'wsl'));
   const dirsWhy = dirsOff({
     remote: welcome ? !!wPeer : remote,
-    wsl: welcome ? !!wWsl : !!(active?.info?.wsl || (active && sessionMeta[active.sessionId]?.env?.kind === 'wsl')),
+    wsl: onWsl,
     chatOnly: welcome ? wChatOnly : liveChatOnly,
     protocol: dirsAgent === 'claude' ? 'claude' : dirsAgentInfo?.protocol ?? 'acp',
     agentName: dirsAgentInfo?.name ?? dirsAgent,
@@ -1175,16 +1260,16 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   const plus = (
     <PlusMenu claude={claudeHere} live={!welcome} remote={remote} disabled={disabled} plain={bot}
       features={welcome ? featDefaults : sessionFeatures} onFeatures={welcome ? setFeatures : setSessionFeatures} selfId={welcome ? undefined : active?.sessionId}
-      chatOnly={welcome ? wChatOnly : undefined} onChatOnly={welcome && claudeHere && !wPeer && !wWsl ? setWChatOnly : undefined}
+      chatOnly={welcome ? wChatOnly : undefined} onChatOnly={welcome && supportsChatOnly(wKind) && !wPeer && !wWsl ? setWChatOnly : undefined}
       onFiles={() => fileInput.current?.click()} onFolder={() => void addDir()} dirsOff={dirsWhy} onReference={addRef} onGoal={insertGoal} onSlash={insertSlash} onRecord={desktop?.captureSources && !remote ? () => openPicker(recTarget) : undefined} sessionId={!welcome && claudeHere ? active?.sessionId : undefined} />
   );
   // one round button that changes in place (UI refresh §6 「发送键」): faint with nothing to send, ink with something,
   // the stop square while a turn is in flight. Both glyphs are always there and cross-fade on `data-state`
   // (styles/composer.css); `.send.stop`, the labels and the titles are what they were as two buttons
-  const face = sendFace({ busy, canSend, working: starting || !!upload });
+  const face = sendFace({ busy, canSend, working: starting || !!upload || sampling });
   const send_ = (
     <button type="button" className={clsx('send', busy && 'stop')} data-id={BAR_ID.send} data-state={face} disabled={!busy && !canSend}
-      onClick={busy ? () => { if (active) void interrupt(active.sessionId); } : () => void doSend()} title={busy ? tr('中断 (Esc)') : tr('发送 (Enter)')} aria-label={busy ? tr('中断') : tr('发送')}>
+      onClick={busy ? () => { if (active) void interrupt(active.sessionId); } : () => { if (!mobile) ta.current?.focus({ preventScroll: true }); void doSend(); }} title={busy ? tr('中断 (Esc)') : sampling ? tr('正在取关键帧…') : tr('发送 (Enter)')} aria-label={busy ? tr('中断') : tr('发送')}>
       <span className="send-ic up" aria-hidden><Icon name="send" size={18} /></span>
       <span className="send-ic sq" aria-hidden />
       {face === 'working' && <ProcessGlyph process="start" className="send-glyph" />}
@@ -1221,6 +1306,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
         ownRelay={wRelay}
         agentDefault={agent?.model || undefined}
         otherAgents={otherAgents}
+        openSignal={modelOpen}
         onPick={pickWelcome}
       />
     );
@@ -1233,19 +1319,19 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     ultraOn = wUltracode && wUltra;
     effort = (
       <EffortChip
-        intelligence={{ levels: wEfforts, value: wEffortOk, defaultLevel: wView.defaultLevel, mode: wView.mode, onChange: (effort) => { const next = mergeResume({ effort: wEffort || undefined, ultracode: wUltra }, { effort }); setWEffort(effort); setWUltra(!!next.ultracode); } }}
-        ultracode={wUltracode ? { on: wUltra, onChange: setWUltra } : undefined}
+        intelligence={{ levels: wEfforts, persistence: wView.persistence, value: wEffortOk, defaultLevel: wView.defaultLevel, mode: wView.mode, onChange: (effort) => { const next = mergeResume({ effort: wEffort || undefined, ultracode: wUltra }, { effort }); setWEffort(effort); setWUltra(!!next.ultracode); } }}
+        ultracode={wUltracode ? { on: wUltra, onChange: (on) => { if (on && wEffort === 'persistent') setWEffort(''); setWUltra(on); } } : undefined}
       />
     );
-    permCycle.current = () => { modeTouched.current = true; setWMode(nextPermissionMode(wMode)); };
-    permission = <PermissionChip mode={wMode} onPick={(m) => { modeTouched.current = true; setWMode(m); }} />;
+    permCycle.current = () => { modeTouched.current = true; setWMode(nextPermissionMode(wMode, wModes)); };
+    permission = <PermissionChip available={wModes} mode={wMode} onPick={(m) => { modeTouched.current = true; setWMode(m); }} />;
   } else if (liveOk) {
     const ultraOk = info.supportsUltracode !== false && !!CATALOG[liveAgent]?.supportsUltracode;
     // a Claude conversation on this machine's own login (not a WSL distro's): the engine's list, with the relay's own
     // models it leaves out (the one it starts on, by name)
     const liveRelay = !remote && liveAgent === 'claude' && liveProvider === 'claude' && !info.wsl ? relaySetup : undefined;
     const liveModels = liveRelay ? withRelayModels(info.models, liveRelay) : info.models;
-    const liveView = claudeEffortView({ agent: liveAgent, providers, providerId: remote ? 'claude' : liveProvider, model: info.model, runtime: info.runtime });
+    const liveView = claudeEffortView({ agent: liveAgent, providers, providerId: remote ? 'claude' : liveProvider, model: info.model, reported: info.models, runtime: info.runtime });
     const defaultEffort = liveView.defaultLevel;
     const t = modelChipText({ agent: liveAgent, agentName: info.agentName, providers, providerId: remote ? 'claude' : liveProvider, providerName: info.providerName, model: info.model, builtin: (!remote && liveProvider === 'claude' && reportedFor(liveAgent)) || (liveProvider === 'claude' && liveModels?.length ? liveModels : undefined), agentDefault: liveAgentDefault, efforts: liveEfforts, effort: info.effort, defaultEffort, ultracode: ultraOk && !!info.ultracode, accountDefault });
     const remoteLabel = `${info.providerName ? `${info.providerName} / ` : ''}${info.models?.find((m) => m.value === info.model)?.displayName ?? (shortModel(info.model) || tr('模型'))}`;
@@ -1254,6 +1340,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     const routedNote = pol && routed ? { label: tr('{policy} → 实际：{model}', { policy: routingPolicyLabel(pol), model: routed.model }), title: tr('智能路由实际用的是 {label}（{reason}）{switched}', { label: routed.label, reason: routed.reason, switched: routed.switched ? tr('，这次换过候选') : '' }) } : undefined;
     model = (
       <ModelChip
+        openSignal={modelOpen}
         agent={liveAgent}
         current={{ providerId: remote ? 'claude' : liveProvider, model: info.model }}
         label={routedNote ? routedNote.label : remote ? remoteLabel : t.main}
@@ -1280,21 +1367,18 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     effort = (
       <EffortChip
         disabled={swapping}
-        intelligence={{ levels: liveEfforts, value: info.effort, defaultLevel: defaultEffort, mode: liveModel?.effortMode ?? liveView.mode, onChange: setEffort }}
+        intelligence={{ levels: liveEfforts, persistence: liveAgent === 'codex' ? 'codex' : liveView.persistence, value: info.effort, defaultLevel: defaultEffort, mode: liveModel?.effortMode ?? liveView.mode, onChange: setEffort }}
         ultracode={ultraOk ? { on: !!info.ultracode, onChange: setUltracode } : undefined}
       />
     );
-    permCycle.current = () => setMode(nextPermissionMode(info.permissionMode ?? 'default'));
-    permission = <PermissionChip mode={info.permissionMode ?? 'default'} onPick={setMode} />;
-  } else if (active && !disabled && active.state !== 'starting') {
-    // not running (history, reaped, crashed — every conversation after a restart): the chips show what the next
-    // send resumes it with, and a pick there changes that (final review §9 #1)
-    const cont = inClaude ? sessionMeta[active.sessionId]?.continuedAs : undefined;
-    const v = resumeView(active, !inClaude ? sessionMeta[active.sessionId] : cont ? sessionMeta[cont] ?? {} : { providerId: (settings.defaultProviderId as string | undefined) || 'claude' }, remote ? undefined : defaultMode, inClaude ? undefined : serverMode);
+    permCycle.current = () => setMode(nextPermissionMode(info.permissionMode ?? 'default', info.permissionModes));
+    permission = <PermissionChip available={info.permissionModes} mode={info.permissionMode ?? 'default'} onPick={setMode} />;
+  } else if (active && nextPick) {
+    const v = nextPick;
     const rAgent = sessionAgent;
     const rProvider = remote ? 'claude' : v.providerId;
     const rP = providers.find((p) => p.id === rProvider);
-    const rView = claudeEffortView({ agent: rAgent, providers, providerId: rProvider, model: v.model, runtime: rP ? effectiveRuntime(rP, engine) : undefined });
+    const rView = claudeEffortView({ agent: rAgent, providers, providerId: rProvider, model: v.model, reported: remote ? undefined : agents.find((a) => a.kind === rAgent)?.reportedModels, agentDefault: resumeAgentDefault, runtime: rP ? effectiveRuntime(rP, engine) : undefined });
     const rEfforts = rView.levels;
     const rUltraOk = !remote && rView.ultracode;
     // this machine's account list: not for a conversation of another machine (rProvider reads 'claude' there too) — on
@@ -1307,6 +1391,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     const lastHint = !v.model && v.lastModel ? tr("\n上次回答用的是 {displayName}", { displayName: modelsFor(rAgent, [{ id: v.lastModel }])[0]?.displayName ?? v.lastModel }) : '';
     model = (
       <ModelChip
+        openSignal={modelOpen}
         agent={rAgent}
         current={{ providerId: rProvider, model: v.model }}
         label={t.main}
@@ -1332,12 +1417,13 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     effort = (
       <EffortChip
         disabled={swapping}
-        intelligence={{ levels: rEfforts, value: v.effort, defaultLevel: rView.defaultLevel, mode: rView.mode, onChange: (effort) => setResume(sid, { effort }) }}
+        intelligence={{ levels: rEfforts, persistence: rView.persistence, value: v.effort && rEfforts.includes(v.effort) ? v.effort : undefined, defaultLevel: rView.defaultLevel, mode: rView.mode, onChange: (effort) => setResume(sid, { effort }) }}
         ultracode={rUltraOk ? { on: v.ultracode, onChange: (on) => setResume(sid, { ultracode: on }) } : undefined}
       />
     );
-    permCycle.current = () => setResume(sid, { permissionMode: nextPermissionMode(v.permissionMode) });
-    permission = <PermissionChip mode={v.permissionMode} onPick={(m) => { setModeNotice(null); setResume(sid, { permissionMode: m }); }} />;
+    const rModes = rAgent === 'agy' ? info?.permissionModes ?? [...agyModes, 'auto' as const] : undefined;
+    permCycle.current = () => setResume(sid, { permissionMode: nextPermissionMode(v.permissionMode, rModes) });
+    permission = <PermissionChip available={rModes} mode={v.permissionMode} onPick={(m) => { setModeNotice(null); setResume(sid, { permissionMode: m }); }} />;
     shownMode.current = v.permissionMode;
     // (no 「发送后继续」 any more: the box's placeholder says it — redesign 2026-11 「输入框下面这一行」 ⑦)
     status = modeNotice?.sid === sid ? <span className="cb-status mode-notice" role="status">{modeNotice.text}</span> : null;
@@ -1351,21 +1437,51 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     shownMode.current = undefined;
     if (active && !liveOk && !disabled && active.state !== 'starting') status = null;
   }
-  if (!welcome && active) meter = <ContextMeter sessionId={active.sessionId} />;
+  if (!welcome && active) meter = <ContextMeter sessionId={active.sessionId} visible={visible} statsTrigger={statsTrigger} asked={usageOpen} setAsked={setUsageOpen} />;
+  let delegateLabel: string | undefined;
+  const leaveSwarm = isValidElement<EffortChipProps>(effort) && effort.props.ultracode && !effort.props.disabled && !effort.props.ultracode.disabled
+    ? effort.props.ultracode.onChange : undefined;
   // the model menu's last row opens the 子代理 menu (the chip is right there, but people look in the model menu)
   if (isValidElement<{ providerId: string; value: string; builtin?: { value: string; displayName: string }[]; follow?: string }>(subagent) && isValidElement(model)) {
     const sp = subagent.props;
     const same = sp.follow ? tr('跟随中转的设置（{name}）', { name: sp.follow }) : tr('跟主模型一样');
-    model = cloneElement(model as React.ReactElement<{ subagentRow?: { label: string; onOpen: () => void } }>, { subagentRow: { label: sp.value ? subagentLabel({ providers, providerId: sp.providerId, model: sp.value, builtin: sp.builtin }) : same, onOpen: () => setSubOpen((n) => n + 1) } });
+    delegateLabel = sp.value ? subagentLabel({ providers, providerId: sp.providerId, model: sp.value, builtin: sp.builtin }) : same;
+    model = cloneElement(model as React.ReactElement<{ subagentRow?: { label: string; onOpen: () => void } }>, { subagentRow: { label: delegateLabel, onOpen: () => setSubOpen((n) => n + 1) } });
     subagent = cloneElement(subagent as React.ReactElement<{ openSignal?: number }>, { openSignal: subOpen });
   }
   // and 强度 › / 快速模式 (phase 6 §4), as the official model menu has them
+  let persistentControl: { on: boolean; restore: EffortLevel; remember: (level: EffortLevel) => void; change: (level: EffortLevel) => void } | undefined;
   if (isValidElement<EffortChipProps>(effort) && isValidElement(model)) {
     const ep = effort.props;
-    const cur = ep.intelligence?.value ?? ep.intelligence?.defaultLevel;
+    const ladder = ep.intelligence;
+    const cur = ladder?.value ?? ladder?.defaultLevel;
+    // The popovers unmount on Escape. Share the previous fixed level across the
+    // chip, the model menu and the phone sheet, scoped to this session and model.
+    const scope = JSON.stringify(welcome ? ['draft', wKind, wProviderId, wModel]
+      : [active?.sessionId, sessionAgent, convProvider, nextPick ? nextPick.model : info?.model]);
+    const remember = (level: EffortLevel) => {
+      if (level === 'persistent' && cur && cur !== 'persistent') setLastFixed({ scope, level: cur });
+    };
+    const intelligence = ladder?.levels.includes('persistent') ? {
+      ...ladder,
+      restoreLevel: lastFixed?.scope === scope ? lastFixed.level : undefined,
+      onChange: (level: EffortLevel) => {
+        remember(level);
+        ladder.onChange(level);
+      },
+    } : ladder;
+    if (intelligence?.levels.includes('persistent') && !ep.disabled && !intelligence.disabled && !remote && !(welcome && (wPeer || wWsl))) {
+      const fixed = intelligence.levels.filter(l => l !== 'persistent');
+      const restore = [intelligence.restoreLevel, intelligence.defaultLevel, fixed[0]].find(l => l && l !== 'persistent' && fixed.includes(l));
+      if (restore) persistentControl = { on: cur === 'persistent', restore, remember, change: intelligence.onChange };
+    }
     const label = ep.ultracode?.on ? ULTRACODE.label : cur ? EFFORT_LABEL[cur] : '';
-    model = cloneElement(model as React.ReactElement<{ effortRow?: { label: string; onOpen: () => void } }>, { effortRow: { label, onOpen: () => setEffortOpen((n) => n + 1) } });
-    effort = cloneElement(effort as React.ReactElement<EffortChipProps>, { openSignal: effortOpen });
+    const control = !mobile && intelligence && intelligence.levels.length > 1 && !ep.ultracode?.on
+      ? { ...intelligence, value: cur ?? null, disabled: ep.disabled || intelligence.disabled } : undefined;
+    model = cloneElement(model as React.ReactElement<{ effortRow?: { label: string; onOpen: () => void; control?: EffortSeg } }>, {
+      effortRow: { label, control, onOpen: () => setEffortOpen((n) => n + 1) },
+    });
+    effort = cloneElement(effort as React.ReactElement<EffortChipProps>, { intelligence, openSignal: effortOpen, modelLabel: (model.props as { label?: string }).label });
   }
   if (liveOk && info.fastMode && liveAgent === 'claude' && isValidElement(model) && !FAST_NEVER.has(info.fastModeOff ?? '')) {
     const sid = active!.sessionId;
@@ -1375,6 +1491,16 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
       fast: { on, note, onToggle: (v) => void ws.request({ kind: 'session.fastMode', sessionId: sid, on: v }).catch((e) => toast(tr('快速模式没切换：{e}', { e: e.message }))) },
     });
   }
+
+  // The shortcut and both menus use the same live, draft or resume capabilities.
+  const canPersist = !!persistentControl;
+  const commands = useMemo(() => buildCommands(engineCommands, slashAgent === 'claude' ? diskCommands : undefined, [
+    ...(!welcome ? [{ name: 'btw', description: tr('旁聊：问一个不进对话的小问题'), argumentHint: tr('问题'), source: 'builtin' as const }] : []),
+    ...(canPersist ? [{ name: 'persistent', description: tr('开启 Persistent，带上任务可直接执行。用 off 关闭。'), argumentHint: tr('任务或 off'), source: 'builtin' as const }] : []),
+  ]), [engineCommands, diskCommands, slashAgent, welcome, canPersist]);
+  const menu = useMemo(() => (slashQuery === null ? NO_MENU : slashMenu(commands, slashQuery)), [slashQuery, commands]);
+  const matches = menu.flat;
+  const palSel = Math.min(palIdx, Math.max(0, matches.length - 1));
 
   // the light around the box while this conversation runs (the stop button also shows while it waits or starts)
   const glow = glowing({ welcome, state: active?.state, visible });
@@ -1399,7 +1525,12 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
     const mp = (model as React.ReactElement<{ label: string }>).props;
     model = cloneElement(model as React.ReactElement<{ label: string; effortSeg?: EffortSeg; effortRow?: unknown }>, {
       label: word ? `${mp.label} · ${word}` : mp.label,
-      effortSeg: ep.intelligence?.levels.length || ep.ultracode ? { levels: ep.intelligence?.levels ?? [], value: ep.ultracode?.on ? null : lv ?? null, defaultLevel: ep.intelligence?.defaultLevel, onChange: (l) => ep.intelligence?.onChange(l), ultracode: ep.ultracode, disabled: ep.disabled } : undefined,
+      effortSeg: ep.intelligence?.levels.length || ep.ultracode ? {
+        modelLabel: mp.label, levels: ep.intelligence?.levels ?? [], persistence: ep.intelligence?.persistence,
+        restoreLevel: ep.intelligence?.restoreLevel, value: ep.ultracode?.on ? null : lv ?? null,
+        defaultLevel: ep.intelligence?.defaultLevel, onChange: (l) => ep.intelligence?.onChange(l),
+        ultracode: ep.ultracode, disabled: ep.disabled || ep.intelligence?.disabled,
+      } : undefined,
       effortRow: undefined,
     });
     effort = null;
@@ -1410,7 +1541,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
   return (
     // data-paused: something lies over the conversation — the looping animations in here (the light, the tab's dot
     // and sweep) hold still until it is back in view (UI refresh §4.5)
-    <div className="composer" data-paused={inView ? undefined : ''}>
+    <div className="composer" data-session={!welcome ? active?.sessionId : undefined} data-paused={inView ? undefined : ''}>
       <div className="composer-inner">
         {atOpen && atFiles.length > 0 && (
           <div className="palette at-files" role="listbox" aria-label={tr('文件')}>
@@ -1425,6 +1556,13 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
         {matches.length > 0 && <SlashMenu menu={menu} sel={palSel} onPick={pickCmd} onHover={setPalIdx} />}
         {active && !welcome && <SideChat sessionId={active.sessionId} onDraft={(t) => { onChange(t); ta.current?.focus(); }} />}
         {active && !welcome && <StatusStrip sessionId={active.sessionId} />}
+        {recoverable && (
+          <div className="status-strip">
+            <button type="button" className="btn sm ghost" data-act="restore-question" onClick={restoreQuestion}>
+              <Icon name="edit" size={13} /> {tr('把上条消息放回输入框')}
+            </button>
+          </div>
+        )}
         {/* what was sent while the turn runs waits here, a card each; 编辑 puts one back into the box */}
         {active && !welcome && <QueueCards key={active.sessionId} sessionId={active.sessionId} queue={active.queue} onEdit={(t) => { setText((cur) => (cur ? `${cur}\n${t}` : t)); ta.current?.focus(); }} />}
         {/* 后台: a workflow / sub-agent / background command still going — the pill opens the 后台 page on it */}
@@ -1435,33 +1573,39 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
         {active && !welcome && (docked && dockReq
           ? <PermissionDock sessionId={active.sessionId} reason={text} onReasonUsed={() => onChange('')} scope={dockScope} note={dockNote} onDenyQueued={queuedOffer ? denyQueued : undefined} />
           : <RunCard sessionId={active.sessionId} />)}
-        {/* nothing to send with (spec 2026-10-26 §2.4): 添加来源 opens over this conversation; the draft stays in the box and
-            a source added there is picked up by welcomeProvider, so this line goes away by itself */}
-        {welcome && needsModel({ provider: wProviderId, foreignAgent: foreign, loggedIn }) && (
-          <div className="cmp-add-source" role="status">
-            <span>{tr('还没有能用的模型来源。')}</span>
-            <button type="button" className="link" onClick={() => openAddSource()}>{tr('添加来源')}</button>
-          </div>
-        )}
-        {/* the same for a conversation already going: the wizard opens in place, the draft stays, and an API source added
+        {/* Only this tile knows its current agent and machine. A local Claude login cannot fix another login or peer setup. */}
+        {welcome && !foreign && !wPeer && !wWsl && <EngineNotice
+          account={wProviderId === 'claude'}
+          onChoose={usableIds.length ? () => setModelOpen((n) => n + 1) : undefined}
+          onConnect={(id) => { providerPicked.current = true; setWProvider(id); setWModel(''); }} />}
+        {/* A conversation already going: the wizard opens in place, the draft stays, and an API source added
             there becomes this conversation's (session.setProvider) */}
         {liveNoSource && active && (
           <div className="cmp-add-source" role="status" data-live="1">
-            <span>{tr('这个对话没有能用的模型来源。')}</span>
-            <button type="button" className="link" onClick={() => openAddSource(undefined, (p) => {
-              if (p) void ws.request({ kind: 'session.setProvider', sessionId: active.sessionId, providerId: p.id }).catch((e) => toast(e.message));
-            })}>{tr('添加来源')}</button>
+            {usableIds.length > 0 && model ? <>
+              <span>{tr('原来的来源不可用。')}</span>
+              <button type="button" className="link" disabled={swapping} onClick={() => setModelOpen((n) => n + 1)}>{tr('选择模型')}</button>
+            </> : <>
+              <span>{tr('这个对话没有能用的模型来源。')}</span>
+              <button type="button" className="link" onClick={() => openAddSource(undefined, (p) => {
+                if (p) void ws.request({ kind: 'session.setProvider', sessionId: active.sessionId, providerId: p.id }).catch((e) => toast(e.message));
+              })}>{tr('添加来源')}</button>
+            </>}
           </div>
         )}
         <div className={clsx('composer-box', under && 'one-line')} data-state={face} onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
+          {variant !== 'bot' && <Companions state={welcome ? undefined : active?.state} tuning={ultraOn ? 'swarm' : isValidElement<EffortChipProps>(effort) ? (effort.props.intelligence?.value ?? '') : ''} />}
+          {ultraOn && variant !== 'bot' && <SwarmReady seed={text} cwd={onWsl || remote || (welcome && wPeer) ? undefined : welcome ? cwd : active?.cwd}
+            delegate={delegateLabel} choose={() => setSubOpen(n => n + 1)}
+            off={leaveSwarm ? () => leaveSwarm(false) : undefined} chatOnly={!!(welcome ? wChatOnly : liveChatOnly)} />}
           {glow && <span className="composer-glow" aria-hidden><i /></span>}
           {hasChips && (
             <div className="attach">
               {!welcome && liveChatOnly && (
-                <span className="cap-tag fixed" data-cap="chatOnly" title={tr('这个对话开始时就是只聊天：Claude 没有任何工具')}><Icon name="chat" size={12} /> {tr('只聊天')}</span>
+                <span className="cap-tag fixed" data-cap="chatOnly" title={tr('这个对话从一开始就没有启用工具')}><Icon name="chat" size={12} /> {tr('只聊天')}</span>
               )}
               {welcome && wChatOnly && (
-                <span className="cap-tag" data-cap="chatOnly" title={tr('这个新对话不给 Claude 任何工具')}>
+                <span className="cap-tag" data-cap="chatOnly" title={tr('这个新对话不启用任何工具')}>
                   <Icon name="chat" size={12} /> {tr('只聊天')}
                   <button aria-label={tr('关闭{label}', { label: tr('只聊天') })} onClick={() => setWChatOnly(false)}><Icon name="close" size={10} /></button>
                 </span>
@@ -1500,7 +1644,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
                   <button type="button" className="att-img-open" onClick={() => useStore.setState({ viewer: { images: imgs.map((x) => x.url), index: i } })} title={tr('{name} · 点击放大', { name: im.name ?? tr('图片') })} aria-label={tr('放大 {name}', { name: im.name ?? tr('图片') })}>
                     <img src={im.url} alt="" />
                   </button>
-                  <button type="button" className="att-img-x" onClick={() => setImgs((s) => s.filter((_, j) => j !== i))} title={tr('移除')} aria-label={tr('移除 {name}', { name: im.name ?? tr('图片') })}><Icon name="close" size={10} /></button>
+                  <button type="button" className="att-img-x" onClick={() => { setImgs((s) => s.filter((_, j) => j !== i)); ta.current?.focus({ preventScroll: true }); }} title={tr('移除')} aria-label={tr('移除 {name}', { name: im.name ?? tr('图片') })}><Icon name="close" size={10} /></button>
                 </span>
               ))}
               {/* 页面标注: its picture and its words are one chip (the picture opens big; the words show on hover) */}
@@ -1523,22 +1667,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
               {files.filter((f) => !f.rel.includes('/')).map((f, i) => (
                 <AttachmentCard key={`f${i}`} kind="file" name={f.file.name} size={f.file.size} onRemove={() => setFiles((s) => s.filter((x) => x !== f))} />
               ))}
-              {recordings.map((r) => (
-                <span key={r.id} className="att-rec-wrap">
-                  <span className="att-chip att-rec" data-att="recording"><Icon name="monitor" size={12} /> {tr('录屏 · {d}', { d: fmtDuration(r.ms) })} <span className="sz">{fmtSize(r.blob.size)}</span><button aria-label={tr('移除')} onClick={() => setRecordings((s) => s.filter((x) => x.id !== r.id))}><Icon name="close" size={10} /></button></span>
-                  {framesState(r) === 'pending' && <span className="att-rec-note"><span className="spinner" /> {tr('正在取关键帧…')}</span>}
-                  {r.frames && r.frames.length > 0 && (
-                    <span className="att-rec-frames" role="list" aria-label={tr('随录屏发送的关键帧')}>
-                      {r.frames.map((f, i) => (
-                        <span key={i} className="att-rec-frame" role="listitem">
-                          <img src={`data:${f.mediaType};base64,${f.data}`} alt={tr('关键帧 {n}', { n: i + 1 })} />
-                          <button aria-label={tr('去掉这张关键帧')} onClick={() => setRecordings((s) => withoutFrame(s, r.id, i))}><Icon name="close" size={10} /></button>
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                </span>
-              ))}
+              {recordings.map((r) => <RecordingAttachment key={r.id} recording={r} update={setRecordings} inputRef={ta} />)}
               {upload && <span className="att-chip"><span className="spinner" /> {tr('上传 {done}/{total} · {name}', { done: upload.done + 1, total: upload.total, name: upload.name })}</span>}
             </div>
           )}
@@ -1553,7 +1682,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
             placeholder={mobile
               ? (suggestion ? suggestion : disabled ? tr('对话已被删除，不能继续') : docked ? tr('或者告诉 Claude 换个做法') : welcome ? tr('想做点什么？') : tr('回复…'))
               : suggestion ? `${suggestion}   ${tr('Tab 采用')}` : disabled ? tr('对话已被删除，不能继续') : docked ? dockPlaceholder(docked, dockAgent) : welcome && !ultraOn ? tr('描述一个任务，或者问个问题。输入 / 查看命令，拖入文件作为附件') : busy ? tr('Enter 排到这一轮之后，Ctrl+Enter 马上插话 · Esc 中断') : ultraOn ? ULTRACODE.placeholder : botName ? tr('跟「{name}」说点什么… 输入 / 查看命令，拖入文件作为附件', { name: botName }) : active?.state === 'history' ? tr('发送即可继续这个对话…') : tr('回复 {agentName}… 输入 / 查看命令，拖入文件作为附件', { agentName: info?.agentName && info.agent !== 'claude' ? info.agentName : 'Claude' })}
-            onChange={(e) => { setCaret(e.target.selectionStart ?? e.target.value.length); onChange(e.target.value); }}
+            onChange={(e) => { noteComposerInput(); setCaret(e.target.selectionStart ?? e.target.value.length); onChange(e.target.value); }}
             onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
             onKeyDown={onKey}
             onPaste={onPaste}
@@ -1577,7 +1706,7 @@ export function Composer({ welcome = false, target, disabled = false, visible = 
           />
         </div>
         {!welcome && active?.info?.wsl && active.info.wsl.dropped.length > 0 && <div className="sub cmp-wsl-note">{tr('Windows 互通已关：记忆、联网、操控电脑在这个对话里不可用')}</div>}
-        {under && <ComposerUnder lead={welcomeUnder ? <>{projectChips}{branchChip}</> : undefined} permission={permission} stats={!welcome && active && !mobile ? <ConvStatsLine sessionId={active.sessionId} /> : undefined} status={status} model={model} subagent={subagent} effort={effort} meter={meter} offstage={offstage} />}
+        {under && <ComposerUnder lead={welcomeUnder ? <>{projectChips}{branchChip}</> : undefined} permission={permission} stats={!welcome && active && !mobile ? <ConvStatsLine sessionId={active.sessionId} trigger={statsTrigger} open={usageOpen} onToggle={() => setUsageOpen((v) => !v)} /> : undefined} status={status} model={model} subagent={subagent} effort={effort} meter={meter} offstage={offstage} />}
       </div>
       {addSsh && <Suspense fallback={null}><AddSshDialog onClose={() => setAddSsh(false)} onJoined={(id) => { ws.request<PeerInfo[]>({ kind: 'peers.list' }).then((l) => setPeers(Array.isArray(l) ? l : [])).catch(() => {}); pickMachine(id); }} /></Suspense>}
     </div>

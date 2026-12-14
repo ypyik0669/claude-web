@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import type { SlashCommandInfo } from '@shared';
-import { buildCommands, groupOf, matchCommand, nameParts, slashMenu, typedExactly } from './slash';
+import { buildCommands, groupOf, matchCommand, nameParts, parsePersistent, slashMenu, typedExactly } from './slash';
+
+describe('/persistent in a capable conversation', () => {
+  it('sets a mode without a model call for a bare command or an explicit on/off', () => {
+    for (const input of ['/persistent', '/Persistent ', '/persistent on']) {
+      expect(parsePersistent(input)).toEqual({ enable: true, prompt: '' });
+    }
+    expect(parsePersistent('/persistent  OFF\n')).toEqual({ enable: false, prompt: '' });
+  });
+  it('keeps a task as written, does not eat other commands or code', () => {
+    expect(parsePersistent('/persistent on Windows fix this')).toEqual({ enable: true, prompt: 'on Windows fix this' });
+    expect(parsePersistent('/persistent\r\n    foo()\n    bar()')).toEqual({ enable: true, prompt: '    foo()\n    bar()' });
+    for (const text of ['/goal work', '/persistent-files', ' /persistent', 'a /persistent']) expect(parsePersistent(text)).toBeUndefined();
+  });
+});
 
 const BTW: SlashCommandInfo = { name: 'btw', description: 'side question', argumentHint: 'question', source: 'builtin' };
 const c = (name: string, source: SlashCommandInfo['source'], extra: Partial<SlashCommandInfo> = {}): SlashCommandInfo => ({ name, description: '', argumentHint: '', source, ...extra });

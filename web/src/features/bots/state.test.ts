@@ -179,6 +179,20 @@ describe('bots timeline and the main conversation', () => {
     } finally { useStore.setState({ openSession: orig } as any); }
   });
 
+  it('a slow automatic restore cannot switch a group back to a private chat, send a greeting or mark it read', async () => {
+    bots.useBots.setState({ open: true, view: 'thread', selected: 'b', phoneScreen: 'thread',
+      bots: [{ id: 'b', name: 'B', state: 'idle', unseen: 3 } as any] });
+    let finish!: (s: { sessionId: string }) => void;
+    reply = new Promise((resolve) => { finish = resolve; });
+    const pending = bots.openThread('b', 'restore');
+    bots.useBots.setState({ view: 'room', roomId: 'g' });
+    finish({ sessionId: 's1' });
+    expect(await pending).toBeNull();
+    expect(sent).toEqual([{ kind: 'bots.thread.open', id: 'b', draftOnly: true }]);
+    expect(bots.useBots.getState()).toMatchObject({ view: 'room', roomId: 'g', bots: [{ unseen: 3, threadId: 's1' }] });
+    bots.useBots.setState({ open: false, roomId: undefined });
+  });
+
   it('openThread: a failure is toasted and opens nothing', async () => {
     const { useStore } = await import('@/store');
     const orig = { openSession: useStore.getState().openSession, toast: useStore.getState().toast };
@@ -225,5 +239,85 @@ describe('bots timeline and the main conversation', () => {
   it('the profile column and the phone screen have defaults', () => {
     const s = bots.useBots.getInitialState();
     expect([s.profileOpen, s.profileSection, s.phoneScreen, s.view]).toEqual([false, 'profile', 'roster', 'thread']);
+  });
+});
+
+describe('team events and private drafts', () => {
+  const head = { id: 'r', name: 'R', members: ['a', 'b'], lead: 'a', revision: 1, updatedAt: 10 };
+  const m = { id: 'm', round: 'round', kind: 'user' as const, text: 'What?', at: 11 };
+  const draft = { text: 'writing', to: ['b'], mode: 'direct' as const };
+  beforeEach(() => {
+    reply = null;
+    bots.useBots.setState({ rooms: [head], room: { ...head, messages: [] }, roomId: head.id, view: 'room', roomDrafts: { r: draft, other: draft } });
+  });
+
+  it('a late handoff cannot pull me back from a different room or mark a private chat read', async () => {
+    bots.useBots.setState({ open: true, bots: [{ id: 'b', name: 'Flint', unseen: 2 } as any], roomLinks: {} });
+    sent.length = 0;
+    let finish!: (s: { sessionId: string }) => void;
+    reply = new Promise((resolve) => { finish = resolve; });
+    const pending = bots.quoteForBot('b', 'r', 'm', 'Quote this');
+    bots.useBots.setState({ roomId: 'other' });
+    finish({ sessionId: 's' });
+    await pending;
+    expect(sent).toEqual([{ kind: 'bots.thread.open', id: 'b', draftOnly: true }]);
+    expect(bots.useBots.getState()).toMatchObject({ view: 'room', roomId: 'other', roomLinks: {}, bots: [{ threadId: 's', unseen: 2 }] });
+    expect(bots.useBots.getState().roomQuote).toBeUndefined();
+    bots.useBots.setState({ open: false });
+  });
+
+  it('only quotes the edited excerpt into the original local draft, without sending a private message', async () => {
+    bots.useBots.setState({ bots: [{ id: 'b', name: 'Flint', threadId: 's' } as any], roomLinks: { s: { id: 'r', messageId: 'm' } } });
+    sent.length = 0;
+    reply = () => ({ ...head, messages: [m] });
+    await bots.draftForRoom('s', 'r', 'Edited excerpt');
+    expect(sent).toEqual([{ kind: 'bots.rooms.get', id: 'r' }]);
+    const s = bots.useBots.getState();
+    expect(s.roomLinks.s).toBeUndefined();
+    expect(s.roomDrafts.r).toMatchObject({ mode: 'direct', to: ['b'], replyTo: 'm' });
+    expect(s.roomDrafts.r.text).toMatch(/^writing[\s\S]+Flint[\s\S]+> Edited excerpt/);
+    expect(s.roomDrafts.other).toBe(draft);
+  });
+
+  it('keeps an open path on its round while in a private chat and discards it when the room goes away', async () => {
+    bots.setRoomGraph('r', true, 'round');
+    bots.useBots.setState({ view: 'thread' });
+    reply = () => ({ ...head, messages: [m] });
+    await bots.openRoom('r', 'm');
+    expect(bots.useBots.getState().roomAnchor).toEqual({ id: 'r', messageId: 'm' });
+    expect(bots.useBots.getState().roomGraphs.r).toEqual({ round: 'round' });
+    bots.setRoomGraph('r', false);
+    expect(bots.useBots.getState().roomGraphs.r).toBeUndefined();
+    bots.setRoomGraph('r', true);
+    push({ kind: 'bots.room', id: 'r', room: null });
+    expect(bots.useBots.getState().roomGraphs.r).toBeUndefined();
+  });
+
+  it('merges deltas exactly once, ignores older events and refreshes gaps', async () => {
+    const add = { kind: 'bots.room', id: 'r', room: { ...head, revision: 2 }, added: [m] };
+    push(add); push(add); push({ ...add, room: head });
+    expect(bots.useBots.getState().room?.messages).toEqual([m]);
+    reply = () => ({ ...head, revision: 4, messages: [m, { ...m, id: 'm2' }] });
+    push({ kind: 'bots.room', id: 'r', room: { ...head, revision: 4 } });
+    await vi.waitFor(() => expect(bots.useBots.getState().room?.messages).toHaveLength(2));
+    expect(bots.useBots.getState().roomDrafts.r).toBe(draft);
+    push({ kind: 'bots.room', id: 'r', room: null });
+    expect(bots.useBots.getState().room).toBeUndefined();
+    expect(bots.useBots.getState().roomDrafts).toEqual({ other: draft });
+  });
+
+  it('a delayed acknowledgment never erases newly typed text or rolls back the live roster', async () => {
+    let ack!: (value: unknown) => void;
+    reply = () => new Promise((resolve) => { ack = resolve; });
+    const send = bots.sendToRoom('r', draft);
+    const next = { ...draft, text: 'keep this', replyTo: m.id };
+    bots.useBots.setState({ roomDrafts: { r: next } });
+    const active = { count: 1, limit: 1, round: m.round, mode: 'direct', speaking: ['b'], waiting: [] };
+    push({ kind: 'bots.room', id: 'r', room: { ...head, revision: 2, active }, added: [m] });
+    ack({ ...head, revision: 2, messages: [m] });
+    await send;
+    expect(bots.useBots.getState().roomDrafts.r).toBe(next);
+    expect(bots.useBots.getState().room?.active).toEqual(active);
+    reply = null;
   });
 });

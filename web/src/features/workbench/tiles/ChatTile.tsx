@@ -35,6 +35,7 @@ import { viewsFor, WB_VIEWS } from '../wb-views';
 import { SHORTCUTS, keyLabel } from '../shortcuts';
 import { TERMS } from '@/ui/terms';
 import { imeComposing } from '@/ui/ime';
+import { TaskBeacon } from '@/features/swarm/TaskBeacon';
 import { tr } from '@/i18n';
 import { InfoColumn } from '@/features/info/InfoColumn';
 import type { PanelId } from '@/model/layout';
@@ -63,7 +64,10 @@ const TOOLS: { panel: PanelId; icon: 'tasks' | 'terminal' | 'diff' | 'browser' |
 const toolKey = (panel: PanelId) => { const k = SHORTCUTS.find((x) => x.id === `panel.${panel}`); return k ? keyLabel(k).split(' / ')[0] : ''; };
 
 /** `infoShown`: the info column is on screen (on, and the pane wide enough) — else the header keeps the +N −M. */
-function SessionHeader({ tile, paneId, infoShown }: { tile: ChatTileModel; paneId: string; infoShown: boolean }) {
+function SessionHeader({ tile, paneId, infoShown, questionSlot, visible }: {
+  visible: boolean;
+  tile: ChatTileModel; paneId: string; infoShown: boolean; questionSlot: (el: HTMLSpanElement | null) => void;
+}) {
   const sid = tile.sessionId!;
   // settled (useSettledOpen): the header has nothing to redraw for each frame of a stream
   const active = useSettledSession(sid);
@@ -135,8 +139,8 @@ function SessionHeader({ tile, paneId, infoShown }: { tile: ChatTileModel; paneI
         )}
       </div>
       <span className="sh-actions">
-        {/* a phone (the phone rules): ☰ · the title · ⋯ and nothing else — the changes, the panels and the rest are in
-            ⋯'s six-grid; a desktop: 「+N −M」 while the info column is not there to show it, the five tools, ⋯ */}
+        {/* The index belongs to the visible chat scroller. On a phone the other tools live in ⋯. */}
+        <span className="sh-questions" ref={questionSlot} />
         {stat && stat.files > 0 && !mobile && !infoShown && (
           <button className="sh-diff" title={tr("这个对话改了 {files} 个文件：+{added} 行 −{removed} 行\n点击在右侧审阅这些改动", { files: stat.files, added: stat.added, removed: stat.removed })} onClick={() => openReview({ scope: 'session' })}>
             <span className="add">+{stat.added}</span><span className="del">−{stat.removed}</span>
@@ -151,6 +155,7 @@ function SessionHeader({ tile, paneId, infoShown }: { tile: ChatTileModel; paneI
             })}
           </span>
         )}
+        {mobile && visible && <TaskBeacon covered={false} />}
         <span className="sh-more">
           <button className={clsx('icon-btn', menu && 'active')} title={tr('这个对话的更多操作：重命名、分叉、导出、步骤视图、对话信息栏、Issue 与 PR、交给其它 Agent、归档、删除')} aria-label={tr('更多操作')} aria-expanded={menu} aria-haspopup="menu" onClick={(e) => { e.stopPropagation(); setMenu(!menu); }}><Icon name="more" size={16} /></button>
           {menu && <ConvMenu tile={tile} paneId={paneId} s={summary} live={live} remote={!!peer} gone={gone} phone={mobile} onClose={() => setMenu(false)} />}
@@ -162,6 +167,7 @@ function SessionHeader({ tile, paneId, infoShown }: { tile: ChatTileModel; paneI
 
 export function ChatTile({ tile, paneId, visible }: { tile: ChatTileModel; paneId: string; visible: boolean }) {
   const sid = tile.sessionId;
+  const [questionSlot, setQuestionSlot] = useState<HTMLSpanElement | null>(null);
   const has = useStore((s) => (sid ? !!s.open[sid] : true));
   const loadHistory = useStore((s) => s.loadHistory);
   // whether it is open and its folder only: the whole session would redraw the tile (composer, header, info column)
@@ -218,19 +224,19 @@ export function ChatTile({ tile, paneId, visible }: { tile: ChatTileModel; paneI
       for (const p of paths) mentionInComposer(sid, p);
     },
   };
-  if (!sid) return <Welcome paneId={paneId} tileId={tile.id} />;
+  if (!sid) return <Welcome paneId={paneId} tileId={tile.id} visible={framesSeen} />;
   if (!active) return <div className="empty">{tr('加载对话…')}</div>;
   const live = (
     <FramesSeenContext.Provider value={framesSeen}>
       <GoalBar sessionId={sid} />
       <PrBar sessionId={sid} visible={visible} />
-      {tile.view === 'chat' ? <ChatView key={sid} /> : <TrajectoryView key={sid} />}
+      {tile.view === 'chat' ? <ChatView key={sid} questionSlot={framesSeen ? questionSlot : null} /> : <TrajectoryView key={sid} />}
       <Composer key={`c-${sid}`} disabled={deleted} visible={visible} />
     </FramesSeenContext.Provider>
   );
   return (
     <div className="chat-tile">
-      <SessionHeader tile={tile} paneId={paneId} infoShown={infoShown && !mobile && tile.wb === 'live'} />
+      <SessionHeader visible={framesSeen} questionSlot={setQuestionSlot} tile={tile} paneId={paneId} infoShown={infoShown && !mobile && tile.wb === 'live'} />
       {deleted && <div className="deleted-banner" role="status"><Icon name="trash" size={13} /> {tr('这个对话已被删除（备份在 ~/.claude-web/library-trash），这里只剩最后看到的内容。')}</div>}
       {tile.wb === 'live' && (mobile ? live : (
         <div className="chat-split" ref={split}>

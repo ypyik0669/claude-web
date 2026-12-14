@@ -23,11 +23,12 @@ export function useWidth(ref: RefObject<HTMLElement | null>): number {
 }
 
 /** the canvas height for the column `ref`, and the `fit` to hand to the node graph (start at the top left below `min`) */
-export function useColumnFit(ref: RefObject<HTMLElement | null>, nodes: NgNode[], edges: NgEdge[], o: ColumnFit, layout: LayoutOpts = {}): { height: number; fit: FitOpts } {
+export function useColumnFit(ref: RefObject<HTMLElement | null>, nodes: NgNode[], edges: NgEdge[], o: ColumnFit, options: LayoutOpts | ((width: number) => LayoutOpts) = {}) {
   const w = useWidth(ref);
-  const { cardW, align } = layout;
-  const placed = useMemo(() => layoutNodes(nodes, edges, { cardW, align }), [nodes, edges, cardW, align]);
+  const layout = typeof options === 'function' ? options(w) : options;
+  const { cardW, align, gapX, gapY, pad } = layout;
+  const placed = useMemo(() => layoutNodes(nodes, edges, { cardW, align, gapX, gapY, pad }), [nodes, edges, cardW, align, gapX, gapY, pad]);
   const height = w > 0 ? fitHeight({ w: placed.width, h: placed.height }, w, o).height : o.lo;
   const fit = useMemo<FitOpts>(() => ({ min: o.min, max: o.max, pad: o.pad, top: o.top, bottom: o.bottom, start: true }), [o.min, o.max, o.pad, o.top, o.bottom]);
-  return { height, fit };
+  return { height, fit, width:w, layout };
 }

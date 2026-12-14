@@ -196,3 +196,33 @@
   两条站点检查改成按这个查。
 - 搜索的几条（「结果页没有回应」）在 CPU 被占满时（那次是 Defender 全盘扫描）会超时：冷启动的隐藏页读结果超过 2.5 秒。
   负载正常时 99 项全过；再遇到先看 CPU。
+
+## 标签睡着：没人用的标签把网页让出来（2026-12-06，用户报告：内存不够、交换区快满）
+
+- **出事**：从源码跑的桌面版开了两天，渲染进程攒到 110 个、约 3 GB（Mac mini 16 G，交换区 19.1 / 20 G）。查法：
+  `ps` 看主进程的子进程，除主窗口外每个渲染进程都带空的 `--enable-blink-features --disable-blink-features`——
+  这是 `<webview>` 访客页（主窗口的带 `--cw-win=main`）；`--renderer-client-id` 从 19:39 的 14 涨到 23:00 的 1047；
+  `~/Library/Logs/claude-web-dev.log` 里一串 `GUEST_VIEW_MANAGER_CALL … (-3) loading 'https://…pricing'`。
+  源头是一个对话开了 148 个子代理查定价，它们共用这个对话的会话 id（`web` MCP 进程的 `CW_SESSION_ID`），
+  `browser_tabs new` 51 次、只关了 2 次，再加上点击弹出的新窗口，22:57 时它自己的 `browser_tabs list` 是「87 个」。
+  **每个有地址的标签都是一个活的 `<webview>`**（`BrowserPanel.tsx` 的 `TabView`，后台的只是 `visibility: hidden`），
+  页面里每个跨站 iframe 还各占一个进程，而且没有任何东西会关它们。
+- **实测**（这台机器的 Electron 44）：把 `<webview>` 从文档里拿掉，它和它 iframe 的进程就退出；`display: none` /
+  `visibility: hidden` 不退。所以睡着 = 不渲染 `<webview>`。
+- **规则**（`web/src/features/browser/tab-sleep.ts`，`sleepers()` 是纯函数）：在前面的标签从来不睡；
+  Agent 的标签在后台、5 分钟没被它的工具用过就睡（`AGENT_IDLE_MS`）；后台醒着的页面超过 5 个（`AWAKE_MAX`，用户自己的标签也算），
+  最久没用的睡——但 1 分钟内用过的不睡（`GRACE_MS`，并排干活的子代理各自留住手上的标签）。
+  「用过」= 在前面过（前面换人时两边都记）或者 Agent 的操作开始 / 结束（`host.ts` 的 `inTab`）。
+  不睡：正在跑操作（`busy`）、在放声音（`isCurrentlyAudible`）、开着 DevTools、标注着（`Annotate` 的 `holdTab`）、
+  有录屏在进行（`record-actions.ts` 的 `pauseSleepWhile`；放在那边是因为 `recorder.ts` 引 store，node 环境的测试里
+  `location` 不存在）。30 秒扫一次（`SWEEP_MS`），开 / 关标签、换前面的标签后 1 秒再扫一次。
+- **睡着的标签**：`asleep: true`，`src` 换成它当时的地址（`url`，不能加载的地址就留原来的 `src`），标题、在行里的位置都在；
+  `back / fwd` 清掉。**醒**：到前面（订阅里同一次更新就醒，面板不会画出睡着的前台标签）、工具要它的页面（`guest.ts` 的
+  `need()` 先 `wakeTab`；它或者 `onScreen()` 刚叫醒的（`justWoken`）等 `WAKE_MS` 15 s，平常是 8 s）、`browser_open` 到睡着的标签（直接在新地址上建页面，不先加载旧的）、
+  `host.ts` 的 `onScreen()`（先在原地醒，不再把它拉到前面——以前没尺寸就 `frontTab`）。重新加载无法恢复滚动位置、表单状态和前进后退历史，
+  因此有编辑痕迹的页面会保留。`TabView` 的 effect 依赖里加了 `!!tab.asleep`：醒来是新的 `<webview>`，
+  `setGuest` / 缩放 / 视口要重新挂。占位的 div 和醒着的是同一个位置同一种元素，React 复用它，`useBox` 的观察不断。
+- **保护未提交的内容**。桌面端只在标签到期后查询一次。`desktop/src/guest-sleep.ts` 在主文档的隔离环境里观察 input / change，只记是否编辑过。子框架输入按键也会保留该页。不读取字段值。页面跳转后清除标记，站内路由变化保留。正在加载、被捕获、查询超时或状态未知时跳过。收到结果后再次核对焦点、最近使用时间、录制和页面身份。这个策略会多留下一些已提交过表单的标签，无法识别所有自绘控件或脚本修改。
+- **新标签**。`openPopup` 只接受来自已知活动页面的 HTTP(S) 目标，继承源页面的 Agent 和存储分区。只有用户正在看的标签或用户接管的标签可在前台打开新页。后台 Agent 不抢焦点。同一个对话的子代理仍然共用 `agentCurrent`。
+- **全选**。macOS 下发送给网页的模拟 Ctrl+A / Cmd+A 缺少原生菜单动作。工具只对当前输入框补一次全选，遇到网页拦截、焦点变化或跳转就放弃。用户自己敲键盘时保持系统行为。
+- **验证**。`tab-sleep.test.ts` 和 `desktop/src/guest-sleep.test.ts` 检查规则、异步竞态和主进程保护。`scripts/browser-smoke.cjs` 在 Electron 中验证后台打开页面、未提交的草稿、导航后的再次休眠，以及工具读取和用户点选两种唤醒方式。可用 `npm exec -w web -- vite build --outDir <临时目录>` 准备独立构建，再用 `CLAUDE_WEB_DIST=<临时目录> node scripts/browser-smoke.cjs` 测试。

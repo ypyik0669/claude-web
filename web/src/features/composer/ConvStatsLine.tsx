@@ -1,8 +1,9 @@
 import { useMemo } from 'react';
-import { useSettledSession } from '@/store';
+import { useSettledSession, useStore } from '@/store';
 import { convStats } from '@/model/conv-stats';
 import { pct } from '@/model/tokens';
-import { speedText } from './stats';
+import { resetIn } from '@/features/sidebar/UsageRing';
+import { accountWindows, speedText } from './stats';
 import { tr } from '@/i18n';
 
 /**
@@ -12,21 +13,28 @@ import { tr } from '@/i18n';
  * and the line is laid out right to left, so they are the ones that wrap onto the hidden second line — and 「缓存命中」
  * becomes 「缓存」. What is dropped is in the context ring's card.
  */
-export function ConvStatsLine({ sessionId }: { sessionId: string }) {
+export function ConvStatsLine({ sessionId, trigger, open, onToggle }: {
+  sessionId: string; trigger: React.RefObject<HTMLButtonElement | null>; open: boolean; onToggle: () => void;
+}) {
   // the reducer grows conv.items in place and bumps `version`: key on that, not on the (same) array
   const o = useSettledSession(sessionId);
   const st = useMemo(() => (o ? convStats(o.conv.items) : null), [o?.version]);
+  const limits = useStore((s) => s.limits);
+  const relay = useStore((s) => !!s.auth?.relaySetup);
   if (!st) return null;
+  const quota = accountWindows(limits, o?.info, relay)[0];
   // the order they give way in: the last first
   const parts: { id: string; text: React.ReactNode; title: string }[] = [
+    ...(quota ? [{ id: 'quota', text: `${quota.label} ${quota.percent}%`, title: resetIn(quota.resetsAt) }] : []),
     ...(st.cacheHit !== null ? [{ id: 'cache', text: <><span className="lg">{tr('缓存命中')} </span><span className="sm">{tr('缓存')} </span>{pct(st.cacheHit)}</>, title: tr('全部输入里从提示缓存读的比例') }] : []),
     ...(st.tokPerSec !== null ? [{ id: 'speed', text: speedText(st.tokPerSec), title: tr('输出速度：输出的 token ÷ 模型生成用的时间') }] : []),
     { id: 'steps', text: tr('{steps} 步', { steps: st.steps }), title: tr('模型一共走了 {steps} 步（每次调用模型算一步）', { steps: st.steps }) },
     { id: 'turns', text: tr('{turns} 轮', { turns: st.turns }), title: tr('这个对话发出过 {turns} 轮', { turns: st.turns }) },
   ];
   return (
-    <span className="conv-stats" data-id="conv-stats">
+    <button ref={trigger} type="button" className="conv-stats" data-id="conv-stats" aria-haspopup="dialog"
+      aria-label={tr('本对话用量')} aria-expanded={open} onClick={onToggle}>
       {parts.map((p) => <span key={p.id} data-stat={p.id} title={p.title}>{p.text}</span>)}
-    </span>
+    </button>
   );
 }

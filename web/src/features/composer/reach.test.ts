@@ -52,7 +52,7 @@ describe('the menus render their data-id from the id tables (review 3 #11)', () 
   const OWNERS: [string, string, Record<string, string>][] = [
     ['./PlusMenu.tsx', 'PLUS_ID', PLUS_ID],
     ['../models/ModelMenu.tsx', 'MODEL_MENU_ID', MODEL_MENU_ID],
-    ['../models/EffortChip.tsx', 'EFFORT_MENU_ID', EFFORT_MENU_ID],
+    ['../models/DepthScale.tsx', 'EFFORT_MENU_ID', EFFORT_MENU_ID],
     ['./Composer.tsx', 'BAR_ID', { mic: BAR_ID.mic, steer: BAR_ID.steer, send: BAR_ID.send }],
     ['./ContextMeter.tsx', 'BAR_ID', { meter: BAR_ID.meter }],
   ];

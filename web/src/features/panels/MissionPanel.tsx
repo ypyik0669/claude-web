@@ -4,7 +4,7 @@ import { ago, basename, clsx, fmtMs } from '@/util';
 import { walkTools } from '@/model/conversation';
 import { Icon } from '@/ui/icons';
 import { sessionPeer } from '@/features/peers';
-import { orchAct, useOrch, useOrchBusy, waitingOf } from '@/features/orchestra/state';
+import { orchAct, useOrch, useOrchBusy, useWaiting } from '@/features/orchestra/state';
 import { accessAsk } from '@/features/computer/computer-tools';
 import { asAsked, dockKind, isEgoScriptRequest } from '@/features/chat/permission-dock';
 import { tr } from '@/i18n';
@@ -30,8 +30,7 @@ export function MissionPanel() {
   useEffect(() => { const t = setInterval(() => tick((x) => x + 1), 1000); return () => clearInterval(t); }, []);
   const [showIdle, setShowIdle] = useState(true);
   // orchestration nodes waiting for a human (approval / compare pick) belong in "needs you" too
-  const orchFull = useOrch((s) => s.full);
-  const orchWait = useMemo(() => waitingOf(orchFull), [orchFull]);
+  const orchWait = useWaiting();
   const orchBusy = useOrchBusy((s) => s.keys);
   // the PRs the conversations' PR bars found (待审 / 落地中) and what was archived lately (已解决)
   const prs = usePrs((s) => s.bySession);
@@ -111,7 +110,7 @@ export function MissionPanel() {
                     <div key={p.requestId} className="perm">
                       <span className="mono">{p.toolName}</span> {String((p.input as any).command ?? (p.input as any).file_path ?? (p.input as any).question ?? '').slice(0, 60)}
                       {quickAnswer(p.toolName) && (
-                        <span className="acts"><button className="btn sm primary" onClick={(e) => { e.stopPropagation(); void respond(p.requestId, { behavior: 'allow' }); }}>{tr('允许')}</button><button className="btn sm" onClick={(e) => { e.stopPropagation(); void respond(p.requestId, { behavior: 'deny', message: tr('用户拒绝') }); }}>{tr('拒绝')}</button></span>
+                        <span className="acts">{(!p.acp || p.acp.allowOnce) && <button className="btn sm primary" onClick={(e) => { e.stopPropagation(); void respond(p.requestId, { behavior: 'allow' }); }}>{tr('允许')}</button>}<button className="btn sm" onClick={(e) => { e.stopPropagation(); void respond(p.requestId, { behavior: 'deny', message: tr('用户拒绝') }); }}>{tr('拒绝')}</button></span>
                       )}
                     </div>
                   ))}
@@ -130,7 +129,8 @@ export function MissionPanel() {
                 <div key={`${w.runId}:${w.nodeId}`} className="mcard orch-wait" onClick={() => useOrch.getState().ask('open', w.runId)}>
                   <div className="t"><Icon name={w.kind === 'approval' ? 'approval' : 'compare'} size={13} />{w.title}</div>
                   <div className="sub">{tr('编排「{runName}」· {v}{v2}', { runName: w.runName, v: w.kind === 'approval' ? tr('等你审批') : tr('候选跑完了，等你选一个合并'), v2: w.since ? ` · ${ago(w.since)}` : '' })}</div>
-                  {w.kind === 'approval' && (
+                  {w.preview && <button className="btn sm" onClick={e => { e.stopPropagation(); useOrch.getState().ask('open', w.runId); }}>{tr('查看修改')}</button>}
+                  {w.kind === 'approval' && !w.preview && (
                     <div className="orch-wait-acts">
                       <button className="btn sm primary" disabled={!!orchBusy[`${w.runId}:${w.nodeId}`]} onClick={(e) => { e.stopPropagation(); void orchAct(`${w.runId}:${w.nodeId}`, { kind: 'orchestra.node.approve', runId: w.runId, nodeId: w.nodeId, decision: 'approve' }, tr('已通过')); }}>{tr('通过')}</button>
                       <button className="btn sm" onClick={(e) => { e.stopPropagation(); useOrch.getState().ask('open', w.runId); }}>{tr('去看看')}</button>

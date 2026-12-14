@@ -2,12 +2,13 @@ import { useState } from 'react';
 import type { AssistantItem, UserItem } from '@/model/conversation';
 import { groupTurns } from '@/model/turn';
 import { buildHtml, downloadHtml } from '@/model/export';
-import { isLastPrompt, useSettledSession, useStore } from '@/store';
+import { latestPrompt, useStore } from '@/store';
 import { ago, clsx } from '@/util';
 import { Icon } from '@/ui/icons';
 import { imeComposing } from '@/ui/ime';
 import { tr, dateLocale } from '@/i18n';
 import { usePaneCtx } from '@/store/paneContext';
+import { useThreadNav } from '@/features/bots/cards/nav';
 
 /**
  * Whether a message here can be forked (分叉, edit and resend, re-run an earlier one): not in a 值班 Bot's own
@@ -15,10 +16,6 @@ import { usePaneCtx } from '@/store/paneContext';
  */
 export function useForkable(): boolean {
   return !usePaneCtx()?.paneId.startsWith('bot:');
-}
-
-function useSession(sessionId: string) {
-  return useSettledSession(sessionId);
 }
 
 /** The rendered transcript of THIS session — with split panes / background tabs the first `.chat-inner` is often another one. */
@@ -72,9 +69,11 @@ export function shareConversation(sessionId: string) {
  */
 export function UserActions({ it, sessionId, onEdit }: { it: UserItem; sessionId: string; onEdit: () => void }) {
   const st = useStore.getState;
-  const o = useSession(sessionId);
-  const busy = o && (o.state === 'running' || o.state === 'waiting' || o.state === 'starting');
-  const last = !!o && isLastPrompt(o.conv.items, it.id);
+  const busy = useStore((s) => {
+    const state = s.open[sessionId]?.state;
+    return state === 'running' || state === 'waiting' || state === 'starting';
+  });
+  const last = useStore((s) => latestPrompt(s.open[sessionId]) === it.id);
   const forkable = useForkable();
   return (
     <div className="msg-actions" role="toolbar" aria-label={tr('这条消息的操作')}>
@@ -132,6 +131,8 @@ export function AssistantActions({ it, sessionId }: { it: AssistantItem; session
   const fb = useStore((s) => s.open[sessionId]?.feedback[it.id]?.rating ?? null);
   const setFeedback = useStore((s) => s.setFeedback);
   const text = replyMarkdown(it);
+  const back = useThreadNav()?.returnDraft;
+  const backLabel = back && tr('引用到群聊「{name}」', { name: back.name });
   const [copied, setCopied] = useState(false);
   const forkable = useForkable();
   // the round this reply is in — its own `cont-…` turn when no user message of this window started it (review M-4)
@@ -142,6 +143,7 @@ export function AssistantActions({ it, sessionId }: { it: AssistantItem; session
   return (
     <div className="msg-actions" role="toolbar" aria-label={tr('这条回复的操作')}>
       <button title={copied ? tr('已复制') : tr('复制回复（Markdown）')} aria-label={tr('复制')} onClick={() => { void navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}><Icon name={copied ? 'check' : 'copy'} size={14} /></button>
+      {back && text && <button data-act="room-draft" title={backLabel} aria-label={backLabel} onClick={() => void back.quote(text)}><Icon name="workflow" size={14} /></button>}
       <button className={clsx(fb === 'up' && 'on')} title={tr('好评')} aria-label={tr('好评')} aria-pressed={fb === 'up'} onClick={() => setFeedback(sessionId, it.id, fb === 'up' ? null : 'up')}><Icon name="thumbUp" size={14} /></button>
       <button className={clsx(fb === 'down' && 'on')} title={tr('差评')} aria-label={tr('差评')} aria-pressed={fb === 'down'} onClick={() => setFeedback(sessionId, it.id, fb === 'down' ? null : 'down')}><Icon name="thumbDown" size={14} /></button>
       <button title={tr('导出这一轮为 HTML')} aria-label={tr('分享本轮')} onClick={turn}><Icon name="share" size={14} /></button>

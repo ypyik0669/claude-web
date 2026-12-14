@@ -13,7 +13,9 @@
 #             made while it runs gets the next open a build of its own
 #   start     build in the background (the launcher polls progress)
 #   progress  building <the log's last line> | ok | failed
-#   open      the app; when one is open, a second one only hands over to it and quits
+#   open      the app, from its own bundle named Claude Web (brand); when one is open, Launch Services brings it
+#             forward (`open -a`, CW_OPEN in the tests)
+#   brand     make that bundle now (open does it when it is missing or out of date)
 #   ack       open anyway after `deps`: not asked again for this package-lock.json
 #   deps-command / log / tail   what the deps alert offers to copy, the log's path, the end of the log
 #   lang      zh | en: the language the app itself shows (the launcher's words and its name follow it)
@@ -32,6 +34,9 @@ log=${CW_LOG:-$HOME/Library/Logs/claude-web-dev.log}
 cache=node_modules/.cache/claude-web-source-app
 lockdir=$cache/build.lock
 electron=node_modules/electron/dist/Electron.app/Contents/MacOS/Electron
+# the app as macOS shows it: brand() below
+app_name='Claude Web'
+app_bundle="$cache/$app_name.app"
 # opened from Finder, PATH is launchd's /usr/bin:/bin:/usr/sbin:/sbin; after it, so a PATH of the caller's comes first
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 unset ELECTRON_RUN_AS_NODE
@@ -76,14 +81,15 @@ stale() {
   [ -n "$(changed_since "$cache/built")" ]
 }
 
-running() { # Chromium's single-instance lock in the app's data folder: a link to "<host>-<pid>"
+running_pid=
+running() { # Chromium's single-instance lock in the app's data folder: a link to "<host>-<pid>" (kept in running_pid)
   local t pid
   t=$(readlink "$userdata/SingletonLock" 2>/dev/null) || return 1
   pid=${t##*-}
   case $pid in '' | *[!0-9]*) return 1 ;; esac
   kill -0 "$pid" 2>/dev/null || return 1
   # a pid the system gave to something else after a crash is not the app
-  case $(ps -p "$pid" -o comm= 2>/dev/null) in *Electron* | *'Claude Web'*) return 0 ;; esac
+  case $(ps -p "$pid" -o comm= 2>/dev/null) in *Electron* | *'Claude Web'*) running_pid=$pid; return 0 ;; esac
   return 1
 }
 
@@ -182,18 +188,82 @@ progress() {
   fi
 }
 
+# The app as macOS shows it (the Dock, the menu bar, ⌘-Tab, notifications): a copy of node_modules' Electron.app named
+# Claude Web with the app's icon — an APFS clone, so no space and about a second with the signing. Electron's own
+# bundle says "Electron" with its atom, and the icon main.ts sets at runtime does not last: macOS reloads a running
+# app's Dock icon from its bundle (it went back to the atom after an `open -a`, 2026-12-07). Made again when Electron's
+# version or the icon changes; never while the app runs from it (open_app calls this only when it is not open). macOS
+# only (plutil, sips, iconutil, codesign): elsewhere, or when it fails, the app opens from Electron's own bundle.
+# Inside it, a tiny Resources/app loads the checkout's desktop main, so opening the bundle straight from the Dock or
+# Spotlight starts Claude Web rather than Electron's "run a local app" default page (the `app2` token in the stamp
+# bumps when that stub's shape changes, so an existing install re-brands).
+brand() {
+  local stamp src tmp plist set s appdir
+  stamp="$(cat node_modules/electron/dist/version 2>/dev/null) $(shasum -a 256 desktop/build/icon-mac.png 2>/dev/null | cut -c1-16) app2"
+  [ -x "$app_bundle/Contents/MacOS/Electron" ] && [ "$(cat "$cache/app-bundle" 2>/dev/null)" = "$stamp" ] && return 0
+  src=${electron%/Contents/MacOS/Electron}
+  tmp="$cache/app-bundle.$$"
+  rm -rf "$tmp" && mkdir -p "$tmp" || return 1
+  if ! { { cp -Rc "$src" "$tmp/$app_name.app" 2> /dev/null || { rm -rf "$tmp/$app_name.app" && cp -R "$src" "$tmp/$app_name.app"; }; } &&
+    plist="$tmp/$app_name.app/Contents/Info.plist" &&
+    plutil -replace CFBundleName -string "$app_name" "$plist" &&
+    plutil -replace CFBundleDisplayName -string "$app_name" "$plist" &&
+    plutil -replace CFBundleIdentifier -string com.claude-web.source "$plist"; }; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  # the app's icon (desktop/build/icon-mac.png, on Apple's grid) in place of Electron's
+  if [ -f desktop/build/icon-mac.png ]; then
+    set="$tmp/icon.iconset"
+    mkdir "$set"
+    for s in 16 32 128 256 512; do
+      sips -z "$s" "$s" desktop/build/icon-mac.png --out "$set/icon_${s}x${s}.png" > /dev/null &&
+        sips -z "$((s * 2))" "$((s * 2))" desktop/build/icon-mac.png --out "$set/icon_${s}x${s}@2x.png" > /dev/null || { rm -rf "$tmp"; return 1; }
+    done
+    iconutil -c icns "$set" -o "$tmp/$app_name.app/Contents/Resources/electron.icns" || { rm -rf "$tmp"; return 1; }
+  fi
+  # a tiny app inside the bundle, so a direct open (the Dock, Spotlight, a double-click — not through the launcher) runs
+  # Claude Web, not Electron's default page. Its name is 'claude-web', so app.getPath('userData') is the same data
+  # folder as `electron .`; its version matches the About box; the executable stays "Electron", so app.isPackaged is
+  # false and main.ts keeps its dev (__dirname) paths. From Resources/app, up seven is the checkout
+  # (…/node_modules/.cache/claude-web-source-app/Claude Web.app/Contents/Resources/app), resolved by __dirname so a
+  # moved checkout still works. Written before the signing below, so it is sealed into the bundle's signature.
+  appdir="$tmp/$app_name.app/Contents/Resources/app"
+  mkdir -p "$appdir" &&
+    printf '{"name":"claude-web","version":"%s","main":"main.js"}\n' "$(version_of package.json)" > "$appdir/package.json" &&
+    cat > "$appdir/main.js" << 'JS' || { rm -rf "$tmp"; return 1; }
+const path = require('path');
+// this file: <checkout>/node_modules/.cache/claude-web-source-app/Claude Web.app/Contents/Resources/app/main.js
+const repo = path.resolve(__dirname, '..', '..', '..', '..', '..', '..', '..');
+require(path.join(repo, 'desktop', 'dist', 'main.js'));
+JS
+  # its files changed: signed again, ad hoc as Electron's own is (Apple silicon runs nothing unsigned)
+  codesign --force --deep --sign - "$tmp/$app_name.app" > /dev/null 2>&1 && codesign --verify --deep --strict "$tmp/$app_name.app" > /dev/null 2>&1 || { rm -rf "$tmp"; return 1; }
+  rm -rf "$app_bundle" && mv "$tmp/$app_name.app" "$app_bundle" || { rm -rf "$tmp"; return 1; }
+  rm -rf "$tmp"
+  printf '%s\n' "$stamp" > "$cache/app-bundle"
+}
+
 open_app() {
   [ -x "$electron" ] || say "没有 Electron（$repo/$electron）。在终端里运行：$(deps_command)" "No Electron at $repo/$electron. Run this in Terminal: $(deps_command)"
   if running; then
-    nohup "$PWD/$electron" . > /dev/null 2>&1 < /dev/null &
+    # brought forward by Launch Services (the app's `activate` shows its window: desktop/src/main.ts) — a second
+    # Electron that hands over and quits is another app in the Dock for a moment, one macOS can keep there as "running in
+    # the background". If it is gone after all, this starts it with the checkout and it opens as usual. The bundle is
+    # the one the open app runs from (one opened before brand() existed runs from Electron's own).
+    local target="$PWD/${electron%/Contents/MacOS/Electron}"
+    case $(ps -p "$running_pid" -o comm= 2>/dev/null) in *"/$app_name.app/Contents/MacOS/Electron") target="$PWD/$app_bundle" ;; esac
+    "${CW_OPEN:-/usr/bin/open}" -a "$target" --args "$PWD"
     return 0
   fi
   mkdir -p "$(dirname "$log")"
   # the app's own output after the build's; a long-lived log is cut at 5 MB (one older copy)
   [ -f "$log" ] && [ "$(($(wc -c < "$log")))" -gt 5000000 ] && mv -f "$log" "$log.1"
   printf '\n=== %s open %s ===\n' "$(date '+%F %T')" "$(git rev-parse --short HEAD 2>/dev/null)" >> "$log"
+  local exe="$PWD/$electron"
+  brand >> "$log" 2>&1 && exe="$PWD/$app_bundle/Contents/MacOS/Electron"
   # by its full path: Electron relaunches itself (GPU fallback, app.relaunch) with the argv[0] it was given
-  nohup "$PWD/$electron" . >> "$log" 2>&1 < /dev/null &
+  nohup "$exe" . >> "$log" 2>&1 < /dev/null &
 }
 
 deps_command() { printf "cd '%s' && npm install && node node_modules/electron/install.js\n" "$repo"; }
@@ -204,10 +274,11 @@ case ${1:-} in
   start) start ;;
   progress) progress ;;
   open) open_app ;;
+  brand) brand || die "Could not make $repo/$app_bundle" ;;
   ack) mkdir -p "$cache" && lockhash > "$cache/deps-ok" ;;
   deps-command) deps_command ;;
   log) printf '%s\n' "$log" ;;
   tail) tail -n 15 "$log" 2>/dev/null ;;
   lang) lang ;;
-  *) die 'usage: launch.sh status | build | start | progress | open | ack | deps-command | log | tail | lang' ;;
+  *) die 'usage: launch.sh status | build | start | progress | open | brand | ack | deps-command | log | tail | lang' ;;
 esac

@@ -1,0 +1,93 @@
+/* The original markdown stays intact. Only a provider's own standalone summary headings
+   get waypoints; don't infer steps or a completion percentage from a stream of text. */
+.trail.thinking {
+  --th-tint: color-mix(in oklab, var(--accent-text) 72%, var(--agent-5));
+  min-width: 0; max-width: 100%; margin: 0; border-radius: 15px;
+}
+.trail.thinking .tl { display: block; padding: 0; min-width: 0; }
+.trail.thinking.th-open {
+  padding: 4px 5px 5px; background: color-mix(in oklab, var(--surface-2) 52%, var(--surface-0));
+  box-shadow: inset 0 0 0 var(--hairline) var(--edge-subtle);
+}
+.trail.thinking .tl-head, .th-private {
+  display: flex; width: fit-content; max-width: 100%; border: 0; background: none;
+  margin: 0; min-height: 32px; border-radius: 10px; padding: 4px 7px 4px 4px;
+  align-items: center; text-align: start; gap: 8px; color: var(--ink-3); font-size: var(--fs-sm);
+}
+.trail.thinking .tl-head:hover { background: var(--layer-hover); }
+.trail.thinking .sgw {
+  flex: none; width: 22px; height: 22px; border-radius: 8px; background: color-mix(in oklab, var(--th-tint) 12%, transparent);
+  display: inline-flex; align-items: center; justify-content: center; color: var(--th-tint);
+}
+.trail.thinking.running .sgw { position: relative; color: var(--accent-text); }
+.trail.thinking.running .sgw::before {
+  position: absolute; inset: -2px; content: ''; border: 1px solid var(--th-tint); border-radius: 10px;
+  opacity: .35; animation: thinking-pulse 2.1s ease-in-out infinite;
+}
+@keyframes thinking-pulse { 50% { transform: scale(1.12); opacity: .06; } }
+.trail.thinking.running .tl-head .lbl.shimmer {
+  flex: none;
+  background-image: linear-gradient(100deg, var(--th-tint) 24%, var(--ink-1) 48%, var(--th-tint) 72%);
+}
+.trail.thinking .th-now {
+  color: var(--ink-2); padding-left: 9px; border-left: var(--hairline) solid var(--edge-strong);
+  min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  animation: th-arrive 200ms var(--ease-out) backwards;
+}
+@keyframes th-arrive { from { transform: translateY(3px); opacity: 0; } }
+.trail.thinking.th-open .tl-head { width: 100%; min-height: 36px; }
+.trail.thinking.th-open .tl-head .lbl { color: var(--ink-1); font-weight: 550; }
+.trail.thinking .tl-head .chev { transition: transform .2s var(--ease-out); }
+.trail.thinking.th-open .tl-head .chev { transform: rotate(90deg); }
+.trail.thinking .tl-head .th-time, .trail.thinking .th-size {
+  font-size: var(--fs-meta); color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.trail.thinking .tl-head .th-time { margin-left: 1px; }
+.trail.thinking .th-size { margin-left: auto; padding-left: 5px; }
+.th-page { position: relative; min-width: 0; }
+.trail.thinking .th-page .thinking-body {
+  margin: 0; border: 0; border-radius: 11px; background: var(--surface-0); white-space: normal; max-height: min(360px, 50vh);
+  padding: 12px 16px 14px 37px; overscroll-behavior: contain;
+}
+.thinking-body .md { position: relative; font-size: var(--fs-sm); line-height: 1.72; color: var(--ink-2); }
+.thinking-body .md::before {
+  content: ''; position: absolute; left: -17px; top: 9px; bottom: 3px; width: 1px;
+  background: linear-gradient(var(--th-tint), var(--edge-default) 55%, transparent);
+}
+.thinking-body .md::after {
+  content: ''; position: absolute; left: -20px; top: 7px; width: 7px; height: 7px;
+  border-radius: 50%; background: var(--th-tint); box-shadow: 0 0 0 4px var(--surface-0);
+}
+.thinking-body .md:has(> p:first-child > strong:only-child)::after { display: none; }
+.thinking-body .md > p:has(> strong:only-child) { margin: 14px 0 5px; position: relative; }
+.thinking-body .md > p:first-child:has(> strong:only-child) { margin-top:0; }
+.thinking-body .md > p:has(> strong:only-child)::before {
+  content: ''; position: absolute; top: .59em; left: -20px; width: 7px; height: 7px; background: var(--th-tint);
+  box-shadow: 0 0 0 3px var(--surface-0); border-radius: 50%;
+}
+.trail.thinking .th-resume {
+  display: inline-flex; align-items: center; gap: 5px; position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
+  font-size: var(--fs-meta); color: var(--ink-2); padding: 6px 11px; border-radius: 16px; border: var(--hairline) solid var(--edge-subtle);
+  background: var(--surface-elev); box-shadow: var(--elev-2); cursor: pointer; white-space: nowrap;
+}
+.thinking-body .md > p[data-reading] { color:var(--th-tint); }
+.thinking-body .md > p[data-reading]::before {
+  box-shadow:0 0 0 4px color-mix(in oklab,var(--th-tint) 18%,var(--surface-0));
+}
+.th-jump {
+  display:flex; align-items:center; gap:4px; color:var(--ink-2); background:var(--surface-0);
+  padding:4px 6px 4px 12px; border-radius:12px 12px 0 0; border-bottom:var(--hairline) solid var(--edge-subtle);
+}
+.th-jump > span { color:var(--th-tint); font:12px var(--mono); white-space:nowrap; }
+.th-jump b { flex:1; margin-inline:5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--fs-sm); font-weight:520; }
+.th-jump button { display:grid; place-items:center; width:28px; height:28px; border-radius:9px; color:inherit; }
+.th-jump button[aria-disabled=true] { opacity:.45; cursor:default; }
+.th-jump button:hover:not([aria-disabled=true]) { background:var(--layer-hover); }
+.trail.thinking .th-jump + .thinking-body { border-radius:0 0 12px 12px; }
+.app.mobile .th-jump button { width:44px; height:44px; flex:none; }
+.app.mobile .trail.thinking :is(.tl-head,.th-resume) { min-height:44px; }
+@media (prefers-reduced-motion: reduce) {
+  .trail.thinking .tl-head .chev { transition: none; }
+  .trail.thinking .th-now, .trail.thinking.running .sgw::before { animation: none; }
+  .trail.thinking.running .tl-head .lbl.shimmer { animation: none; color: var(--th-tint); background: none; }
+}

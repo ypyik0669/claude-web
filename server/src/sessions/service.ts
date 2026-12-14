@@ -310,7 +310,13 @@ export class SessionService extends EventEmitter {
       if (file && transcriptRoots().some((r) => r.distro && file.toLowerCase().startsWith(r.dir.toLowerCase()))) return readTranscriptFile(file, sessionId);
     }
     const dir = info?.cwd;
-    return getSessionMessages(sessionId, { dir, includeSystemMessages: true });
+    const messages = await getSessionMessages(sessionId, { dir, includeSystemMessages: true });
+    if (messages.length || !dir || info?.sessionId !== sessionId) return messages;
+    // The SDK resolves cwd aliases such as /var → /private/var. Imported or handed-off
+    // records can live under the original slug instead. Retry the same SDK read by UUID
+    // only for a single local record. Never stitch older compactions into model context.
+    if ((await this.locateAll(sessionId)).length !== 1) return messages;
+    return getSessionMessages(sessionId, { includeSystemMessages: true });
   }
 
   /**
@@ -322,7 +328,7 @@ export class SessionService extends EventEmitter {
     const file = findClaudeTranscript(sessionId);
     const wsl = !!file && transcriptRoots().some((r) => r.distro && file.toLowerCase().startsWith(r.dir.toLowerCase()));
     if (file && !wsl) {
-      const whole = await compactedHistory(file, sessionId).catch((e) => {
+      const whole = await compactedHistory(file, sessionId, () => this.transcript(sessionId)).catch((e) => {
         console.warn(`[sessions] reading ${sessionId} across its compactions failed, showing it from the last one: ${e?.message ?? e}`);
         return null;
       });

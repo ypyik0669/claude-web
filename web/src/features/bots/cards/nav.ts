@@ -4,6 +4,7 @@ import { createContext, useContext } from 'react';
 export interface ThreadNav {
   /** show a routine run's conversation in the thread column (← 返回 comes back) */
   openRun: (sessionId: string, title: string) => void;
+  returnDraft?: { name: string; quote(text: string): Promise<void> };
 }
 
 export const ThreadNavContext = createContext<ThreadNav | null>(null);

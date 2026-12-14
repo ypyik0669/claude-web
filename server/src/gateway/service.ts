@@ -38,7 +38,7 @@ import { buildGeminiModelList, buildOpenAIModelList, handleCompat, isCompatPrefl
 import { isSubAlias } from '../models/subagent.js';
 import { modelCaps, nearestLevel } from '../models/catalog.js';
 import type { SplitMain, SplitSub } from './split.js';
-import { UpstreamError, applyExtraHeaders, decoded, decoder, errorHeaders, forwardHeaders, passthroughHeaders, readText, replaceTopLevelString, responseHeaders, sendUpstream, translatedHeaders, waitDrain, withTimeout, type UpstreamResponse } from './upstream.js';
+import { UpstreamError, applyExtraHeaders, collectResponse, decoded, decoder, errorHeaders, forwardHeaders, passthroughHeaders, readText, replaceTopLevelString, responseHeaders, sendUpstream, translatedHeaders, waitDrain, withTimeout, type UpstreamResponse } from './upstream.js';
 import { tr } from '../i18n/index.js';
 import { NO_RETRY, PrivacyBlocked, privacyErrorStatus, type PrivacyGuard, type PrivacyService } from '../privacy/service.js';
 import { PrivacyRelay, RELAY_PREFIX } from '../privacy/relay.js';
@@ -85,6 +85,7 @@ export interface GatewayPluginHooks {
 
 export interface GatewayDeps {
   meta: MetaStore;
+  persistentFor?: (sessionId: string, providerId: string, model: string) => 'codex' | 'claude' | undefined;
   secrets?: SecretService;
   /** Provider profile with its plaintext key (null when missing / undecryptable). */
   member(providerId: string): Provider | null;
@@ -154,9 +155,10 @@ const newKey = () => `cwg-${crypto.randomBytes(24).toString('hex')}`;
 /**
  * One body through the plugins' hook: the same bytes back when it is not JSON or no plugin changed it (so an
  * untouched passthrough request keeps its exact bytes), re-serialised only when a plugin returned a different body.
- * A plugin that fails / times out is skipped by PluginService.runHook.
+ * A plugin that fails / times out is skipped by PluginService.runHook. Shared with the cache shim (shim.ts), which
+ * runs every body it sends through the same hook.
  */
-async function pluginBody(plugins: GatewayPluginHooks, hook: 'request-before' | 'response-after', meta: Omit<GatewayHookPayload, 'body'>, buf: Buffer | null, skipped?: PluginHookSkip[]): Promise<Buffer | null> {
+export async function pluginBody(plugins: GatewayPluginHooks, hook: 'request-before' | 'response-after', meta: Omit<GatewayHookPayload, 'body'>, buf: Buffer | null, skipped?: PluginHookSkip[]): Promise<Buffer | null> {
   if (!buf || !buf.length) return buf;
   let json: unknown;
   try { json = JSON.parse(buf.toString('utf8')); } catch { return buf; }
@@ -238,7 +240,9 @@ export class GatewayService extends EventEmitter {
       save: (v) => { void deps.meta.setSetting('routing.spend', v).catch(() => { /* in memory until the next save */ }); },
     });
     this.localPortWanted = deps.meta.gatewayConfig().localPort ?? 61697;
-    this.shim = new CacheShim({ meta: deps.meta, member: deps.member, ledger: deps.ledger, privacy: deps.privacy });
+    // the plugins seam is a getter, not a value: index.ts assigns `gateway.plugins` after construction, so a value
+    // here would bind null forever and the shim's request-before hook would never run
+    this.shim = new CacheShim({ meta: deps.meta, member: deps.member, persistentFor: deps.persistentFor, ledger: deps.ledger, privacy: deps.privacy, plugins: () => this.plugins });
     this.relay = deps.privacy ? new PrivacyRelay(deps.privacy, () => (this.port ? this.baseUrl() : null)) : null;
     this.keys = deps.keys ?? new GatewayKeyStore(deps.meta, deps.secrets);
     this.audit = deps.audit ?? new AuditLog(path.join(os.tmpdir(), 'cw-gateway-audit'), () => deps.meta.gatewayAudit());
@@ -1335,7 +1339,7 @@ export class GatewayService extends EventEmitter {
     for (const r of order) {
       const p = r.target;
       // a provider-login account may speak Responses while its Provider.type stays 'openai' for menus
-      const outbound = p.protocol ?? outboundOf(p.type);
+      const outbound = p.protocol ?? (p.type === 'openai' && p.responsesOnly ? 'responses' : outboundOf(p.type));
       if (!outbound) continue;
       // count_tokens is only forwarded where the wire can carry it as it is; a translated target (an account login
       // included) gets the local estimate instead of a real generation request
@@ -1456,6 +1460,7 @@ export class GatewayService extends EventEmitter {
     const track = route.op !== 'count';
     // an account login needs Claude Code's request shape, so it never passes bytes through
     const pass = !p.forceTranslate && isPassthrough(route.inbound, outbound);
+    const wrap = route.op === 'generate' && outbound === 'responses' && !route.stream && !!p.responsesStream;
     const model = r.model;
     const base = p.baseUrl?.trim() || DEFAULT_BASE[p.type];
     let path: string;
@@ -1482,8 +1487,13 @@ export class GatewayService extends EventEmitter {
         // Codex's ChatGPT backend serves /responses, Copilot serves /chat/completions: the vendor's path wins
         if (p.chatPath) path = (ctx.path.endsWith('/compact') ? `${p.chatPath}/compact` : p.chatPath) + ctx.search;
         headers = passthroughHeaders(ctx.req.rawHeaders, outbound, p.apiKey);
+        if (wrap) {
+          body = Buffer.from(JSON.stringify({ ...JSON.parse(body.toString('utf8')), stream: true }));
+          for (const name of Object.keys(headers)) if (name.toLowerCase() === 'accept') delete headers[name];
+          headers.accept = 'text/event-stream';
+        }
       } else {
-        const ir = { ...this.irOf(ctx), model, stream: route.stream };
+        const ir = { ...this.irOf(ctx), model, stream: route.stream || wrap };
         // thinking strength: only for a member model that takes it natively, at the nearest level it has
         const caps = modelCaps(p, model);
         const effortKey = `${p.id} ${model}`;
@@ -1495,7 +1505,7 @@ export class GatewayService extends EventEmitter {
         const out = buildOutbound(outbound, ir, opts);
         path = p.chatPath ?? out.path;
         body = Buffer.from(JSON.stringify(out.body));
-        headers = translatedHeaders(outbound, p.apiKey, route.stream, String(ctx.req.headers['user-agent'] ?? ''), p.authStyle);
+        headers = translatedHeaders(outbound, p.apiKey, route.stream || wrap, String(ctx.req.headers['user-agent'] ?? ''), p.authStyle);
         if (p.auth === 'oauth' && outbound === 'anthropic') {
           // a subscription login: Bearer + oauth beta, never x-api-key
           delete headers['x-api-key'];
@@ -1587,7 +1597,7 @@ export class GatewayService extends EventEmitter {
       return { kind: 'switch', status, message: `${p.name}：${message}`, passthrough: pass, model };
     };
     // 客户端指纹 (fingerprint/): opt-in per source (gateway.fingerprint) — the official CLI's headers / key order / TLS; off = no change
-    const fp = clientFingerprint(this.deps.meta.settings(), p, { outbound, path, stream: route.stream });
+    const fp = clientFingerprint(this.deps.meta.settings(), p, { outbound, path, stream: route.stream || wrap });
     if (fp) [headers, body, retryBody, noThinkingBody, noEffortBody, bareBody] = [fp.headers(headers), fp.body(body), fp.body(retryBody), fp.body(noThinkingBody), fp.body(noEffortBody), fp.body(bareBody)];
     const agentFor = fp ? fp.agentFor(p.proxy) : p.proxy ? () => accountProxyAgent(p.proxy!) : undefined;
     let up: UpstreamResponse;
@@ -1647,14 +1657,30 @@ export class GatewayService extends EventEmitter {
     }
 
     // 2xx: hold the client until the first body byte arrives, so a member that stalls can still be skipped
-    const src = pass ? up.body : decoded(up.body);
-    let it = src[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+    let it: AsyncIterator<Buffer>;
     let first: IteratorResult<Buffer>;
+    let wrappedAt: number | undefined;
     try {
-      first = await withTimeout(it.next(), deadline - Date.now());
+      if (wrap) {
+        // Give plugins, privacy restoration and usage accounting the JSON
+        // envelope the original client asked for, including on passthrough.
+        const collected = await collectResponse(up, IDLE_MS, deadline - Date.now());
+        wrappedAt = collected.firstAt;
+        first = { done: false, value: Buffer.from(JSON.stringify(collected.response)) };
+        it = { next: async () => ({ done: true, value: undefined }) };
+        up.headers = { ...up.headers, 'content-type': 'application/json' };
+        delete up.headers['content-encoding'];
+        delete up.headers['content-length'];
+        delete up.headers['transfer-encoding'];
+      } else {
+        const src = pass ? up.body : decoded(up.body);
+        it = src[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+        first = await withTimeout(it.next(), deadline - Date.now());
+      }
     } catch (e: any) {
       up.body.destroy();
       if (ctx.signal.aborted) return aborted();
+      if (wrap && e?.message !== 'timeout') return switchOn(502, tr('Responses 没有返回完整的回复'));
       return switchOn(504, e?.message === 'timeout' ? tr('{waitMs}s 内没有返回内容', { waitMs: Math.round(waitMs / 1000) }) : e?.message ?? String(e));
     }
     // 插件 response-after: the whole answer, before 隐私保护 restores it (the restore wraps ctx.res), so a plugin
@@ -1674,7 +1700,7 @@ export class GatewayService extends EventEmitter {
       const done: IteratorResult<Buffer> = { done: true, value: undefined };
       it = { next: async () => done } as AsyncIterator<Buffer>;
     }
-    const firstByteMs = Date.now() - sent;
+    const firstByteMs = (wrappedAt ?? Date.now()) - sent;
     if (track && this.states.ok(group.id, key, Date.now(), sent)) this.emit('changed'); // recovered / first success — not on every request
     if (track && (p.auth || p.account)) void this.deps.upstreams?.markSuccess(p.id);
 
@@ -1742,16 +1768,26 @@ export class GatewayService extends EventEmitter {
     const sse = new SseParser();
     const dec = new StringDecoder('utf8');
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive', ...extra });
+    let failed = '';
     const emit = async (evs: IrEvent[]) => {
       if (ctx.signal.aborted) return; // nobody to write to: never wait for a drain that cannot come
       let out = '';
-      for (const e of evs) { if (e.t === 'usage') Object.assign(usage, e.usage); out += renderer.push(e); }
+      for (const e of evs) {
+        if (e.t === 'usage') Object.assign(usage, e.usage);
+        if (e.t === 'error') failed ||= e.message;
+        out += renderer.push(e);
+      }
       if (out && !res.write(out)) await waitDrain(res, ctx.signal);
     };
     let r = first;
     let broken = '';
     while (!r.done && !ctx.signal.aborted) {
       for (const ev of sse.feed(dec.write(r.value))) await emit(parser.feed(ev));
+      if (parser.terminalReceived) {
+        if (!up.body.readableEnded) up.body.destroy();
+        await it.return?.();
+        break;
+      }
       if (ctx.signal.aborted) break;
       try { r = await withTimeout(it.next(), IDLE_MS); } catch (e: any) { broken = e?.message === 'timeout' ? tr('上游超过 5 分钟没有数据') : e?.message ?? String(e); up.body.destroy(); break; }
     }
@@ -1760,7 +1796,7 @@ export class GatewayService extends EventEmitter {
     else { for (const ev of sse.feed(dec.end())) await emit(parser.feed(ev)); for (const ev of sse.end()) await emit(parser.feed(ev)); await emit(parser.end()); }
     const tail = renderer.end();
     res.end(tail || undefined);
-    if (broken) return { kind: 'broken', status: 502, message: broken, firstByteMs, model };
+    if (broken || failed) return { kind: 'broken', status: 502, message: broken || failed, firstByteMs, model };
     return { kind: 'done', status: up.status, usage, firstByteMs, model };
   }
 

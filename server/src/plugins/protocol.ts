@@ -77,6 +77,8 @@ export interface PluginView {
   enabled: boolean;
   /** executable: the permissions were approved for this exact manifest and code */
   approved: boolean;
+  /** executable: the plugin ships with the app (a built-in root, read-only; it cannot be removed) */
+  builtin?: boolean;
   /** executable: not approved because its code changed (the permissions are the same as approved) */
   codeChanged?: boolean;
   /** executable, 'process' isolation: the user allowed it to run without file access limits */

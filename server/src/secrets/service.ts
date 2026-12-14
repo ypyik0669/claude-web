@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import { tr } from '../i18n/index.js';
+import { isolatedSecrets } from './test-home.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -15,7 +16,8 @@ const PREFIX = 'enc:';
  * Values on disk look like `enc:<scheme>:<payload>`; anything else is treated as legacy plaintext.
  */
 export class SecretService {
-  readonly scheme: SecretScheme = process.platform === 'win32' ? 'dpapi' : process.platform === 'darwin' ? 'keychain' : 'plain';
+  private readonly isolated = isolatedSecrets();
+  readonly scheme: SecretScheme = this.isolated ? 'plain' : process.platform === 'win32' ? 'dpapi' : process.platform === 'darwin' ? 'keychain' : 'plain';
   private cache = new Map<string, string>();
 
   isProtected(v: string | undefined): boolean {
@@ -41,8 +43,10 @@ export class SecretService {
         this.cache.set(out, plain);
         return out;
       }
-    } catch (e) {
-      console.error('[secrets] protect failed, storing base64:', (e as Error).message);
+    } catch {
+      // Node's execFile error message includes the command arguments (the key on macOS, its
+      // reversible encoding on Windows). Neither belongs in a server log or a support bundle.
+      console.error('[secrets] protect failed, storing base64:', this.scheme);
     }
     const out = `${PREFIX}plain:${Buffer.from(plain, 'utf8').toString('base64')}`;
     this.cache.set(out, plain);
@@ -56,6 +60,10 @@ export class SecretService {
     if (hit !== undefined) return hit;
     const [, scheme, payload] = v.split(':', 3) as [string, SecretScheme, string];
     const rest = v.slice(PREFIX.length + scheme.length + 1);
+    // Never resolve an OS-backed reference from a test fixture against the developer's account.
+    if (this.isolated && (scheme === 'keychain' || scheme === 'dpapi')) {
+      throw new Error(tr('无法解密密钥（{scheme}）：{message}', { scheme, message: 'CW_TEST_SECRETS' }));
+    }
     let plain = '';
     try {
       if (scheme === 'dpapi') {

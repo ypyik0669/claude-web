@@ -4,6 +4,21 @@
 
 Every version's changes are recorded here; installers are on the [Releases](https://github.com/ypyik0669/claude-web/releases) page. Versions follow [semantic versioning](https://semver.org/).
 
+## [0.5.20] — 2026-12-14
+
+### New
+
+- **Autonomous tasks.** Open Automation → Orchestration to research a question, look up a value locally, or propose a code change. Review the task graph, approve the proposed edit and verification command, and follow the independent review. You can pause a run and resume it later. Verification runs project code on your machine, so only approve it in a project you trust.
+- **Bot group conversations.** Pick two to five participants and a moderator. Give each a role, voice and model. Send selected messages and references to an autonomous task without including private instructions.
+- **Project folders and activity.** Open a folder in the sidebar to find its conversations and materials. Filter the home activity chart by project, model and date. The small companions above the composer react to task progress.
+- **Model controls.** The effort picker shows the levels available for the selected model. Use the infinity control or `/persistent` in supported GPT and Codex conversations. Quick Connect can detect endpoints that only accept streaming Responses.
+
+### Improved
+
+- Long runs group thinking and tool activity into expandable steps. Automatic context compaction appears briefly and remains available in the context panel. Loading history no longer replays the alert or duplicates the divider.
+- Stream updates from multiple conversations share display batches. Inactive browser tabs can release resources, and memory saving can reclaim idle conversation processes.
+- Improved screenshot and recording controls, tool call handling across relays, and opening a Mac source build from the Dock.
+
 ## [0.5.19] — 2026-12-04
 
 ### New

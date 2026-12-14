@@ -46,7 +46,9 @@ export function pickKeyframes(samples: readonly FrameSample[], o: { max?: number
   return picked.sort((a, b) => a - b);
 }
 
-const MIMES = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8'];
+// avc3 carries updated H.264 parameters when the captured tab or window changes size.
+// With avc1 a resize can produce a non-empty recording that fails halfway through playback on macOS.
+const MIMES = ['video/mp4;codecs=avc3', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/mp4;codecs=avc1', 'video/mp4'];
 
 export function pickRecorderMime(isSupported: (m: string) => boolean): { mime: string; ext: 'mp4' | 'webm' } {
   for (const m of MIMES) if (isSupported(m)) return { mime: m, ext: m.startsWith('video/mp4') ? 'mp4' : 'webm' };

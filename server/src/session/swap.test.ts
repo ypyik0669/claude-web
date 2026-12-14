@@ -108,6 +108,14 @@ describe('swapAgent / handOver of imported sessions', () => {
     expect(r.briefing).toBeUndefined();
   });
 
+  it('refuses chat-only handoffs to tool-using drivers before stopping the original session', async () => {
+    await deps.meta.setSessionMeta('safe', { chatOnly: true });
+    await expect(mods.swap.swapAgent(deps, 'safe', 'codex', undefined)).rejects.toThrow();
+    expect(pool.close).not.toHaveBeenCalled();
+    await expect(mods.swap.swapAgent(deps, 'safe', 'agy', undefined)).rejects.toThrow();
+    expect(pool.close).not.toHaveBeenCalled();
+  });
+
   it('a claude-web session (not imported) still swaps in place', async () => {
     await mods.transcripts.create({ sessionId: 'own-1', agent: 'codex', cwd: '/proj/own', title: 'own', createdAt: 1 });
     const r = await mods.swap.swapAgent(deps, 'own-1', 'gemini', undefined);

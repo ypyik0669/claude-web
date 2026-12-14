@@ -55,7 +55,7 @@ const oneLine = (s: string | undefined, max = 200) => {
 };
 
 function lineFor(e: BotTimelineEntry, items: Map<string, InboxItem>, runs: Map<string, BotRun>): string | undefined {
-  if (e.kind === 'system') return e.text ? oneLine(e.text) : undefined;
+  if (e.kind === 'system') return e.text ? oneLine(e.text, e.icon === 'profile' ? 10_000 : 200) : undefined;
   if (e.kind === 'run') {
     const r = e.runId ? runs.get(e.runId) : undefined;
     if (!r) return undefined;

@@ -4,6 +4,7 @@ import { accountWindowOf, familyWindows } from '@account-window';
 import { contextWindowFor } from '../../../../server/src/models/context-window';
 import { bareModel, relayModelName, type RelaySetup } from '../../../../server/src/models/relay-setup';
 import { tr } from '@/i18n';
+import { displayModelId } from './presentation';
 
 /**
  * The unified model picker (AiMaMi-style): every provider profile's models flattened into one list of
@@ -154,6 +155,7 @@ export function effectiveRuntime(p: Pick<Provider, 'runtime'> & { type?: Provide
 
 /** Why a source of `type` is not offered to `agent` at all (it doesn't speak that protocol), and what to do instead. */
 export function notForAgent(agent: AgentKind, type: ProviderType): string {
+  if (agent === 'agy') return tr('Antigravity 只用官方客户端的登录，不能接入其他供应商。');
   const name = agent === 'codex' ? 'Codex' : agent === 'gemini' ? 'Gemini CLI' : agent;
   return agent === 'gemini'
     ? tr('{name} 只能用 Gemini 的来源：在 Claude 对话里用它，或在「上游」把它加进一个网关组', { name })
@@ -386,12 +388,14 @@ export function buildModelMenu(i: BuildMenuInput): ModelMenu {
       ...extra,
     });
     const def = via ? via.defaultModel : a.defaultModel;
-    const list = [entry('', def ? tr('默认（{def}）', { def }) : tr('默认模型'), { isDefault: true })];
+    const list = [entry('', def ? tr('默认（{def}）', { def }) : tr('默认模型'), { isDefault: true,
+      ...(a.kind === 'agy' && !a.reportedModels?.length ? { hint: tr('由官方客户端选择') } : {}),
+    })];
     const own = via ? [...new Set([...(via.defaultModel ? [via.defaultModel] : []), ...(via.models ?? [])])].map((m) => ({ value: m, displayName: providerModelName(via, m), description: (providerModelName(via, m) !== m ? m : undefined) as string | undefined })) : agentModels(a);
     for (const m of own) if (m.value && m.value !== 'default') list.push(entry(m.value, m.displayName || m.value, { hint: m.description || undefined }));
     items.push(...list);
     const shown = list.filter(visible);
-    sections.push({ id: `agent:${a.kind}`, kind: 'agent', title: via ? `${a.name} · ${via.name}` : a.name, agent: a.kind, items: shown, count: shown.filter((x) => !x.isDefault).length, unavailable });
+    sections.push({ id: `agent:${a.kind}`, kind: 'agent', title: via ? `${a.name} · ${via.name}` : a.kind === 'agy' ? tr('Antigravity CLI · Gemini') : a.name, agent: a.kind, items: shown, count: shown.filter((x) => !x.isDefault).length, unavailable });
   }
 
   // favourites / recents: the current agent's entries only — another agent's model is a switch of agent (in a
@@ -414,7 +418,9 @@ export function filterMenu(menu: ModelMenu, query: string): ModelMenu {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) return menu;
   const hit = (it: ModelMenuItem) => {
-    const hay = `${it.providerName} ${it.model} ${it.display}`.toLowerCase();
+    // Before the first successful session the CLI has not supplied any model names yet.
+    const alias = (it.agent === 'agy' || it.providerId === OWN_PROVIDER && it.key.startsWith('agy:')) ? ' google gemini agy' : '';
+    const hay = `${it.providerName} ${it.model} ${it.display} ${displayModelId(it.display)}${alias}`.toLowerCase();
     return terms.every((t) => hay.includes(t));
   };
   const sections = menu.sections

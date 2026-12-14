@@ -1,5 +1,5 @@
-import type { AgentKind, EffortLevel, Provider, RuntimeKind } from '@shared';
-import { CATALOG, effortLevels, modelCaps, modelsFor, nearestLevel, providerModelId, type ClaudeEffort } from '@catalog';
+import type { AgentKind, EffortLevel, Provider, ReportedModel, RuntimeKind } from '@shared';
+import { CATALOG, effortLevels, gptPersistence, modelCaps, modelsFor, nearestLevel, providerModelId, type ClaudeEffort } from '@catalog';
 import { EFFORT_DESC, EFFORT_LABEL, EFFORT_MODE_NOTE, EFFORT_PROMPT_TITLE, ULTRACODE, effortTitle } from '@/ui/terms';
 import { OWN_PROVIDER, chipLabel } from './menu';
 import { tr } from '@/i18n';
@@ -31,6 +31,7 @@ export { EFFORT_PROMPT_TITLE };
 
 export interface EffortView {
   levels: EffortLevel[];
+  persistence?: 'hosted' | 'local' | 'codex';
   defaultLevel?: EffortLevel;
   /** Claude on a provider: the model's own parameter, or through the prompt */
   mode?: 'native' | 'prompt';
@@ -45,8 +46,16 @@ export interface EffortView {
  * engine use). On the official binary (`runtime: 'claude'`) only models with the parameter: it has no prompt way.
  * The Claude account and other agents: the catalog.
  */
-export function claudeEffortView(i: { agent: AgentKind; providers: Provider[]; providerId?: string; model?: string | null; runtime?: RuntimeKind }): EffortView {
+export function claudeEffortView(i: { agent: AgentKind; providers: Provider[]; providerId?: string; model?: string | null; runtime?: RuntimeKind; reported?: ReportedModel[]; agentDefault?: string }): EffortView {
   const ultracode = !!CATALOG[i.agent]?.supportsUltracode;
+  if (i.agent === 'codex') {
+    const configured = i.providers.find(p => p.id === i.providerId);
+    const model = i.model || configured?.defaultModel || i.agentDefault || i.reported?.find(m => m.isDefault)?.value;
+    const listed = i.reported?.find(m => m.value === model);
+    const advertised = listed?.supportedEffortLevels ?? effortLevels('codex', model);
+    const levels = advertised.some(l => l !== 'persistent') ? advertised : [];
+    return { levels, defaultLevel: levels.includes('medium') ? 'medium' : levels.find(l => l !== 'persistent'), ultracode, persistence: levels.includes('persistent') ? 'codex' : undefined };
+  }
   const catalogDefault = CATALOG[i.agent]?.defaultEffort;
   const provider = i.agent === 'claude' && i.providerId && i.providerId !== OWN_PROVIDER ? i.providers.find((p) => p.id === i.providerId) : undefined;
   if (!provider) return { levels: effortLevels(i.agent, i.model || undefined), defaultLevel: catalogDefault, ultracode };
@@ -56,7 +65,8 @@ export function claudeEffortView(i: { agent: AgentKind; providers: Provider[]; p
   const native = i.runtime === 'claude' ? caps.native && caps.reasoning : caps.native;
   const levels: EffortLevel[] = i.runtime === 'claude' && !native ? [] : caps.levels;
   const fallback = catalogDefault && catalogDefault !== 'ultra' && levels.length ? nearestLevel(catalogDefault as ClaudeEffort, levels as ClaudeEffort[]) : undefined;
-  return { levels, defaultLevel: caps.default ?? fallback, mode: native ? 'native' : 'prompt', ultracode };
+  const persistence = i.runtime === 'claude' ? undefined : gptPersistence(provider, model);
+  return { levels: persistence ? [...levels, 'persistent'] : levels, defaultLevel: caps.default ?? fallback, mode: native ? 'native' : 'prompt', ultracode, persistence };
 }
 
 export interface ChipTextInput {

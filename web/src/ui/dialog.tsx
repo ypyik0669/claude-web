@@ -74,7 +74,7 @@ export function DialogHost() {
   }
   return (
     <div key={cur.id} className="modal-bg dialog-bg" onMouseDown={(e) => e.target === e.currentTarget && cancel()} onKeyDown={esc}>
-      <div className="modal dialog" role="dialog" aria-modal="true">
+      <div className="modal dialog" role="dialog" aria-modal="true" aria-label={spec.title}>
         <h3>{spec.title}</h3>
         {spec.message && <div className="dialog-msg">{spec.message}</div>}
         {!!spec.items?.length && <ul className="dialog-items">{spec.items.map((it, i) => <li key={i}>{it}</li>)}</ul>}

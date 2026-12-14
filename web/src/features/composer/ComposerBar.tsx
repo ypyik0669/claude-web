@@ -93,12 +93,14 @@ export function ComposerUnder({ lead, permission, stats, status, model, subagent
   useLayoutEffect(() => {
     const el = row.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const o = new ResizeObserver(() => measure.current());
-    ro.current = o;
+    // Wrapping changes the very groups we observe. Coalesce text and size changes after delivery.
     let raf = 0;
-    const mo = typeof MutationObserver === 'undefined' ? null : new MutationObserver(() => {
+    const schedule = () => {
       if (!raf) raf = requestAnimationFrame(() => { raf = 0; measure.current(); });
-    });
+    };
+    const o = new ResizeObserver(schedule);
+    ro.current = o;
+    const mo = typeof MutationObserver === 'undefined' ? null : new MutationObserver(schedule);
     const right = el.querySelector(':scope > .cb-right');
     if (mo && right) mo.observe(right, { subtree: true, childList: true, characterData: true });
     return () => {

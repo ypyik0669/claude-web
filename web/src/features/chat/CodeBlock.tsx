@@ -125,6 +125,16 @@ export function codeOf(block: Element): string | undefined {
   return CODE_OF.get(block);
 }
 
+/** Count lines without allocating millions of strings for a collapsed block. */
+export function codePreview(text: string, maxLines: number) {
+  let lineCount = 1, end = text.length;
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) {
+    if (lineCount === maxLines) end = i;
+    lineCount++;
+  }
+  return { lineCount, preview: text.slice(0, end) };
+}
+
 /** Highlighted code with a header (language, size, copy, wrap) — used by markdown fences and tool cards. */
 export const CodeBlock = memo(function CodeBlock({ code, lang, title, startLine = 1, lineNumbers, streaming, wrap: wrap0, maxLines = 0, className, footer, run: runAt }: CodeBlockProps) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -153,9 +163,9 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, title, startLine 
       setRunning(false);
     }
   };
-  const lines = useMemo(() => text.split('\n'), [text]);
-  const truncated = maxLines > 0 && !all && lines.length > maxLines;
-  const shown = truncated ? lines.slice(0, maxLines).join('\n') : text;
+  const { lineCount, preview } = useMemo(() => codePreview(text, maxLines), [text, maxLines]);
+  const truncated = maxLines > 0 && !all && lineCount > maxLines;
+  const shown = truncated ? preview : text;
   const body = useMemo(() => highlight(shown, l), [shown, l]);
   const isMermaid = lang === 'mermaid';
   const isGraph = lang === 'nodegraph';
@@ -166,7 +176,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, title, startLine 
   const seen = useRef<(Pick<BlankInfo, 'translated' | 'foreignTags' | 'foreignAttrs'> & { problem: BlankProblem }) | null>(null);
   const settled = useRef(false);
   const guarded = !((isMermaid || isGraph) && !streaming);
-  const shownLines = truncated ? maxLines : lines.length;
+  const shownLines = truncated ? maxLines : lineCount;
   useEffect(() => {
     const pre = preRef.current;
     if (!guarded || settled.current || !pre) return;
@@ -179,7 +189,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, title, startLine 
       if ('fix' in step) { setFix(step.fix); return; }
       settled.current = true;
       reportBlank({
-        ...seen.current!, outcome: step.report, lang, lines: lines.length, chars: text.length, streaming: !!streaming,
+        ...seen.current!, outcome: step.report, lang, lines: lineCount, chars: text.length, streaming: !!streaming,
         forcedColors: matchMedia('(forced-colors: active)').matches, desktop: !!desktop, browser: browserOf(navigator.userAgent),
       });
     };
@@ -189,7 +199,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, title, startLine 
     const watch = new MutationObserver(schedule);
     watch.observe(pre, { childList: true, subtree: true, characterData: true, attributes: true });
     return () => { clearTimeout(t); watch.disconnect(); };
-  }, [guarded, shown, shownLines, l, lineNumbers, wrap, fix, streaming, lang, lines.length, text.length]);
+  }, [guarded, shown, shownLines, l, lineNumbers, wrap, fix, streaming, lang, lineCount, text.length]);
   // a finished ```nodegraph block is drawn (streaming: the code as usual, like Mermaid); its own footer has copy / source
   if (isGraph && !streaming) return (
     <div ref={rootRef} className={clsx('code', 'ng-block', className)}>
@@ -200,7 +210,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, title, startLine 
     <div ref={rootRef} className={clsx('code', wrap && 'wrap', className)}>
       <div className="code-head">
         <span className="code-lang" title={title}>{label}</span>
-        <span className="code-meta">{tr('{linesCount} 行{v}', { linesCount: lines.length, v: text.length > 2000 ? ` · ${(text.length / 1024).toFixed(1)} KB` : '' })}</span>
+        <span className="code-meta">{tr('{linesCount} 行{v}', { linesCount: lineCount, v: text.length > 2000 ? ` · ${(text.length / 1024).toFixed(1)} KB` : '' })}</span>
         <span className="grow" />
         {canRun && (
           <button className="code-btn" disabled={running} title={running ? tr('运行中…') : tr('运行')} aria-label={running ? tr('运行中…') : tr('运行')} onClick={() => void doRun()}>
@@ -248,7 +258,7 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, title, startLine 
       )}
       {(truncated || footer) && (
         <div className="code-foot">
-          {truncated && <button className="link" onClick={() => setAll(true)}>{tr('全部显示（{textCount} 字符，{linesCount} 行）', { textCount: text.length, linesCount: lines.length })}</button>}
+          {truncated && <button className="link" onClick={() => setAll(true)}>{tr('全部显示（{textCount} 字符，{linesCount} 行）', { textCount: text.length, linesCount: lineCount })}</button>}
           {footer}
         </div>
       )}

@@ -7,6 +7,7 @@ import { evalForm, evalSource, evalSyntaxError, parseKey, type MouseAct, type Pa
 import { markCursor } from './cursor';
 import { viewportOf, type ViewportId } from './viewport';
 import { guestOf, patchTab, tabOf, waitGuest, type WebviewEl } from './state';
+import { WAKE_MS, justWoken, touchTab, wakeTab } from './tab-sleep';
 import { loadable } from './url';
 import type { PickedEl } from './annotate-model';
 import { tr } from '@/i18n';
@@ -49,6 +50,25 @@ function runIn<T>(el: WebviewEl, code: string): Promise<T> {
   if (!scriptable(el)) return Promise.reject(new Error(NOT_SCRIPTABLE()));
   return el.executeJavaScript<T>(code);
 }
+
+// On macOS a synthetic Cmd/Ctrl+A reaches the guest, but does not go through the app menu's
+// Select All command. Bind just the next key pair to the field it started in. Editors that handled
+// the shortcut, page navigations, or a change of focus get no fallback. No field contents cross out.
+const MAC_SELECT = `(() => {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 1000);
+  const opts = { once: true, capture: true, signal: ctrl.signal };
+  addEventListener('keydown', down => {
+    const field = down.composedPath()[0];
+    if (!down.isTrusted || down.key.toLowerCase() !== 'a' || !(down.metaKey || down.ctrlKey) || down.altKey || down.shiftKey) return;
+    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) || field.selectionStart == null) return;
+    addEventListener('keyup', up => {
+      clearTimeout(timer);
+      if (down.defaultPrevented || !up.isTrusted || up.key.toLowerCase() !== 'a' || up.composedPath()[0] !== field) return;
+      if (field.isConnected && field.getRootNode().activeElement === field) field.select();
+    }, opts);
+  }, opts);
+})()`;
 
 /** How much longer a page that is still loading is waited for when something has to be asked of it. */
 export const ASK_WAIT_MS = 3_000;
@@ -104,11 +124,13 @@ async function capture(el: WebviewEl): Promise<Picture> {
 
 /**
  * The page of a tab. The tab's <webview> exists once the tab has an address (a new tab has none): `navigate` on such
- * a tab gives it one, which mounts the page.
+ * a tab gives it one, which mounts the page. A tab put to sleep is woken by whatever needs its page.
  */
 export function pageOf(tabId: string): PageHandle {
   const need = async (): Promise<WebviewEl> => {
-    const el = guestOf(tabId) ?? (await waitGuest(tabId, 8000));
+    // woken here, or a moment ago where the operation started (host.ts onScreen): its page loads from the network
+    const woke = wakeTab(tabId) || justWoken(tabId);
+    const el = guestOf(tabId) ?? (await waitGuest(tabId, woke ? WAKE_MS : 8000));
     if (!el) throw new Error(tabOf(tabId) ? tr('内置浏览器的这个标签页还没准备好。') : tr('这个标签页已经关掉了：用 browser_open 重新打开网址。'));
     return el;
   };
@@ -128,9 +150,11 @@ export function pageOf(tabId: string): PageHandle {
       if (!loadable(url)) throw new Error(tr('内置浏览器只打开 http / https 的地址：{url}', { url: url.slice(0, 200) }));
       const tab = tabOf(tabId);
       if (!tab) throw new Error(tr('这个标签页已经关掉了：用 browser_open 重新打开网址。'));
-      if (!tab.src) {
-        // a new tab: giving it an address is what creates its page
-        patchTab(tabId, { src: url, url, loading: true, error: undefined });
+      if (!tab.src || tab.asleep) {
+        // a new tab, or one put to sleep (tab-sleep.ts): giving it an address is what creates its page — a sleeping
+        // tab's is made right at the new address, not at the old one first
+        touchTab(tabId);
+        patchTab(tabId, { src: url, url, loading: true, error: undefined, ...(tab.asleep ? { asleep: false } : {}) });
       } else {
         const had = await need();
         patchTab(tabId, { error: undefined });
@@ -190,6 +214,10 @@ export function pageOf(tabId: string): PageHandle {
       const el = await need();
       const k = parseKey(key);
       if (!k.keyCode) throw new Error(tr('不认识的按键：{key}', { key }));
+      if (desktop?.platform === 'darwin' && k.keyCode === 'A' && k.modifiers.length === 1 &&
+          (k.modifiers[0] === 'control' || k.modifiers[0] === 'meta') && !el.isLoadingMainFrame?.()) {
+        await runIn(el, MAC_SELECT).catch(() => {}); // a page that has just changed still receives the shortcut
+      }
       const mods = k.modifiers.length ? { modifiers: k.modifiers } : {};
       await el.sendInputEvent({ type: 'keyDown', keyCode: k.keyCode, ...mods });
       if (k.char !== undefined) await el.sendInputEvent({ type: 'char', keyCode: k.char, ...mods });

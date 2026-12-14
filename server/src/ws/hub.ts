@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { DisplayStream } from './display-stream.js';
+import { piStatus } from '../agents/pi-auth.js';
 import type { ImportService } from '../import/service.js';
 import fs from 'node:fs';
 import type { WebSocket, WebSocketServer } from 'ws';
@@ -102,6 +104,7 @@ import { handleCloud, isCloudRequest, type CloudServices } from '../cloud/handle
 import type { ThemeService } from '../themes/service.js';
 import type { OpeningService } from '../openings/service.js';
 import { usable } from '../themes/tools.js';
+import { RunStream } from '../orchestra/stream.js';
 import { handleOrchestra, isOrchestraRequest } from '../orchestra/handlers.js';
 import { handleBackground, isBackgroundRequest, isTaskGone, type BackgroundService } from '../background/service.js';
 import { isWebKeySetting, maskWebSettings, type WebService } from '../web/service.js';
@@ -202,12 +205,14 @@ export interface Services {
 }
 
 /** Requests after which something connects out: they wait for a fresh look at the proxy. (`web.search` waits inside WebService, like the agents' searches.) */
-const GOES_OUT = new Set<string>(['session.open', 'session.send', 'session.setProvider', 'session.switchAgent', 'providers.probe', 'providers.refreshModels', 'import.run', 'terminal.open', 'im.set', 'im.test', 'mcp.registry', 'sync.remote.test', 'sync.remote.push', 'sync.remote.pull']);
+const GOES_OUT = new Set<string>(['session.open', 'session.send', 'session.setProvider', 'session.switchAgent', 'providers.probe', 'providers.refreshModels', 'import.run', 'terminal.open', 'im.set', 'im.test', 'mcp.registry', 'sync.remote.test', 'sync.remote.push', 'sync.remote.pull', 'orchestra.host.start', 'orchestra.host.decide', 'orchestra.run.resume', 'bots.rooms.send']);
 
 const isLoopback = (a: string | undefined) => !!a && (a === '::1' || a.startsWith('127.') || a.startsWith('::ffff:127.'));
 
 export class Hub {
   private clients = new Set<WebSocket>();
+  private readonly displays = new WeakMap<WebSocket, DisplayStream>();
+  private readonly runs = new RunStream<WebSocket>();
   /** Connections from another machine's FederationService (`?peer=<serverId>`): never sent what we got from our own peers. */
   private peerConns = new WeakSet<WebSocket>();
   /**
@@ -308,7 +313,10 @@ export class Hub {
     s.web.on('changed', () => this.broadcast({ kind: 'web.changed' }));
 
     s.federation?.on('event', (e: ServerEvent) => this.broadcast(e, true));
-    s.orchestra.on('changed', (run, removed) => this.broadcast({ kind: 'orchestra.changed', run, removed }));
+    s.orchestra.on('changed', (run, removed) => {
+      if (!run.host) this.broadcast({ kind: 'orchestra.changed', run, removed });
+      else this.runs.publish(run,removed,this.clients,(c,text)=>{if(c.readyState===c.OPEN){this.displays.get(c)?.barrier();c.send(text);}});
+    });
     s.orchestra.on('workflows', () => this.broadcast({ kind: 'orchestra.workflows.changed' }));
     s.background.on('changed', (session) => this.broadcast({ kind: 'background.changed', session }));
     s.characters.on('changed', () => this.broadcast({ kind: 'characters.changed' }));
@@ -317,6 +325,7 @@ export class Hub {
     s.openings?.on('changed', () => this.broadcast({ kind: 'openings.changed' }));
     s.agents.events.on('reported', () => this.broadcast({ kind: 'agents.changed' }));
     s.config.events?.on('authChanged', () => this.broadcast({ kind: 'auth.changed' }));
+    s.bots.on('room', (event) => this.broadcast({ kind: 'bots.room', ...event }));
     s.bots.on('changed', (bots) => this.broadcast({ kind: 'bots.changed', bots }));
     s.bots.on('run', (run) => this.broadcast({ kind: 'bots.run', run }));
     s.bots.on('inbox', (item) => this.broadcast({ kind: 'bots.inbox', item }));
@@ -326,17 +335,32 @@ export class Hub {
 
   /** `fromPeer`: re-broadcast of another machine's event — local clients only (two machines peering each other would echo forever). */
   broadcast(event: ServerEvent, fromPeer = false) {
-    const msg = JSON.stringify({ type: 'event', event } satisfies WireDown);
-    for (const c of this.clients) if (c.readyState === c.OPEN && !(fromPeer && this.peerConns.has(c))) c.send(msg);
+    let msg: string | undefined;
+    for (const c of this.clients) {
+      if (c.readyState !== c.OPEN || (fromPeer && this.peerConns.has(c))) continue;
+      if (this.displays.get(c)?.enqueue(event)) continue;
+      c.send(msg ??= JSON.stringify({ type: 'event', event } satisfies WireDown));
+    }
   }
 
   private send(ws: WebSocket, down: WireDown) {
+    this.displays.get(ws)?.barrier();
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(down));
   }
 
   private onConnect(ws: WebSocket, req?: IncomingMessage) {
     this.clients.add(ws);
-    try { if (req && new URL(req.url ?? '/', 'http://x').searchParams.get('peer')) this.peerConns.add(ws); } catch { /* not a peer */ }
+    try {
+      const q = new URL(req?.url ?? '/', 'http://x').searchParams;
+      if (q.get('peer')) this.peerConns.add(ws);
+      else if (q.get('stream') === 'display-v1') {
+        this.displays.set(ws, new DisplayStream((event) => {
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ type: 'event', event } satisfies WireDown));
+        }, q.get('frames') === '1' ? (frame) => {
+          if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(frame));
+        } : undefined));
+      }
+    } catch { /* not a peer */ }
     if (req && ((req.socket as any)?.cwRemote || (req as any).cwDevice)) this.remoteConns.add(ws);
     if (this.peerConns.has(ws) || this.remoteConns.has(ws) || !isLoopback(req?.socket?.remoteAddress)) this.otherScreen.add(ws);
     const fed = this.s.federation;
@@ -344,9 +368,14 @@ export class Hub {
     // startup discovery happens before anyone is connected: tell each new client what's waiting to be joined
     void this.s.library.detect().then((kinds) => { if (kinds.length) this.send(ws, { type: 'event', event: { kind: 'library.discovered', kinds } }); }).catch(() => {});
     // a window that hosted the built-in browser is gone with its connection: what it was asked fails now, not in 30 s
-    ws.on('close', () => { this.clients.delete(ws); this.s.web.dropConnection(ws); this.s.themes.dropConnection(ws); this.s.openings?.dropConnection(ws); });
+    const drop = () => {
+      this.displays.get(ws)?.dispose();
+      this.displays.delete(ws);
+      this.clients.delete(ws);
+    };
+    ws.on('close', () => { drop(); this.s.web.dropConnection(ws); this.s.themes.dropConnection(ws); this.s.openings?.dropConnection(ws); });
     // without a listener, a malformed frame / oversized payload makes ws emit an 'error' that crashes the server
-    ws.on('error', () => this.clients.delete(ws));
+    ws.on('error', drop);
     ws.on('message', async (raw) => {
       let up: WireUp;
       try {
@@ -513,6 +542,13 @@ export class Hub {
     // rewind (the copy would run ungated)
     refuseOnThread(req, (id) => !!s.bots.threads.isThread(id));
     if (isAgentConfigRequest(req)) return handleAgentConfig(s.agentConfig, req);
+    if (req.kind === 'orchestra.run.get' && typeof req.watch === 'boolean') {
+      if (!req.watch) { this.runs.watch(ws,req.runId,false); return null; }
+      const run=s.orchestra.snapshot(req.runId);
+      if (run instanceof Promise) return run; // archived runs are immutable
+      if (run.host && (run.state==='running' || run.state==='waiting')) this.runs.watch(ws,run.id,true);
+      return run;
+    }
     if (isOrchestraRequest(req)) return handleOrchestra(s.orchestra, req);
     if (isBackgroundRequest(req)) return handleBackground(s.background, req);
     if (isCharactersRequest(req)) return handleCharacters(s.characters, req, this.peerConns.has(ws) || this.remoteConns.has(ws));
@@ -1330,6 +1366,8 @@ export class Hub {
       case 'secrets.migrate':
         await s.providers.migrateSecrets();
         return null;
+      case 'ledger.activity':
+        return s.ledger.activity();
       case 'ledger.list':
         return s.ledger.list(req.days, req.sessionId);
       case 'ledger.export':
@@ -1469,8 +1507,14 @@ export class Hub {
       // the one-sentence generator is gone (it left its conversations in the list): a bot starts as a conversation now
       case 'bots.generate': throw new Error(tr('一句话生成 Bot 已停用：新建 Bot 后在它的对话里说你要什么'));
       // chat-first bots: a bot is a conversation (its thread), with its timeline beside it
-      case 'bots.start': refusePeerUnc(req.cwd, this.peerConns.has(ws)); return s.bots.startBot({ name: req.name, avatar: req.avatar, templateId: req.templateId, cwd: req.cwd });
-      case 'bots.thread.open': return s.bots.threadOpen(req.id);
+      case 'bots.start': refusePeerUnc(req.cwd, this.peerConns.has(ws)); return s.bots.startBot({ name: req.name, avatar: req.avatar, templateId: req.templateId, cwd: req.cwd, persona: req.persona });
+      case 'bots.rooms.list': return s.bots.rooms.list();
+      case 'bots.rooms.get': return s.bots.rooms.get(req.id);
+      case 'bots.rooms.save': return s.bots.rooms.save(req.draft, req.id, req.expectedRevision, req.forgetNotes);
+      case 'bots.rooms.send': return s.bots.rooms.send(req.id, req.message);
+      case 'bots.rooms.stop': await s.bots.rooms.stop(req.id); return null;
+      case 'bots.rooms.delete': await s.bots.rooms.remove(req.id); return null;
+      case 'bots.thread.open': return s.bots.threadOpen(req.id, req.draftOnly === true);
       case 'bots.thread.seen': await s.bots.seen(req.id); return null;
       case 'bots.timeline.list': return s.bots.timeline(req.id, req.before, req.limit);
       case 'bots.templates': return s.bots.templates();
@@ -1494,6 +1538,9 @@ export class Hub {
       case 'android.packages': return s.android.packages(req.serial);
       case 'android.launchApp': return s.android.launchApp(req.serial, req.pkg);
       case 'android.startEmulator': return s.android.startEmulator(req.avd);
+      case 'agents.pi.status':
+        this.localWindowOnly(ws, tr('Pi 的授权状态'));
+        return piStatus(req.check);
       case 'agents.codex.account': return s.agents.codexLogin().account();
       case 'agents.codex.login.begin': return s.agents.codexLogin().begin(!!req.device);
       case 'agents.codex.login.status': return s.agents.codexLogin().status(req.id);

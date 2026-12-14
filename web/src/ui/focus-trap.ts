@@ -15,7 +15,7 @@ export function wrapIndex(at: number, count: number, back: boolean): number | nu
 /** The modal box's onKeyDown: a Tab that would leave `box` wraps around inside it. */
 export function trapTab(e: { key: string; shiftKey: boolean; preventDefault(): void }, box: HTMLElement | null): void {
   if (e.key !== 'Tab' || !box) return;
-  const items = [...box.querySelectorAll<HTMLElement>(TABBABLE)].filter((el) => !el.closest('[hidden]'));
+  const items = [...box.querySelectorAll<HTMLElement>(TABBABLE)].filter((el) => !el.closest('[hidden], [inert]') && el.tabIndex >= 0);
   const to = wrapIndex(items.indexOf(document.activeElement as HTMLElement), items.length, e.shiftKey);
   if (to === null) return;
   e.preventDefault();

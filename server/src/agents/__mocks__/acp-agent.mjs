@@ -72,12 +72,12 @@ rl.on('line', async (line) => {
       const sid = m.params.sessionId;
       const text = m.params.prompt.map((p) => p.text ?? '').join('');
       update(sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking about it' } });
-      // a goal's prompt carries 「GOAL_STATUS: complete…」, so the echo finishes a goal in one round; the first
-      // MOCK_GOAL_CONTINUE goal prompts answer 「GOAL_STATUS: continue」 instead (a goal that runs several rounds)
-      const goalContinue = /GOAL_STATUS/.test(text) && ++goalPrompts <= Number(process.env.MOCK_GOAL_CONTINUE ?? 0);
+      // The protocol in the request is not a verdict. Send a separate final marker.
+      const goal = /GOAL_STATUS/.test(text);
+      const goalContinue = goal && ++goalPrompts <= Number(process.env.MOCK_GOAL_CONTINUE ?? 0);
       const echo = () => {
         update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Echo: ' } });
-        update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: goalContinue ? `${text.replace(/GOAL_STATUS/g, 'GOAL-STATUS')}\nGOAL_STATUS: continue` : text } });
+        update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
       };
       // MOCK_SLOW_ANSWER=1: a 'slow' prompt is answered after its command (an answer below the folded steps, as a
       // real agent's), not before it
@@ -149,6 +149,7 @@ rl.on('line', async (line) => {
       // 'WRITE:<file>' writes <file> in the session cwd (content = MOCK_ACP_TAG) so orchestration e2e has a diff to merge
       for (const w of text.matchAll(/WRITE:([\w.-]+)/g)) fs.writeFileSync(path.join(sessionCwd, w[1]), `${process.env.MOCK_ACP_TAG ?? 'mock'}\n`);
       if (text.includes('plan')) update(sid, { sessionUpdate: 'plan', entries: [{ content: 'step one', status: 'completed', priority: 'high' }, { content: 'step two', status: 'in_progress', priority: 'medium' }] });
+      if (goal) update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\nGOAL_STATUS: ' + (goalContinue ? 'continue' : 'complete') } });
       reply({ stopReason: 'end_turn' });
       break;
     }

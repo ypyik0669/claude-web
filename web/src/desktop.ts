@@ -63,8 +63,9 @@ export interface DesktopBridge {
   setZoom?(ask: 'in' | 'out' | 'reset' | number): Promise<ZoomInfo>;
   onZoom?(cb: (e: ZoomInfo & { changed: boolean; ask: 'in' | 'out' | 'reset' | 'set' }) => void): () => void;
   // the built-in browser (features/browser): a page of it wants a new window → a new tab here; a picture of a page
-  onBrowserPopup?(cb: (p: { url: string }) => void): () => void;
+  onBrowserPopup?(cb: (p: { id: number; url: string; background?: boolean }) => void): () => void;
   /** `id`: the <webview>'s `getWebContentsId()`. Null: nothing could be drawn. */
+  guestCanSleep?(id: number): Promise<boolean>;
   captureGuest?(id: number): Promise<{ mime: 'image/jpeg' | 'image/png'; data: string; width?: number; height?: number } | null>;
   /** the app opens this `file:///…` page in the built-in browser next: the shell lets that one tab load it, and refuses
    *  every other file: load there (desktop/src/file-guard.ts). False: not a file address it takes. */

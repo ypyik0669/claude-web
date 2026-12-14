@@ -27,7 +27,7 @@ function fakeGit(o: { repo?: boolean } = {}) {
     broken: new Set(), orphans: new Map(),
     calls, branch: 'main', mergeResult: { ok: true }, wts, branches,
     async root(cwd) { return o.repo === false ? null : cwd; },
-    async currentBranch() { return git.branch; },
+    async currentBranch(dir) { return wts.get(dir)?.branch ?? git.branch; },
     async free(_r, dir, branch) { return !wts.has(dir) && !branches.has(branch); },
     async worktreeAdd(_r, dir, branch, from) {
       if (wts.has(dir) || branches.has(branch)) throw new Error('exists');
@@ -46,7 +46,7 @@ function fakeGit(o: { repo?: boolean } = {}) {
       b.unmerged++;
       return true;
     },
-    async head(dir) { return branches.get(wts.get(dir)!.branch)!.tip; },
+    async head(dir) { if(dir==='/repo')return 'base'; return branches.get(wts.get(dir)!.branch)!.tip; },
     async diffStat(_r, base, branch) { return { stat: `${base}..${branch} @${branches.get(branch)?.tip}`, files: 1 }; },
     async diff(_r, _b, branch) { return `diff of ${branch}`; },
     async merge(_cwd, branch) {
@@ -281,6 +281,79 @@ describe('OrchestraService scheduling', () => {
     await expect(svc.saveWorkflow({ name: 'x', cwd: '/r', nodes: [task('a', ['b']), task('b', ['a'])] })).rejects.toThrow(/环/);
     const w = await svc.saveWorkflow({ name: 'x', cwd: '/r', nodes: [task('a', [], { agent: 'gemini' })] });
     await expect(svc.start(w.id, '')).rejects.toThrow(/gemini/);
+  });
+});
+describe('service-wide execution and recoverable branches', () => {
+  it.each([1, 3])('bounds actual candidates across runs and a judge, limit %i', async limit => {
+    maxParallel = limit;
+    const svc = svcOf();
+    const a = await startRun(svc, [compare({ agents:['claude','codex','gemini'], judge:'claude' })]);
+    const b = await startRun(svc, [compare({ agents:['claude','codex','gemini'] })]);
+    const replied = new Set<FakeSession>();
+    for(let i=0;i<7;i++){
+      await until(() => sessions.some(s => s.prompts.length && !replied.has(s)));
+      await tick();
+      const active=sessions.filter(s=>!replied.has(s));
+      expect(active.length).toBeLessThanOrEqual(limit);
+      const s=active[0];replied.add(s);
+      s.reply('WINNER: claude');
+    }
+    await until(()=>a.state==='waiting' && b.state==='waiting' && a.nodes.cmp.judge?.state==='done');
+    expect(sessions.length).toEqual(7);
+  });
+  it('never starts jobs from a cancelled queue and makes room for another run', async()=>{
+    maxParallel=1;
+    const svc=svcOf();
+    const a=await startRun(svc,[compare()]);
+    await until(()=>sessions[0]?.prompts.length===1);
+    const b=await startRun(svc,[task('other')]);
+    await tick();expect(sessions.length).toBe(1);
+    await svc.cancel(a.id);
+    await until(()=>sessions[1]?.prompts.length===1);
+    sessions[0].reply('late');
+    expect(sessions[1].prompts[0]).toContain('do other');
+    sessions[1].reply('ok');await until(()=>b.state==='done');
+    expect(sessions).toHaveLength(2);
+    expect(a.state).toBe('cancelled');
+  });
+  it('restores approval and sealed choices exactly as they were, without opening any sessions',async()=>{
+    const svc=svcOf();
+    const a=await toWaitingCompare(svc);
+    const b=await startRun(svc,[{kind:'approval',id:'wait',title:'approval',dependsOn:[]}]);
+    await svc.shutdown();
+    const restored=svcOf();await restored.init();
+    expect(restored.get(a.id).state).toBe('waiting');
+    expect(restored.get(b.id).state).toBe('waiting');
+    await restored.approve(b.id,'wait','approve');
+    await restored.pick(a.id,'cmp','claude');
+    expect(restored.get(a.id).state).toBe('done');
+    expect(restored.get(b.id).state).toBe('done');
+    expect(sessions).toHaveLength(2);
+  });
+  it('on explicit resume reuses only a completed candidate with a pinned, clean worktree',async()=>{
+    const svc=svcOf();
+    const run=await startRun(svc,[compare()]);
+    await until(()=>sessions.length===2&&sessions.every(s=>!!s.prompts.length));
+    sessions[0].reply('first answer');
+    await until(()=>!!run.nodes.cmp.candidates?.[0].head,650);
+    const head=run.nodes.cmp.candidates![0].head;
+    await svc.shutdown();
+    const restored=svcOf();await restored.init();
+    const r=await restored.resume(run.id);
+    await until(()=>!!sessions[2]?.prompts.length);
+    expect(sessions[2].agent).toBe('codex');
+    sessions[2].reply('second answer');
+    await until(()=>r.state==='waiting');
+    expect(r.nodes.cmp.candidates?.[0]).toMatchObject({head,output:'first answer'});
+    expect(sessions.length).toBe(3);
+  });
+  it('never authorizes work downstream of a result with a non-success stop reason',async()=>{
+    const svc=svcOf();const r=await startRun(svc,[task('a'),task('b',['a'])]);
+    await until(()=>sessions[0]?.prompts.length===1);
+    sessions[0].emit('message',{type:'result',stop_reason:'cancelled',is_error:false,result:'partial'});
+    await tick();
+    expect(r.nodes.a.state).toBe('cancelled');expect(r.nodes.b.state).toBe('skipped');
+    expect(sessions).toHaveLength(1);
   });
 });
 

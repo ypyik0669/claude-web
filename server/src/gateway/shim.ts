@@ -18,6 +18,9 @@
 //   · a forced tool call (tool_choice naming a tool / "required" — 自动判断's safety check) that a thinking model
 //     refuses (official DeepSeek: 400 「Thinking mode does not support this tool_choice」) goes again with
 //     `thinking: {type: "disabled"}`; from then on that profile's forced calls go that way (in memory);
+//   · runs the plugins' request-before hook (插件, plugins/) on every JSON body it sends — after privacy redaction
+//     and its own decoration, like the gateway's attempts (service.ts) — so an executable plugin's overlay
+//     reaches these conversations too; nothing is called when no plugin declares the hook;
 //   · logs every call in the ledger (kind 'gateway', via 'shim', under the session's own id `/s/…`).
 //   · Codex on an openai profile (providers.agentLaunch) speaks /v1/responses: forwarded as it is, except to a
 //     relay without that endpoint (404 / 405 / 501 not about the model — most relays and Chinese vendors): there
@@ -31,6 +34,7 @@ import http from 'node:http';
 import { StringDecoder } from 'node:string_decoder';
 import type { MetaStore } from '../meta/store.js';
 import type { LedgerEntry, Provider } from '../protocol.js';
+import { gptPersistence } from '../models/catalog.js';
 import { openaiBase } from '../providers/service.js';
 import { modelCaps, nearestLevel } from '../models/catalog.js';
 import * as C from './openai-chat.js';
@@ -39,11 +43,13 @@ import { DEFAULT_BASE, joinUrl, upstreamErrorMessage } from './convert.js';
 import { SseParser } from './sse.js';
 import type { IrEvent, IrUsage } from './ir.js';
 import { CACHE_KEY_MAX, SseLines, addMissing, affinityHeaders, dropEmptyReasoning, fixChatUsage, forcesTool, insertTopLevelField, isParamRejection, mentionsCacheKey, mentionsEffort, refusesForcedTool, thinkingOff } from './cache.js';
-import { UpstreamError, decoded, errorHeaders, passthroughHeaders, readText, responseHeaders, sendUpstream, waitDrain, withTimeout, type UpstreamResponse } from './upstream.js';
+import { pluginBody, type GatewayPluginHooks } from './service.js';
+import { UpstreamError, collectResponse, decoded, errorHeaders, passthroughHeaders, readText, responseHeaders, sendUpstream, waitDrain, withTimeout, type UpstreamResponse } from './upstream.js';
 import { NO_RETRY, PrivacyBlocked, privacyErrorStatus, type PrivacyGuard, type PrivacyService } from '../privacy/service.js';
 import { tr } from '../i18n/index.js';
 
 export const SHIM_PREFIX = '/gateway/~p/';
+
 const TIMEOUT_MS = 10 * 60_000; // one upstream, no failover to hurry for: the client's own timeout decides
 const IDLE_MS = 5 * 60_000;
 const BODY_LIMIT = 64 * 1024 * 1024;
@@ -82,11 +88,18 @@ function sendError(ctx: Ctx, status: number, headers: UpstreamResponse['headers'
 
 export interface ShimDeps {
   meta: MetaStore;
+  persistentFor?: (sessionId: string, providerId: string, model: string) => 'codex' | 'claude' | undefined;
   /** Provider profile with its plaintext key (null when missing / undecryptable). */
   member(providerId: string): Provider | null;
   ledger?: { record(e: LedgerEntry): void };
   /** 隐私保护: bodies redacted before they leave, answers restored (privacy/) */
   privacy?: PrivacyService;
+  /**
+   * 插件 (plugins/): the gateway's request-before hook on every JSON body this shim sends. A getter, not a value:
+   * GatewayService wires `() => this.plugins` because index.ts assigns `gateway.plugins` after construction.
+   * Not set, or no enabled plugin declares the hook → nothing is called (the bytes go through unchanged).
+   */
+  plugins?: () => GatewayPluginHooks | null;
 }
 
 interface Ctx {
@@ -101,6 +114,8 @@ interface Ctx {
   /** the session the call belongs to (ledger); a fork's own id while its cache key is the parent's */
   sessionId: string;
   cacheKey?: string;
+  /** what the request asked for (the plugin hook's payload; '' when the body is not JSON) */
+  model: string;
   signal: AbortSignal;
   t0: number;
   /** prompt_cache_key we put in (for the CW_SHIM_DEBUG line) */
@@ -194,10 +209,10 @@ export class CacheShim {
     if (own ?? key) addMissing(headers, affinityHeaders((own ?? key)!, p.type === 'grok'));
     const ac = new AbortController();
     res.on('close', () => { if (!res.writableFinished) ac.abort(); });
-    const ctx: Ctx = { req, res, p, base: openaiBase(p.baseUrl || DEFAULT_BASE[p.type]), rest, search: url.search, raw, headers, sessionId, cacheKey: key, signal: ac.signal, t0: Date.now(), scrub: this.deps.privacy ? (t) => this.deps.privacy!.scrub(t) : undefined };
+    const ctx: Ctx = { req, res, p, base: openaiBase(p.baseUrl || DEFAULT_BASE[p.type]), rest, search: url.search, raw, headers, sessionId, cacheKey: key, model: String(json?.model ?? ''), signal: ac.signal, t0: Date.now(), scrub: this.deps.privacy ? (t) => this.deps.privacy!.scrub(t) : undefined };
     if (!json || typeof json !== 'object' || Array.isArray(json)) return this.forward(ctx);
     if (isResponses) return p.noResponsesApi ? this.responsesViaChat(ctx, json) : this.responses(ctx, json);
-    if (p.type === 'openai' && p.responsesApi !== false && !p.noResponsesApi && wantsResponses(String(json.model ?? ''))) return this.viaResponses(ctx, json);
+    if (p.type === 'openai' && p.responsesApi !== false && !p.noResponsesApi && (p.responsesOnly || wantsResponses(String(json.model ?? '')))) return this.viaResponses(ctx, json);
     return this.chat(ctx, json);
   }
 
@@ -215,12 +230,35 @@ export class CacheShim {
   }
 
   /**
+   * 插件 (plugins/): request-before on a body this shim is about to send — after 隐私保护 redaction and the
+   * shim's own decoration (prompt_cache_key / thinking off), so a plugin sees, and may change, exactly what goes
+   * upstream, in the same order as the gateway's attempts. A hook that fails / times out is skipped by
+   * PluginService.runHook; anything thrown here is caught the same way — the request goes through unchanged.
+   */
+  private async pluginRequest(ctx: Ctx, url: string, body: Buffer | null): Promise<Buffer | null> {
+    const plugins = this.deps.plugins?.();
+    if (!plugins?.hasHook('request-before') || !body?.length) return body;
+    // the sub-path actually sent (/v1/chat/completions or /v1/responses), not the inbound one — the gpt-* and
+    // Codex conversions send the other of the two
+    const path = /\/v1\/(?:chat\/completions|responses)(?=[/?#]|$)/.exec(url)?.[0] ?? ctx.rest;
+    try {
+      return (await pluginBody(plugins, 'request-before', { source: ctx.p.name, model: ctx.model, path }, body)) ?? body;
+    } catch {
+      return body;
+    }
+  }
+
+  /**
    * One upstream request. A body we decorated (prompt_cache_key / prompt_cache_retention) that the upstream
    * refuses with 400 / 422 is sent once more undecorated; the profile stops getting a field only when the
    * error named it — a retry that happens to work proves nothing (the 400 may have been about anything).
    */
   private async send(ctx: Ctx, url: string, body: Buffer, bare: Buffer | null, stream: boolean, effortKey?: string): Promise<UpstreamResponse | null> {
     try {
+      // 插件 (plugins/): every body this may put on the wire — the decorated one and the undecorated retry — goes
+      // through request-before first (the gateway runs the same hook on its attempts' bodies, service.ts)
+      body = (await this.pluginRequest(ctx, url, body)) ?? body;
+      if (bare) bare = (await this.pluginRequest(ctx, url, bare)) ?? bare;
       let up = await sendUpstream(url, { method: 'POST', headers: ctx.headers, body, signal: ctx.signal, headerTimeoutMs: TIMEOUT_MS });
       if (bare && isParamRejection(up.status)) {
         let text = '';
@@ -350,18 +388,24 @@ export class CacheShim {
   private async viaResponses(ctx: Ctx, json: any) {
     const model = String(json.model ?? '');
     const stream = !!json.stream;
-    const ir = { ...C.parseRequest(json), model, stream };
+    const hosted = stream && !forcesTool(json) && this.deps.persistentFor?.(ctx.sessionId, ctx.p.id, model) === 'claude'
+      && gptPersistence(ctx.p, model) === 'hosted';
+    const upstreamStream = stream || !!ctx.p.responsesStream;
+    const ir = { ...C.parseRequest(json), model, stream: upstreamStream };
     const key = ctx.p.noPromptCacheKey ? undefined : ctx.cacheKey;
     const retention = ctx.p.noCacheRetention ? undefined : RETENTION;
     const build = (decorate: boolean) => {
       const b = R.renderRequest(ir, decorate ? { cacheKey: key, retention, store: false } : { store: false });
-      if (typeof json.reasoning_effort === 'string') b.reasoning = { effort: json.reasoning_effort };
+      if (hosted) {
+        b.reasoning = { experimental: { persistent: { deadline: '24h' } } };
+        b.tools = [...(b.tools ?? []), { type: 'clock' }];
+      } else if (typeof json.reasoning_effort === 'string') b.reasoning = { effort: json.reasoning_effort };
       return Buffer.from(JSON.stringify(b));
     };
     ctx.keyed = !!key;
-    const up = await this.send(ctx, joinUrl(ctx.base, '/v1/responses') + ctx.search, build(true), key || retention ? build(false) : null, stream);
+    const up = await this.send(ctx, joinUrl(ctx.base, '/v1/responses') + ctx.search, build(true), key || retention ? build(false) : null, upstreamStream);
     if (!up) return;
-    if (fallsBack(up.status)) {
+    if (!hosted && !ctx.p.responsesOnly && fallsBack(up.status)) {
       // this one request goes to chat/completions; "no such endpoint" is remembered only if chat then works
       let text = '';
       try { text = await readText(up.body, 1024 * 1024); } catch { /* keep empty */ }
@@ -376,10 +420,9 @@ export class CacheShim {
     let failed = ''; // an error event inside a 200 stream (response.failed)
     // the request decides; a relay that answers a stream request with one JSON object is replayed as a stream
     if (!stream || /application\/json/i.test(String(up.headers['content-type'] ?? ''))) {
-      let text = '';
-      try { text = await readText(up.body); } catch (e: any) { return this.brokenBeforeStart(ctx, model, e?.message ?? String(e), stream, firstByteMs); }
       let resp;
-      try { resp = R.parseResponse(JSON.parse(text)); } catch { return this.brokenBeforeStart(ctx, model, tr('上游返回的不是 JSON：{text}', { text: text.slice(0, 120) }), stream, firstByteMs); }
+      try { resp = R.parseResponse((await collectResponse(up, IDLE_MS)).response); }
+      catch { return this.brokenBeforeStart(ctx, model, tr('Responses 没有返回完整的回复'), stream, firstByteMs); }
       if (!stream) {
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(C.renderResponse(resp, model)));
       } else {
@@ -412,6 +455,11 @@ export class CacheShim {
       try { r = await withTimeout(it.next(), IDLE_MS); } catch (e: any) { broken = e?.message === 'timeout' ? tr('上游超过 5 分钟没有数据') : e?.message ?? String(e); up.body.destroy(); break; }
       if (r.done) break;
       for (const ev of sse.feed(dec.write(r.value))) await emit(parser.feed(ev));
+      if (parser.terminalReceived) {
+        if (!up.body.readableEnded) up.body.destroy();
+        await it.return?.();
+        break;
+      }
     }
     if (ctx.signal.aborted) { up.body.destroy(); res.destroy(); return this.record(ctx, { ok: false, status: 499, model, usage, error: tr('客户端已断开'), outbound: 'responses', stream, firstByteMs }); }
     if (broken) await emit([{ t: 'error', message: broken }]);
@@ -429,24 +477,46 @@ export class CacheShim {
   private async responses(ctx: Ctx, json: any) {
     const model = String(json.model ?? '');
     const stream = !!json.stream;
+    const wrap = !stream && !!ctx.p.responsesStream;
+    // Codex 0.177 sets the real mode on turn/start, supplies its own clock and instructions,
+    // and serializes an unset effort as "disabled". Responses-only relays may reject that
+    // private sentinel (502). Keep the turn, tools and all other fields intact.
+    const omitDisabled = ctx.p.responsesOnly && json.reasoning?.effort === 'disabled'
+      && this.deps.persistentFor?.(ctx.sessionId, ctx.p.id, model) === 'codex';
     let body = ctx.raw;
+    if (wrap || omitDisabled) {
+      const request = { ...json, ...(wrap ? { stream: true } : {}) };
+      if (omitDisabled) {
+        request.reasoning = { ...request.reasoning };
+        delete request.reasoning.effort;
+        if (!Object.keys(request.reasoning).length) delete request.reasoning;
+      }
+      body = Buffer.from(JSON.stringify(request));
+    }
     let bare: Buffer | null = null;
     ctx.keyed = false;
     if (ctx.cacheKey && !ctx.p.noPromptCacheKey && json.prompt_cache_key === undefined) {
-      const s = insertTopLevelField(ctx.raw.toString('utf8'), 'prompt_cache_key', ctx.cacheKey);
-      if (s) { bare = ctx.raw; body = Buffer.from(s); ctx.keyed = true; }
+      const s = insertTopLevelField(body.toString('utf8'), 'prompt_cache_key', ctx.cacheKey);
+      if (s) { bare = body; body = Buffer.from(s); ctx.keyed = true; }
     } else ctx.keyed = json.prompt_cache_key !== undefined;
-    const up = await this.send(ctx, joinUrl(ctx.base, '/v1/responses') + ctx.search, body, bare, stream);
+    const up = await this.send(ctx, joinUrl(ctx.base, '/v1/responses') + ctx.search, body, bare, stream || wrap);
     if (!up) return;
     if (up.status < 200 || up.status >= 300) {
       let text = '';
       try { text = await readText(up.body, 4 * 1024 * 1024); } catch { /* keep empty */ }
-      if (endpointMissing(up.status, text)) return this.responsesViaChat(ctx, json, () => this.remember(ctx.p, { noResponsesApi: true }), { status: up.status, headers: up.headers, text });
+      if (!ctx.p.responsesOnly && endpointMissing(up.status, text)) return this.responsesViaChat(ctx, json, () => this.remember(ctx.p, { noResponsesApi: true }), { status: up.status, headers: up.headers, text });
       sendError(ctx, up.status, up.headers, text);
       return this.record(ctx, { ok: false, status: up.status, model, error: `HTTP ${up.status} ${upstreamErrorMessage(text)}`.slice(0, 200), outbound: 'responses', stream });
     }
     const firstByteMs = Date.now() - ctx.t0;
     const { res } = ctx;
+    if (wrap) {
+      let response;
+      try { response = (await collectResponse(up, IDLE_MS)).response; }
+      catch { return this.brokenBeforeStart(ctx, model, tr('Responses 没有返回完整的回复'), stream, firstByteMs); }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(response));
+      return this.record(ctx, { ok: true, status: up.status, model, usage: C.usageIn(response.usage), outbound: 'responses', stream, firstByteMs });
+    }
     const headers = responseHeaders(up.headers);
     delete headers['content-encoding'];
     delete headers['content-length'];

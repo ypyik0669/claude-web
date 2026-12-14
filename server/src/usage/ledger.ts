@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs';
 import readline from 'node:readline';
 import path from 'node:path';
 import { dataDir } from '../files/service.js';
-import type { LedgerEntry, ProviderType } from '../protocol.js';
+import type { ActivityRow, ActivitySnapshot, LedgerEntry, ProviderType } from '../protocol.js';
 import { inputIncludesCacheRead, trustsCliCost } from './pricing.js';
 
 /**
@@ -11,7 +11,28 @@ import { inputIncludesCacheRead, trustsCliCost } from './pricing.js';
  * ~/.claude-web/ledger.jsonl. Independent of the transcripts so it survives session deletion and captures
  * latency (duration_api_ms), cache hit sizes and failures that never reach a transcript.
  */
-const rowKey = (e: LedgerEntry) => `${e.ts}|${e.sessionId}|${e.durationMs}|${e.output}`;
+/** During a cold scan, remember only the writes which might race it. A matching line at EOF consumes
+ * one pending write. Multiple legitimate rows with the same time / duration / output still count. */
+class PendingAppends {
+  private entries = new Map<number, LedgerEntry[]>();
+  constructor(initial: LedgerEntry[]) { for (const e of initial) this.add(e); }
+  add(e: LedgerEntry) {
+    if (e.kind === 'gateway') return;
+    const group = this.entries.get(e.ts);
+    if (group) group.push(e); else this.entries.set(e.ts, [e]);
+  }
+  seen(e: LedgerEntry) {
+    const group = this.entries.get(e.ts);
+    if (!group) return;
+    const line = JSON.stringify(e);
+    const at = group.findIndex((pending) => JSON.stringify(pending) === line);
+    if (at >= 0) group.splice(at, 1);
+    if (!group.length) this.entries.delete(e.ts);
+  }
+  visit(f: (e: LedgerEntry) => void) {
+    for (const group of this.entries.values()) for (const e of group) f(e);
+  }
+}
 function add(map: Map<string, LedgerEntry[]>, e: LedgerEntry) {
   if (!e.sessionId) return;
   const l = map.get(e.sessionId);
@@ -19,50 +40,81 @@ function add(map: Map<string, LedgerEntry[]>, e: LedgerEntry) {
   else map.set(e.sessionId, [e]);
 }
 
+function localDay(ms: number) {
+  const d = new Date(ms);
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400_000;
+}
+
+function countTurn(map: Map<string, ActivityRow>, e: LedgerEntry) {
+  // Each accepted result counts once. Retries, gateway copies, and unsuccessful runs are not completed turns.
+  if (!e?.ok || !e.sessionId || e.kind === 'gateway' || !Number.isFinite(e.ts)) return;
+  const day = localDay(e.ts);
+  const key = JSON.stringify([day, e.sessionId, e.model]);
+  let row = map.get(key);
+  if (!row) {
+    row = { day, sessionId: e.sessionId, model: e.model || '', turns: 0, input: 0, read: 0, output: 0 };
+    map.set(key, row);
+  }
+  const tokens = (v: number) => Number.isFinite(v) && v > 0 ? v : 0;
+  row.turns++;
+  row.input += tokens(e.input) + tokens(e.cacheRead) + tokens(e.cacheWrite);
+  row.read += tokens(e.cacheRead);
+  row.output += tokens(e.output);
+}
+
 export class LedgerService {
   private file = path.join(dataDir(), 'ledger.jsonl');
-  private queue: string[] = [];
-  private flushing = false;
+  private queue: LedgerEntry[] = [];
+  private writing?: LedgerEntry[];
+  private inFlight() { return [...(this.writing ?? []), ...this.queue]; }
 
   /** providerType: a session's profile type by id (index.ts reads it from meta) — decides usage / cost fix-ups. */
   constructor(private providerType?: (providerId: string) => ProviderType | undefined) {}
 
   private async flush() {
-    if (this.flushing || !this.queue.length) return;
-    this.flushing = true;
-    const chunk = this.queue.join('');
+    if (this.writing || !this.queue.length) return;
+    this.writing = this.queue;
+    const chunk = this.writing.map((row) => JSON.stringify(row) + '\n').join('');
     this.queue = [];
     try {
       await fs.mkdir(path.dirname(this.file), { recursive: true });
       await fs.appendFile(this.file, chunk, 'utf8');
     } catch { /* ignore */ }
-    this.flushing = false;
+    this.writing = undefined;
     if (this.queue.length) void this.flush();
   }
 
   record(e: LedgerEntry) {
-    this.queue.push(JSON.stringify(e) + '\n');
+    this.queue.push(e);
     void this.flush();
+    if (this.activityRows) countTurn(this.activityRows, e);
+    else this.activityLate?.add(e);
     if (e.kind !== 'gateway') {
       if (this.bySession) add(this.bySession, e);
-      else if (this.indexing) this.late.push(e);
+      else this.late?.add(e);
     }
   }
 
   /** A session's rows (not the gateway's), indexed once and kept up to date: history reads them for every load. */
   private bySession: Map<string, LedgerEntry[]> | null = null;
   private indexing: Promise<void> | null = null;
-  private late: LedgerEntry[] = [];
+  private late?: PendingAppends;
   async rowsFor(sessionId: string): Promise<LedgerEntry[]> {
     if (!this.bySession) {
       this.indexing ??= (async () => {
+        const pending = this.late = new PendingAppends(this.inFlight());
         const map = new Map<string, LedgerEntry[]>();
-        const seen = new Set<string>();
-        for (const e of await this.list(36500)) if (e.kind !== 'gateway') { add(map, e); seen.add(rowKey(e)); }
-        for (const e of this.late) if (!seen.has(rowKey(e))) add(map, e);
-        this.late = [];
+        await this.forEachRow((e) => {
+          if (e.kind !== 'gateway') { add(map, e); pending.seen(e); }
+        });
+        pending.visit((e) => add(map, e));
+        this.late = undefined;
         this.bySession = map;
-      })();
+      })().catch((error) => {
+        this.late = undefined;
+        this.indexing = null;
+        throw error;
+      });
       await this.indexing;
     }
     return this.bySession?.get(sessionId) ?? [];
@@ -88,6 +140,8 @@ export class LedgerService {
         model,
         durationMs: m.duration_ms ?? 0,
         apiMs: m.duration_api_ms,
+        ...(Number.isFinite(m.cw_first_token_ms) && m.cw_first_token_ms >= 0 ? { firstTokenMs: m.cw_first_token_ms } : {}),
+        ...(Number.isFinite(m.cw_elapsed_ms) && m.cw_elapsed_ms >= 0 ? { elapsedMs: m.cw_elapsed_ms } : {}),
         input: inputIncludesCacheRead(type) ? Math.max(0, input - cacheRead) : input,
         output: u.output_tokens ?? 0,
         cacheRead,
@@ -105,28 +159,61 @@ export class LedgerService {
     }
   }
 
-  async list(days = 7, sessionId?: string): Promise<LedgerEntry[]> {
-    const since = Date.now() - days * 86400_000;
-    const out: LedgerEntry[] = [];
+  // Keep only per-day totals for the start page. Do not read transcripts or send a copy of the ledger to each tab.
+  private activityRows?: Map<string, ActivityRow>;
+  private activityLate?: PendingAppends;
+  private activityScan?: Promise<void>;
+
+  async activity(): Promise<ActivitySnapshot> {
+    if (!this.activityRows) {
+      this.activityScan ??= (async () => {
+        const totals = new Map<string, ActivityRow>();
+        if (this.indexing) await this.indexing;
+        if (this.bySession) {
+          for (const list of this.bySession.values()) for (const e of list) countTurn(totals, e);
+        } else {
+          const pending = this.activityLate = new PendingAppends(this.inFlight());
+          await this.forEachRow((e) => { countTurn(totals, e); pending.seen(e); });
+          pending.visit((e) => countTurn(totals, e));
+          this.activityLate = undefined;
+        }
+        this.activityRows = totals;
+      })().catch((error) => {
+        this.activityLate = undefined;
+        this.activityScan = undefined;
+        throw error;
+      });
+      await this.activityScan;
+    }
+    return { today: localDay(Date.now()), rows: Array.from(this.activityRows!.values(), (row) => ({ ...row })) };
+  }
+
+  private async forEachRow(visit: (e: LedgerEntry) => void) {
     try {
       const rl = readline.createInterface({ input: createReadStream(this.file, 'utf8'), crlfDelay: Infinity });
       for await (const line of rl) {
         if (!line) continue;
         let e: LedgerEntry;
         try { e = JSON.parse(line); } catch { continue; }
-        if (e.ts < since) continue;
-        if (sessionId && e.sessionId !== sessionId) continue;
-        out.push(e);
+        if (e && typeof e === 'object') visit(e);
       }
-    } catch { /* no ledger yet */ }
+    } catch (e: any) { if (e?.code !== 'ENOENT') throw e; }
+  }
+
+  async list(days = 7, sessionId?: string): Promise<LedgerEntry[]> {
+    const since = Date.now() - days * 86400_000;
+    const out: LedgerEntry[] = [];
+    await this.forEachRow((e) => {
+      if (e.ts >= since && (!sessionId || e.sessionId === sessionId)) out.push(e);
+    }).catch(() => { /* unreadable ledger */ });
     return out;
   }
 
   async exportCsv(days = 30): Promise<string> {
     const rows = await this.list(days);
-    const head = ['time', 'sessionId', 'provider', 'model', 'ok', 'error', 'durationMs', 'apiMs', 'input', 'output', 'cacheRead', 'cacheWrite', 'costUsd', 'turns', 'source', 'gatewayMember', 'switches'];
+    const head = ['time', 'sessionId', 'provider', 'model', 'ok', 'error', 'durationMs', 'apiMs', 'firstTokenMs', 'elapsedMs', 'input', 'output', 'cacheRead', 'cacheWrite', 'costUsd', 'turns', 'source', 'gatewayMember', 'switches'];
     const esc = (v: unknown) => { const s = v == null ? '' : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-    const lines = [head.join(','), ...rows.map((r) => [new Date(r.ts).toISOString(), r.sessionId, r.providerId ?? 'claude', r.model, r.ok, r.error, r.durationMs, r.apiMs, r.input, r.output, r.cacheRead, r.cacheWrite, r.costUsd, r.turns, r.kind ?? 'session', r.gateway?.member, r.gateway?.switches].map(esc).join(','))];
+    const lines = [head.join(','), ...rows.map((r) => [new Date(r.ts).toISOString(), r.sessionId, r.providerId ?? 'claude', r.model, r.ok, r.error, r.durationMs, r.apiMs, r.firstTokenMs, r.elapsedMs, r.input, r.output, r.cacheRead, r.cacheWrite, r.costUsd, r.turns, r.kind ?? 'session', r.gateway?.member, r.gateway?.switches].map(esc).join(','))];
     const dir = path.join(dataDir(), 'exports');
     await fs.mkdir(dir, { recursive: true });
     const file = path.join(dir, `ledger-${new Date().toISOString().slice(0, 10)}.csv`);

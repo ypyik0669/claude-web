@@ -1,0 +1,142 @@
+/* Only the sprites and the plant receive input. Leave the gap free for a permission card,
+   drag-selection or scrolling. The stage scales with its own composer in split views. */
+.composer .composer-box:has(.cw-friends) { margin-top: 52px; }
+.composer .composer-box:has(.cw-friends[data-compact]) { margin-top: 37px; }
+.welcome .composer .composer-box:has(.cw-friends) { margin-top: 64px; }
+.home-intro:not(:has(.ha-board)) :is(.home-heading,.ha-open) {
+  translate:0 calc(-1 * var(--crew-rise,0px));
+}
+.home-intro .ha-board { margin-bottom:max(18px,var(--crew-rise,0px)); }
+@media (prefers-reduced-motion:no-preference) {
+  html:not([data-reduce-motion="1"]) .home-intro :is(.home-heading,.ha-open) { transition:translate .32s var(--ease-out); }
+}
+.cw-friends {
+  --px: 2px; position: absolute; bottom: 100%; height: 1px; left: 18px; right: 58px;
+  pointer-events: none; user-select: none; line-height: 1; z-index: 2;
+}
+.cw-friends[data-solo] { right: 22px; }
+.cw-friends[data-compact] { --px: 1.58px; }
+.cw-friends[data-crew=studio][data-compact] { --px:1.65px; }
+.cw-friends[data-crew=studio]::before {
+  background:linear-gradient(90deg,transparent 9%,var(--agent-6) 54%,var(--accent) 78%,var(--yellow) 91%,transparent);
+}
+.cw-friends:is([data-mood=working],[data-mood=waiting])::before { opacity:1; }
+@media (prefers-reduced-motion:no-preference) {
+  html:not([data-reduce-motion="1"]) .composer:not([data-paused]) .cw-friends[data-mood=working]::before {
+    background-size:135% auto; animation:cw-shimmer 2.25s ease-in-out alternate 4;
+  }
+}
+@keyframes cw-shimmer { to { background-position:100% center; } }
+.cw-friends::before {
+  content: ''; position: absolute; bottom: -1px; left: 0; right: -12px; height: 2px; opacity: .7;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in oklab,var(--accent) 40%,transparent) 51%,var(--accent) 78%,var(--yellow) 91%,transparent);
+  mask-image: linear-gradient(90deg, transparent, black 75%);
+}
+.cw-friend, .cw-shelf {
+  position: absolute; left: 0; bottom: 0; padding: 0; border: 0; background: transparent; pointer-events: auto;
+  line-height: 0; transition: none; image-rendering: pixelated; -webkit-app-region: no-drag;
+  touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+}
+.cw-friend {
+  display: grid; place-items: end center; width: max-content; min-height: 26px;
+  cursor: grab; border-radius: 6px; transform-origin: bottom;
+}
+.cw-friend[data-on] { z-index: 1; min-height: 0; }
+.cw-friend[data-air] { z-index: 2; }
+.cw-friend[data-held] { z-index: 3; cursor: grabbing; }
+.cw-friend:is(:hover,[data-catch]) .cw-body { filter: drop-shadow(0 2px 4px color-mix(in oklab,var(--accent) 36%,transparent)); }
+.cw-friend[data-catch]::after {
+  content:''; position:absolute; left:12%; right:12%; top:-3px; height:2px;
+  background:var(--accent); box-shadow:0 0 7px var(--accent); border-radius:2px;
+}
+.cw-body {
+  display: block; position: relative; width: calc(var(--px) * var(--sprite-w)); height: calc(var(--px) * var(--sprite-h));
+  pointer-events: none; transform-origin: 50% 100%;
+}
+.cw-body canvas {
+  display:block; position:absolute; left:calc(var(--px) * -4); bottom:0;
+  width:calc(100% + var(--px) * 8); height:calc(100% + var(--px) * 11);
+}
+.cw-shelf {
+  z-index: 2; display: grid; place-items:end center; width:38px; height:42px; left:auto; right:12px;
+  bottom:100%; cursor:pointer; border-radius:7px; touch-action:manipulation;
+}
+.cw-shelf canvas { width:28px; height:32px; }
+.cw-shelf:hover canvas, .cw-shelf[aria-expanded=true] canvas { filter:brightness(1.13); }
+.cw-friend:focus-visible, .cw-shelf:focus-visible { outline-offset: 2px; }
+.composer-inner:has(.run-card) .run-card { margin-right: 348px; }
+.composer-inner:has(.cw-friends[data-solo]) .run-card { margin-right: 70px; }
+.composer-inner:has(.run-card) .composer-box:has(.cw-friends) { margin-top: 0; }
+.composer-inner:not(:has(.cw-friends)) .run-card { margin-right: var(--sp-4); }
+.composer-inner:has(.run-card) .cw-friends { --px:1.53px; width: 274px; left:auto; }
+.composer-inner:has(.run-card) .cw-friends[data-solo] { width: 40px; }
+@container compose (max-width: 760px) {
+  .composer-inner:has(.run-card) .cw-friend:not([data-friend="chan"]), .composer-inner:has(.run-card) .cw-shelf { display:none; }
+  .composer-inner:has(.run-card) .cw-friends { width:40px; right:20px; }
+  .composer-inner:has(.run-card) .run-card { margin-right: 70px; }
+  .composer-inner:not(:has(.cw-friends)) .run-card { margin-right: var(--sp-4); }
+}
+@container compose (max-width: 434px) {
+  .cw-friend:is([data-friend="cowboy"],[data-friend="shades"],[data-friend="wizard"]) { display:none; }
+  .cw-friends { --px:1.75px; left:9px; right:52px; }
+  .composer-inner:has(.run-card) :is(.cw-friends,.cw-shelf) { display:none; }
+  .composer-inner:has(.run-card) .run-card { margin-right:var(--sp-4); }
+}
+@container compose (max-width: 278px) {
+  .cw-friend:not([data-friend="chan"]) { display:none; }
+}
+.app.mobile .composer .composer-box:has(.cw-friends) { margin-top: 48px; }
+.app.mobile .cw-friend {
+  min-width: 44px; min-height: 44px;
+  margin-inline-start: 0;
+}
+@container compose (max-width: 431px) {
+  .app.mobile .cw-friend[data-friend=ember] { display:none; }
+}
+@container compose (max-width: 380px) {
+  .app.mobile .cw-friend[data-friend=sprout] { display:none; }
+}
+@container compose (max-width: 324px) {
+  .app.mobile .cw-friend[data-friend=pixel], .app.mobile .cw-friend[data-friend=whale] { display:none; }
+}
+.app.mobile .cw-friends:not([data-solo]) { right: 64px; }
+.app.mobile .cw-shelf { width: 44px; height: 44px; }
+@media (max-width: 760px) {
+  .as-sheet .cw-gallery button { min-width: 44px; min-height: 44px; font-size: 13px; }
+}
+.app.mobile .composer-inner:has(.run-card) .composer-box { margin-top:0; }
+.app.mobile .composer-inner:has(.run-card) :is(.cw-friends,.cw-shelf) { display:none; }
+.app.mobile .composer-inner:has(.run-card) .run-card { margin-right:var(--sp-4); }
+@media (max-height: 570px) {
+  .composer .composer-box :is(.cw-friends,.cw-shelf) { display:none; }
+  .app .composer .composer-inner .composer-box:has(.cw-friends) { margin-top:0; }
+  .composer .composer-inner:has(.run-card) .run-card { margin-right:var(--sp-4); }
+}
+.menu.cm.cw-gallery { width:min(350px,100vw - 16px); padding:14px; overflow:auto; color:var(--ink-1); }
+.cw-gallery b { font-size:14px; }
+.cw-gallery :is(.cw-games,.cw-roster,.cw-props) { display:flex; gap:5px; flex-wrap:wrap; margin-top:10px; }
+.cw-gallery button { padding:6px 8px; font-size:var(--fs-meta); color:var(--ink-2); border-radius:8px; background:var(--fill-subtle); }
+.cw-gallery button[aria-pressed=true] { background:color-mix(in oklab,var(--accent) 12%,transparent); color:var(--accent-text); }
+.cw-gallery button:enabled:hover { background:var(--layer-selected); }
+.menu.cm.cw-gallery :is(.cw-games,.cw-roster,.cw-props) button { width:auto; justify-content:center; line-height:1.4; padding:6px; }
+.menu.cm.cw-gallery .cw-games { gap:4px; }
+.menu.cm.cw-gallery .cw-games button { flex:1 0 auto; }
+.menu.cm.cw-gallery .cw-roster, .menu.cm.cw-gallery .cw-props { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); }
+.menu.cm.cw-gallery .cw-props { grid-template-columns:repeat(6,minmax(0,1fr)); }
+.cw-gallery .cw-props button { display:grid; place-items:center; padding:0; min-height:39px; }
+.cw-gallery .cw-props button[aria-pressed=true] { box-shadow:inset 0 0 0 1px var(--accent-text); }
+.cw-gallery canvas { width:24px; height:auto; image-rendering:pixelated; }
+.cw-gallery p { font-size:var(--fs-meta); line-height:1.6; color:var(--ink-3); margin:11px 0 0; }
+.cw-lineup { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.cw-lineup > div { display:flex; padding:3px; border-radius:11px; background:var(--fill-subtle); }
+.menu.cm.cw-gallery .cw-lineup button { inset:auto; width:auto; font-size:12px; background:none; padding:6px 8px; min-height:30px; }
+.menu.cm.cw-gallery .cw-lineup button[aria-pressed=true] { background:var(--surface-elev); box-shadow:0 1px 3px #251e2226; }
+.menu.cm.cw-gallery .cw-roster { grid-template-columns:repeat(auto-fit,minmax(46px,1fr)); }
+.menu.cm.cw-gallery .cw-roster button { flex-direction:column; padding:2px 3px 6px; gap:2px; font-size:11px; white-space:normal; }
+.menu.cm.cw-gallery .cw-roster button[aria-pressed=false] .cw-mini { opacity:.5; filter:grayscale(.85); }
+.menu.cm.cw-gallery .cw-mini { width:34px; height:34px; object-fit:contain; object-position:center bottom; }
+.as-sheet .menu.cm.cw-gallery .cw-lineup button { min-height:44px; }
+@media (max-width:360px) {
+  .cw-lineup { flex-wrap:wrap; }
+  .menu.cm.cw-gallery .cw-roster { grid-template-columns:repeat(3,minmax(0,1fr)); }
+}

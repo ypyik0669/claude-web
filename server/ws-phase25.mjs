@@ -105,17 +105,21 @@ function anthropic(q, s, j, h) {
   }
   if (!j.stream) return plain('side:ok');
   h.role = 'main';
-  if (/<task-notification>|task-notification/.test(textOf((j.messages ?? []).at(-1)?.content))) return sse(s, j, [{ type: 'text', text: 'main: the workflow finished' }], 'end_turn');
-  if (tr) {
-    if (tr.tool_use_id === 'toolu_wf_slow') return sse(s, j, [{ type: 'tool_use', id: 'toolu_wait', name: 'Bash', input: { command: 'node -e "setTimeout(()=>{},30000)"', description: 'Wait a while' } }], 'tool_use');
-    return sse(s, j, [{ type: 'text', text: `main: after ${tr.tool_use_id}` }], 'end_turn');
-  }
+  // The official CLI can coalesce a stop notification, an interrupted tool's result and our
+  // next question into one user turn. Handle the explicit request first, or the mock silently
+  // answers the notification and never starts the second workflow.
   const lastUser = turnText(j);
   // 跑过的: a sub-agent (the tool is Agent, Task on an older CLI) and a background command
   if (/RUN-AGENT/.test(lastUser)) return sse(s, j, [{ type: 'tool_use', id: 'toolu_agent_1', name: h.tools.includes('Agent') ? 'Agent' : 'Task', input: { description: 'e2e helper', prompt: 'BGAGENT helper: answer ok', subagent_type: 'general-purpose' } }], 'tool_use');
   if (/RUN-BG/.test(lastUser)) return sse(s, j, [{ type: 'tool_use', id: 'toolu_bg_1', name: 'Bash', input: { command: 'node -e "setTimeout(()=>{},1500)"', description: 'e2e bg sleep', run_in_background: true } }], 'tool_use');
   if (/RUN-QUICK/.test(lastUser)) return sse(s, j, [{ type: 'tool_use', id: 'toolu_wf_quick', name: 'Workflow', input: { script: QUICK } }], 'tool_use');
+  if (/RUN-SLOW 再跑一个/.test(lastUser)) return sse(s, j, [{ type: 'tool_use', id: 'toolu_wf_close', name: 'Workflow', input: { script: SLOW } }], 'tool_use');
   if (/RUN-SLOW/.test(lastUser)) return sse(s, j, [{ type: 'tool_use', id: 'toolu_wf_slow', name: 'Workflow', input: { script: SLOW } }], 'tool_use');
+  if (/<task-notification>|task-notification/.test(textOf((j.messages ?? []).at(-1)?.content))) return sse(s, j, [{ type: 'text', text: 'main: the workflow finished' }], 'end_turn');
+  if (tr) {
+    if (tr.tool_use_id === 'toolu_wf_slow') return sse(s, j, [{ type: 'tool_use', id: 'toolu_wait', name: 'Bash', input: { command: 'node -e "setTimeout(()=>{},30000)"', description: 'Wait a while' } }], 'tool_use');
+    return sse(s, j, [{ type: 'text', text: `main: after ${tr.tool_use_id}` }], 'end_turn');
+  }
   return sse(s, j, [{ type: 'text', text: 'main:ok' }], 'end_turn');
 }
 
@@ -254,9 +258,11 @@ async function suite(runtime) {
   // ---- the process going takes what runs with it ----
   from = events.length;
   await req({ kind: 'session.send', params: { sessionId: sid, text: 'RUN-SLOW 再跑一个' } });
-  await until(() => wfOf(sid, 'e2e-slow') && bgOf(sid).tasks.filter((t) => t.name === 'e2e-slow' && t.status === 'running').length, 60_000);
+  const second = await until(() => bgOf(sid)?.tasks.find((t) => t.name === 'e2e-slow' && t.id !== slow?.id && t.status === 'running'), 60_000);
+  check('the second workflow is running before the conversation closes', !!second);
   await req({ kind: 'session.close', sessionId: sid });
-  const gone = await until(() => { const t = bgOf(sid)?.tasks.filter((x) => x.name === 'e2e-slow').at(-1); return t && t.status !== 'running' && t; }, 30_000);
+  // The first task has the very same name and is already stopped. It cannot prove we stopped this one.
+  const gone = second && await until(() => { const t = bgOf(sid)?.tasks.find((x) => x.id === second.id); return t && t.status !== 'running' && t; }, 30_000);
   // (the CLI may say so itself on its way out — a task_notification `stopped` — or just go: then 进程结束了)
   check('closing the conversation\'s process ends what ran in its background', gone?.status === 'stopped', `${gone?.status} ${gone?.reason ?? '(the CLI said so)'}`);
 }

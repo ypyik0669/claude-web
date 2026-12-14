@@ -77,11 +77,13 @@ export function PluginList() {
             <b>{p.name}</b>
             {p.version && <span className="sub">{p.version}</span>}
             <span className="sub">{p.kind === 'declarative' ? tr('来源定义') : tr('可执行插件')}</span>
+            {p.builtin && <span className="sub">{tr('内置')}</span>}
             <span className="grow" />
             {p.enabled
               ? <button className="btn sm ghost" disabled={busy} onClick={() => void run({ kind: 'plugins.disable', id: p.id })}>{tr('停用')}</button>
               : <button className="btn sm" disabled={busy || !!p.error && p.sources === 0 && p.kind === 'declarative'} onClick={() => void enable(p)}>{tr('启用')}</button>}
-            <button className="btn sm ghost danger" disabled={busy} onClick={() => void remove(p)}>{tr('删除')}</button>
+            {/* a built-in plugin ships with the app: its folder is read-only, there is nothing to delete */}
+            {!p.builtin && <button className="btn sm ghost danger" disabled={busy} onClick={() => void remove(p)}>{tr('删除')}</button>}
           </div>
           {p.description && <div className="sub">{p.description}</div>}
           {(p.sources > 0 || p.kind === 'declarative') && <div className="sub">{tr('{s} 个来源，{m} 个模型', { s: p.sources, m: p.models })}</div>}

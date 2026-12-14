@@ -50,7 +50,7 @@ ws.on('open', async () => {
     const g2 = await req({ kind: 'goals.update', id: g.id, patch: { spec: '- must echo\n- twice' } });
     check('goals.update', g2.spec.includes('twice'));
     await req({ kind: 'goals.start', id: g.id });
-    // the mock echoes the prompt, which contains "GOAL_STATUS: complete" → completes after one turn
+    // The mock sends a standalone completion marker after the echo and tool results.
     const done = await until(async () => { const l = await req({ kind: 'goals.list' }); const x = l.find((y) => y.id === g.id); return x && x.status !== 'active' ? x : null; }, 40000);
     check('goal runs a turn and reaches a terminal status', !!done && done.status === 'complete', done ? `${done.status} turns=${done.turnsExecuted} tokens=${done.tokensUsed}` : 'timeout');
     check('goal harvested steps (TodoWrite) and evidence (Read)', !!done && done.steps.length === 2 && done.evidence.some((e) => e.kind === 'note' && /目标已启动/.test(e.summary)), done ? `${done.steps.length} steps, ${done.evidence.length} evidence` : '');

@@ -312,6 +312,12 @@ function startUpstream(lang, opts = {}) {
       const hasResult = last?.role === 'user' && Array.isArray(last.content) && last.content.some((b) => b?.type === 'tool_result');
       const first = textOf(msgs.find((m) => m.role === 'user')?.content);
       const ask = lastAsk(msgs);
+      // Deterministic text replies for local integration checks (custom role prompts, no external model).
+      const reply = opts.reply?.(ask.text, j);
+      if (typeof reply === 'string') {
+        void paced(s, [[0, head(j)], ...streamText(0, reply, 5, 30), ...finish('end_turn')]);
+        return;
+      }
       const script = scriptFor(T, ask.text, Array.isArray(j.tools) ? j.tools.map((t) => t?.name) : [], opts.shop ?? '');
       if (script) {
         const step = msgs.slice(ask.at + 1).filter(isResult).length;
@@ -348,6 +354,8 @@ async function startServer(home, opts) {
   // official app's skills, other tools' configs and conversations; %LOCALAPPDATA%: Codex / OpenCode) are in the
   // throwaway HOME too.
   const env = { ...process.env };
+  // This local fixture never uses the engine's hosted CI credentials.
+  delete env.CI;
   for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE|OPENAI_|GEMINI_|CODEX_|XDG_)/.test(k) || /^(no_proxy|https?_proxy|all_proxy)$/i.test(k)) delete env[k];
   Object.assign(env, { HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', CLAUDE_WEB_SYSTEM_LANG: opts.lang === 'zh' ? 'zh-CN' : 'en-US', CW_DEMO_SHOP: opts.shop ?? '' });
   if (process.platform === 'win32') {
@@ -359,6 +367,7 @@ async function startServer(home, opts) {
   if (opts.dist) env.CLAUDE_WEB_DIST = opts.dist;
   // extra variables / node flags for the server process (scripts/perf-busy.cjs: --inspect, a counting preload)
   if (opts.env) Object.assign(env, opts.env);
+  Object.assign(env, require('./test-keychain.cjs').fixtureSecrets(env));
   fs.mkdirSync(env.CLAUDE_WEB_DIR, { recursive: true });
   const metaFile = path.join(env.CLAUDE_WEB_DIR, 'meta.json');
   if (!fs.existsSync(metaFile)) fs.writeFileSync(metaFile, JSON.stringify({ version: 1, settings: { 'ui.language': opts.lang, 'ui.theme': opts.theme ?? 'dark', 'ui.sidebarFolded': false, ...(opts.settings ?? {}) } }));
@@ -371,6 +380,16 @@ async function startServer(home, opts) {
     server.on('exit', (c) => rej(new Error(`server exited (${c})\n${log}`)));
   });
   return { server, port, token, url: `http://127.0.0.1:${port}/?token=${token}`, log: () => log };
+}
+
+// Let the server finish closing its CLI children before removing the disposable HOME.
+// Otherwise shell history and credential fixtures can reappear after the test exits.
+async function stopServer(server) {
+  if (!server || server.exitCode !== null || server.signalCode !== null) return;
+  const exit = new Promise(resolve => server.once('exit', resolve));
+  const timer = setTimeout(() => server.kill('SIGKILL'), 10_000);
+  try { server.kill(); await exit; }
+  finally { clearTimeout(timer); }
 }
 
 function client(port, token) {
@@ -391,4 +410,4 @@ function client(port, token) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tmpHome = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 
-module.exports = { ROOT, TEXT, seedDemo, startUpstream, startServer, client, sleep, tmpHome };
+module.exports = { ROOT, TEXT, seedDemo, startUpstream, startServer, stopServer, client, sleep, tmpHome };

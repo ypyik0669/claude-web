@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { estimateContext, meterMode, ringLevel, sessionTotals, speedText, usageCard } from './stats';
+import { contextPercent, windowTokens, estimateContext, meterMode, ringLevel, sessionTotals, speedText, usageCard } from './stats';
 
 const items = [
   { kind: 'user' },
@@ -91,6 +91,18 @@ describe('the old stats bar, now behind the usage ring', () => {
     expect(estimateContext([tenth], { contextWindow: 200_000, compactWindow: 700_000 })).toMatchObject({ percentage: 50, maxTokens: 200_000 });
     // known, so not bumped to 1M by what it holds (the window just shrank under it): full
     expect(estimateContext([at577k], { contextWindow: 200_000 })).toMatchObject({ percentage: 100, maxTokens: 200_000 });
+  });
+  it('uses a common origin for latency and elapsed time even on the first cold send', () => {
+    const t = sessionTotals(items);
+    const cold = usageCard(t, null, { elapsedMs: 806, firstTokenMs: 643, lastMs: 201 });
+    expect(cold.rows.slice(-2)).toEqual([['首个 Token', '643ms'], ['上一轮用时', '806ms']]);
+    const old = usageCard(t, null, { firstTokenMs: 643, lastMs: 201 });
+    expect(old.rows.at(-1)).toEqual(['执行用时', '201ms']);
+    expect(contextPercent(0, 0)).toBe(0);
+    expect(contextPercent(0, 50)).toBe('<1');
+    expect(contextPercent(42, 42000)).toBe(42);
+    expect(windowTokens(999950)).toBe('<1M');
+    expect(windowTokens(1000000)).toBe('1M');
   });
   it('the card: the context on top, then 输入 / 输出 · 缓存命中 · 速度 · 轮数 · 步数 · 费用 · 上一轮用时 · 后台任务', () => {
     const card = usageCard(sessionTotals(items), { turns: 2, steps: 6, tokPerSec: 44.2, cacheHit: 0.83 }, { lastMs: 4200, context: { percentage: 72, totalTokens: 145_000, maxTokens: 200_000 }, tasks: 2 });

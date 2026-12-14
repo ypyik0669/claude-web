@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BackupStore } from './backup.js';
 import { setTomlTopLevel } from './edit.js';
 
@@ -39,6 +39,23 @@ describe('BackupStore', () => {
     const fresh = path.join(dir, 'gemini', 'settings.json');
     await expect(store.guard('gemini', fresh, 'cli', async () => { fs.mkdirSync(path.dirname(fresh), { recursive: true }); fs.writeFileSync(fresh, '{'); })).rejects.toThrow();
     expect(fs.existsSync(fresh)).toBe(false);
+  });
+
+  it('keeps the initial and the most recent backup across timestamp ties and pruning', async () => {
+    const root = path.join(dir, 'config-backups');
+    const limited = new BackupStore(root, { keep: 1 });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
+    try {
+      for (const name of ['b', 'c', 'd', 'e']) {
+        await limited.writeChecked('codex', cfg, t => setTomlTopLevel(t, 'model', name), name);
+      }
+      const entries = await limited.list('codex');
+      expect(entries.map(e => e.reason)).toEqual(['e', 'b']);
+      expect(entries[1].first).toBe(true);
+      expect(fs.readFileSync(path.join(root, entries[0].id), 'utf8')).toContain('model = "d"');
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('restore() puts the old text back and backs up the current one first', async () => {

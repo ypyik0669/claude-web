@@ -1,8 +1,5 @@
 import { spawn } from 'node:child_process';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { descendantsOf, killTree } from './kill-tree.js';
 
 describe('descendantsOf (a `ps -A -o pid= -o ppid=` snapshot)', () => {
@@ -31,29 +28,34 @@ describe('descendantsOf (a `ps -A -o pid= -o ppid=` snapshot)', () => {
 });
 
 describe('killTree', { timeout: 45_000 }, () => {
-  const files: string[] = [];
-  afterEach(async () => { await Promise.all(files.splice(0).map((f) => fs.rm(f, { force: true }))); });
-
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const waitFor = async (ok: () => boolean | Promise<boolean>, ms: number) => {
-    for (const end = Date.now() + ms; Date.now() < end;) { if (await ok()) return true; await new Promise((r) => setTimeout(r, 100)); }
+  const waitFor = async (ok: () => boolean, ms: number) => {
+    for (const end = Date.now() + ms; Date.now() < end;) { if (ok()) return true; await new Promise((r) => setTimeout(r, 100)); }
     return ok();
   };
 
   // a launcher (node) whose real program (a grandchild) outlives it unless the whole tree is killed
   it('kills the grandchild a launcher started, not only the launcher', async () => {
-    const pidFile = path.join(os.tmpdir(), `cw-killtree-${process.pid}-${Date.now()}.txt`);
-    files.push(pidFile);
-    const grandchild = `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`;
-    const launcher = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: 'ignore', windowsHide: true }); setInterval(() => {}, 1000)`;
-    const child = spawn(process.execPath, ['-e', launcher], { stdio: 'ignore', windowsHide: true });
-    let gc = NaN;
-    expect(await waitFor(async () => Number.isFinite(gc = Number(await fs.readFile(pidFile, 'utf8').catch(() => 'x'))), 15_000)).toBe(true);
-    expect(alive(gc)).toBe(true);
+    // Wait for the complete PID line. A just-created PID file can still be empty,
+    // and Number('') is 0, which probes our entire process group on POSIX.
+    const grandchild = 'console.log(process.pid); setTimeout(() => {}, 60_000)';
+    const launcher = `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], { stdio: ['ignore', 'inherit', 'ignore'], windowsHide: true }); setTimeout(() => {}, 60_000)`;
+    const child = spawn(process.execPath, ['-e', launcher], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    let line = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { line += chunk; });
+    const exited = () => child.exitCode !== null || child.signalCode !== null;
+    try {
+      expect(await waitFor(() => /^[1-9]\d*\r?\n$/.test(line), 15_000)).toBe(true);
+      const gc = Number(line);
+      expect(Number.isSafeInteger(gc) && gc > 1).toBe(true);
+      expect(alive(gc)).toBe(true);
 
-    await killTree(child, 500);
-    expect(await waitFor(() => child.exitCode !== null || child.signalCode !== null, 15_000)).toBe(true);
-    expect(await waitFor(() => !alive(gc), 20_000)).toBe(true);
+      await killTree(child, 500);
+      expect(await waitFor(exited, 15_000)).toBe(true);
+      expect(await waitFor(() => !alive(gc), 20_000), 'grandchild ' + gc + ' still alive').toBe(true);
+    } finally {
+      if (!exited()) await killTree(child, 500);
+    }
   });
 
   it('is a no-op for a process that has already exited', async () => {

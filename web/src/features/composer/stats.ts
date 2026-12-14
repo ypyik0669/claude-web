@@ -4,7 +4,7 @@ import { hitRate, pct } from '@/model/tokens';
 import { tr } from '@/i18n';
 import type { ContextUsage, Item as ConvItem } from '@/model/conversation';
 import { contextWindowFor, ENGINE_DEFAULT_WINDOW, ONE_M } from '../../../../server/src/models/context-window';
-import type { Provider } from '@shared';
+import type { LimitWindow, Limits, Provider } from '@shared';
 
 /**
  * The composer's old stats bar (「1 轮 ↑253K ↓1.8K 缓存 100%」) — spec §4.2: the context ring in the composer's
@@ -84,9 +84,21 @@ export function speedText(tps: number): string {
   return `${tps >= 9.95 ? Math.round(tps) : tps.toFixed(1)} tok/s`;
 }
 
+/** A nonempty context below the precision of the reported percent still uses tokens. */
+export function contextPercent(percentage: number, totalTokens: number): number | string {
+  return percentage === 0 && totalTokens > 0 ? '<1' : percentage;
+}
+
+/** Never round the remaining 999,950 tokens up to the entire 1M window. */
+export function windowTokens(n: number): string {
+  if (n >= 1_000_000 && n % 1_000_000 === 0) return `${n / 1_000_000}M`;
+  if (n >= 999_500 && n < 1_000_000) return '<1M';
+  return fmtTok(n);
+}
+
 /** What the ring's card shows (and a phone's 「这个对话」 sheet): the context on top, the numbers under it. */
 export interface UsageCard {
-  context?: { pct: number; used: string; window: string; estimated?: boolean };
+  context?: { pct: number; label: number | string; used: string; window: string; estimated?: boolean };
   rows: [string, string][];
 }
 
@@ -96,7 +108,7 @@ export interface UsageCard {
  * steps, speed and cache are the row's own numbers (`convStats`, summed over the turns' results); the tokens and the
  * cost are the answers' (`sessionTotals`). A field without data is left out.
  */
-export function usageCard(t: Totals, s: { turns: number; steps: number; tokPerSec: number | null; cacheHit: number | null } | null, o: { lastMs?: number; context?: { percentage: number; totalTokens: number; maxTokens: number; estimated?: boolean }; tasks?: number }): UsageCard {
+export function usageCard(t: Totals, s: { turns: number; steps: number; tokPerSec: number | null; cacheHit: number | null } | null, o: { lastMs?: number; elapsedMs?: number; firstTokenMs?: number; context?: { percentage: number; totalTokens: number; maxTokens: number; estimated?: boolean }; tasks?: number }): UsageCard {
   const rows: [string, string][] = [[tr('输入 / 输出'), `↑${fmtTok(t.inp + t.cache + t.write)} ↓${fmtTok(t.out)}`]];
   // same formula as the line under each answer and the ledger (cache writes count as input)
   const hit = s?.cacheHit ?? (t.cache > 0 ? hitRate({ input: t.inp, cacheRead: t.cache, cacheWrite: t.write }) : null);
@@ -104,8 +116,16 @@ export function usageCard(t: Totals, s: { turns: number; steps: number; tokPerSe
   if (s?.tokPerSec != null) rows.push([tr('速度'), speedText(s.tokPerSec)]);
   rows.push(s ? [tr('轮数 · 步数'), tr('{turns} 轮 · {steps} 步', { turns: s.turns, steps: s.steps })] : [tr('轮数'), String(t.turns)]);
   if (t.cost > 0 || t.costUnknown > 0) rows.push([tr('费用'), fmtCost(t.cost, t.costUnknown)]);
-  if (o.lastMs) rows.push([tr('上一轮用时'), fmtMs(o.lastMs)]);
+  if (o.firstTokenMs !== undefined) rows.push([tr('首个 Token'), fmtMs(o.firstTokenMs)]);
+  if (o.elapsedMs != null) rows.push([tr('上一轮用时'), fmtMs(o.elapsedMs)]);
+  else if (o.lastMs) rows.push([o.firstTokenMs == null ? tr('上一轮用时') : tr('执行用时'), fmtMs(o.lastMs)]);
   if (o.tasks) rows.push([tr('后台任务'), tr('{tasks} 个运行中', { tasks: o.tasks })]);
   const c = o.context;
-  return { rows, ...(c ? { context: { pct: c.percentage, used: fmtTok(c.totalTokens), window: fmtTok(c.maxTokens), ...(c.estimated ? { estimated: true } : {}) } } : {}) };
+  return { rows, ...(c ? { context: { pct: c.percentage, label: contextPercent(c.percentage, c.totalTokens), used: windowTokens(c.totalTokens), window: windowTokens(c.maxTokens), ...(c.estimated ? { estimated: true } : {}) } } : {}) };
+}
+
+/** Only display the local account's actual windows on its own live Claude session. No estimate from token totals. */
+export function accountWindows(limits: Limits | null, info?: { agent?: string; providerId?: string }, relay = false, now = Date.now()): LimitWindow[] {
+  if (!limits?.ok || !info || (info.agent && info.agent !== 'claude') || (info.providerId && info.providerId !== 'claude') || relay) return [];
+  return limits.windows.filter((w) => Number.isFinite(w.percent) && (!w.resetsAt || Date.parse(w.resetsAt) > now));
 }

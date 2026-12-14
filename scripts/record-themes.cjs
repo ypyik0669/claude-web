@@ -34,6 +34,7 @@ async function driver() {
   const frames = E.REC_FRAMES;
   const sleep = demo.sleep;
   fs.mkdirSync(frames, { recursive: true });
+  app.dock?.hide();
   await app.whenReady();
   const win = new BrowserWindow({ width: W, height: H, useContentSize: true, show: false, webPreferences: { offscreen: { deviceScaleFactor: 2 }, backgroundThrottling: false, contextIsolation: true, nodeIntegration: false } });
   win.setContentSize(W, H); // an offscreen window can come up at another size (960×540 seen on a 150 % display)
@@ -272,12 +273,12 @@ function writeConcat(dir, shots, seconds) {
   return { list, count: kept.length };
 }
 
-function electronRun(env) {
+function electronRun(home, env) {
   const electron = require(path.join(demo.ROOT, 'node_modules', 'electron'));
   const e = { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: 'true', ...env };
   delete e.ELECTRON_RUN_AS_NODE;
   return new Promise((res) => {
-    const p = spawn(electron, [__filename], { env: e, stdio: 'inherit', windowsHide: true });
+    const p = spawn(electron, [__filename, ...require('./lib/test-keychain.cjs').testElectronFlags, `--user-data-dir=${path.join(home, 'ui')}`], { env: e, stdio: 'inherit', windowsHide: true });
     const t = setTimeout(() => { p.kill(); res(-1); }, 300_000);
     p.on('exit', (c) => { clearTimeout(t); res(c); });
   });
@@ -316,7 +317,7 @@ async function recordOne(clip, lang, out, dist, opts) {
     await demo.sleep(clip.id === 'describe' ? 10_000 : 6000);
     await checkConnectors(c, o.sessionId, `${clip.id}.${lang}`); // the same runtime as the clip's own conversation
     fs.rmSync(frames, { recursive: true, force: true });
-    const code = await electronRun({ REC_URL: srv.url, REC_SHOP: seed.shop, REC_SID: sid, REC_CLIP: JSON.stringify(clip), REC_FRAMES: frames, REC_ASK: T.rec, REC_THEME_ASK: T.themeAsk, REC_PRIVATE: JSON.stringify(privateNeedles()), REC_CONNECTORS: JSON.stringify(CONNECTORS_ALLOWED) });
+    const code = await electronRun(home, { REC_URL: srv.url, REC_SHOP: seed.shop, REC_SID: sid, REC_CLIP: JSON.stringify(clip), REC_FRAMES: frames, REC_ASK: T.rec, REC_THEME_ASK: T.themeAsk, REC_PRIVATE: JSON.stringify(privateNeedles()), REC_CONNECTORS: JSON.stringify(CONNECTORS_ALLOWED) });
     const shotsFile = path.join(frames, 'shots.json');
     const { shots, size, log } = fs.existsSync(shotsFile) ? JSON.parse(fs.readFileSync(shotsFile, 'utf8')) : { shots: [], size: null, log: [] };
     for (const l of log) console.log(`${clip.id}.${lang}: ${l}`);
@@ -329,7 +330,7 @@ async function recordOne(clip, lang, out, dist, opts) {
     media.report(media.encodeClip(master, out, clip.id, lang));
   } finally {
     c.ws.close();
-    srv.server.kill();
+    await demo.stopServer(srv.server);
     up.server.close();
     seed.cleanup();
     try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* a handle may still be held */ }

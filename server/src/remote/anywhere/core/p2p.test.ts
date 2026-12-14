@@ -337,7 +337,12 @@ describe('dial and Acceptor', () => {
     expect(states).toEqual(['finding', 'connecting']);
     await until(() => e.links.length === 1, 'the PC side link');
     expect(e.rooms).toEqual(['dev1']);
-    expect(e.links[0].link.kind).toBe(r.link.kind);
+    // Each label reflects that peer's local ICE candidate. Dual-stack
+    // machines can report different local families on the same channel.
+    // Check each end against its own live transport, then verify the bytes.
+    expect(['p2p-v4', 'p2p-v6']).toContain(e.links[0].link.kind);
+    expect(e.links[0].link.kind).toBe(await pairKind(e.pcRtc.pcs[0]));
+    expect(r.link.kind).toBe(await pairKind(e.phoneRtc.pcs[0]));
     await exchange(r.end, e.links[0]);
     // the biggest frame the contract allows, both ways
     const big = rand(MAX_FRAME_BYTES);
@@ -829,10 +834,11 @@ describe('dial and Acceptor', () => {
   it('a throwing onLink or onstate does not break anything', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     let n = 0;
+    let accepted: Link | undefined;
     const e = await env({
       onLink: (link) => {
         n++;
-        link.close();
+        accepted = link;
         throw new Error('consumer bug');
       },
     });
@@ -845,6 +851,9 @@ describe('dial and Acceptor', () => {
     expect(['p2p-v4', 'p2p-v6', 'relay']).toContain(r.link.kind);
     await until(() => n === 1, 'onLink');
     expect(errors).toHaveBeenCalled();
+    // The two ends can finish opening in either order. Closing immediately
+    // inside onLink can cancel the dial before the phone has its own link.
+    accepted!.close();
     await until(() => r.end.closed.length === 1, 'the phone hears the PC side close');
   });
 
@@ -1000,6 +1009,10 @@ function lossy(p: Brokers, room: Room, from: Side, lose: (m: { t: string; s: str
 
 describe('lost signaling (every step is said again until it is answered)', () => {
   const fast = { resendMs: 150, helloAgainMs: 600 };
+  // A fresh hello takes at least 600 ms and a local ICE negotiation can
+  // itself take over a second on a VM. Keep the expiry well beyond both
+  // steps, and still observe the real expiry window after a successful dial.
+  const halfOpenMs = 4000;
 
   it('the control: with no resends, a lost ack is pc-silent (what a phone on mobile data hit, 2026-11-24)', async () => {
     const e = await env();
@@ -1013,7 +1026,7 @@ describe('lost signaling (every step is said again until it is answered)', () =>
 
   it('a lost ack: the hello goes out again, the PC acks the same session again, the dial connects', async () => {
     const fails: string[] = [];
-    const e = await env({ halfOpenMs: 1500, onFailure: (_id, why) => fails.push(why) });
+    const e = await env({ halfOpenMs, onFailure: (_id, why) => fails.push(why) });
     const lost = lossy(e.pc, e.room, 'pc', (m, nth) => m.t === 'ack' && nth <= 2);
     const r = await e.dialNow(fast);
     expect(lost).toEqual(['ack', 'ack']);
@@ -1021,7 +1034,7 @@ describe('lost signaling (every step is said again until it is answered)', () =>
     await until(() => e.links.length === 1, 'the PC side link');
     await exchange(r.end, e.links[0], [0, 300]);
     // one session on the PC, and nothing reported as a failed attempt
-    await sleep(1800);
+    await sleep(halfOpenMs + 300);
     expect(e.links).toHaveLength(1);
     expect(fails).toEqual([]);
   });
@@ -1036,7 +1049,7 @@ describe('lost signaling (every step is said again until it is answered)', () =>
 
   it('a PC from before resends (one ack per session, ever): a fresh hello gets through, the loser goes quietly', async () => {
     const fails: string[] = [];
-    const e = await env({ halfOpenMs: 1500, onFailure: (_id, why) => fails.push(why) });
+    const e = await env({ halfOpenMs, onFailure: (_id, why) => fails.push(why) });
     // every ack of the first session is lost: only a new session can be acked
     let first: string | undefined;
     lossy(e.pc, e.room, 'pc', (m) => m.t === 'ack' && (first ??= m.s) === m.s);
@@ -1045,7 +1058,8 @@ describe('lost signaling (every step is said again until it is answered)', () =>
     await until(() => e.links.length === 1, 'the PC side link');
     await exchange(r.end, e.links[0], [0, 300]);
     // the first hello's session was dropped with the link of its sibling: not a failed attempt
-    await sleep(1800);
+    await sleep(halfOpenMs + 300);
+    expect(e.links).toHaveLength(1);
     expect(fails).toEqual([]);
   });
 

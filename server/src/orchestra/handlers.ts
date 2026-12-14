@@ -1,5 +1,8 @@
 // Hub glue for orchestration: builds the service from the server's services, routes `orchestra.*`
 // requests, and wires approvals into IM. hub.ts only dispatches here.
+import { directModels, type ModelPort } from '../harness/model.js';
+import type { ProviderService } from '../providers/service.js';
+import type { LedgerService } from '../usage/ledger.js';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { dataDir } from '../files/service.js';
@@ -44,7 +47,7 @@ export class OrchImBridge {
   }
 }
 
-export async function createOrchestra(s: RuntimeServices & { im: ImService }): Promise<OrchestraService> {
+export async function createOrchestra(s: RuntimeServices & { im: ImService; providers: ProviderService; ledger: LedgerService; models?: ModelPort }): Promise<OrchestraService> {
   const sessionsOf = (run: OrchRun) => Object.values(run.nodes).flatMap((n) => n.sessionIds);
   let bridge: OrchImBridge;
   const notify = (run: OrchRun, nodeId: string, what: 'approval' | 'compare') => {
@@ -57,7 +60,9 @@ export async function createOrchestra(s: RuntimeServices & { im: ImService }): P
       void s.im.router.announce(sessionsOf(run), tr('编排「{name}」的比选「{title}」候选都跑完了，到 claude-web 的「编排」面板里选一个合并。', { name: run.name, title }));
     }
   };
-  const svc = new OrchestraService(orchestraDeps(s, { runs: path.join(dataDir(), 'orchestra'), worktrees: path.join(dataDir(), 'worktrees') }, notify));
+  const deps = orchestraDeps(s, { runs: path.join(dataDir(), 'orchestra'), worktrees: path.join(dataDir(), 'worktrees') }, notify);
+  deps.models = s.models ?? directModels(s.providers, row => s.ledger.record(row));
+  const svc = new OrchestraService(deps);
   bridge = new OrchImBridge(svc);
   s.im.router.callbackHandlers.set('orch', (parts, ctx) => bridge.handle(parts, ctx.sessionId));
   await svc.init();
@@ -66,13 +71,17 @@ export async function createOrchestra(s: RuntimeServices & { im: ImService }): P
 
 export async function handleOrchestra(o: OrchestraService, req: OrchestraRequest): Promise<unknown> {
   switch (req.kind) {
+    case 'orchestra.host.options': return o.host.options();
+    case 'orchestra.host.start': return o.host.start(req.input);
+    case 'orchestra.host.pause': return o.pauseHost(req.runId);
+    case 'orchestra.host.decide': return o.decideHost(req);
     case 'orchestra.templates': return o.templates();
     case 'orchestra.workflows.list': return o.workflows();
     case 'orchestra.workflows.save': return o.saveWorkflow(req.workflow);
     case 'orchestra.workflows.remove': await o.removeWorkflow(req.id); return null;
     case 'orchestra.run.start': return o.start(req.workflowId, req.input);
     case 'orchestra.runs.list': return o.list();
-    case 'orchestra.run.get': return o.get(req.runId);
+    case 'orchestra.run.get': return o.snapshot(req.runId);
     case 'orchestra.run.cancel': return o.cancel(req.runId);
     case 'orchestra.run.resume': return o.resume(req.runId);
     case 'orchestra.run.remove': return o.remove(req.runId, !!req.cleanup);

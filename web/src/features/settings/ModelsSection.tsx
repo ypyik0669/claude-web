@@ -163,7 +163,7 @@ export function ModelsSection() {
                       {c.supportsUltracode && <span className="badge" title={ULTRACODE.title}><Icon name="bolt" size={10} /> {ULTRACODE.label}</span>}
                     </>
                   ) : (
-                    <span className="sub">{tr('不能调智能程度')}</span>
+                    <span className="sub">{tr('不支持调整 {control}', { control: TERMS.effort })}</span>
                   )}
                 </div>
                 {c?.note && <div className="sub" style={{ padding: '2px 4px' }}>{c.note}</div>}
@@ -181,7 +181,7 @@ export function ModelsSection() {
           })}
         </>
       )}
-      <div className="sub" style={{ padding: '8px 4px 0' }}>{tr('关掉的模型不再出现在输入框的模型菜单里；星标的模型在菜单里置顶。「刷新全部模型」只请求各供应商的')} <code>/v1/models</code>{tr('，不跑对话、不花 token；启动后也会在后台刷新超过 24 小时的列表。每个模型能调的智能程度是内置的，Agent 自己报上来的模型列表优先。')}</div>
+      <div className="sub" style={{ padding: '8px 4px 0' }}>{tr('关掉的模型不再出现在输入框的模型菜单里；星标的模型在菜单里置顶。「刷新全部模型」只请求各供应商的')} <code>/v1/models</code>{tr('，不消耗对话 Token。启动时也会在后台刷新超过 24 小时的列表。{control} 档位优先采用 Agent 报告的值，缺失时使用内置列表。', { control: TERMS.effort })}</div>
     </>
   );
 }

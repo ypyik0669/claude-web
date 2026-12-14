@@ -6,7 +6,7 @@ import { decodeAttachments, findChainUuidBefore, isPrompt } from '@/model/conver
 import { activeGroup, chatTile, deriveActive, hasLegacyLayout, initialLayout, layoutReducer, migrateLegacy, migrateWorkbench, needsSimplifiedNotice, panelToggleEffect, sanitizeLayout, SIMPLIFIED_NOTICE_KEY, type LayoutAction, type LayoutState, type Tile } from '@/model/layout';
 import { FramesSeenContext, PaneContext, winId } from './paneContext';
 import { useContext, useRef } from 'react';
-import { onlyStreamed } from './streamed';
+import { sameTranscript } from './streamed';
 export { onlyStreamed, settledVersion } from './streamed';
 import { isAuthAnswer, type AccountAuth } from './auth';
 import { withExplanation } from '@errors';
@@ -16,7 +16,8 @@ export const THEMES = ['dark', 'light', 'dracula', 'nord', 'tokyo-night', 'paper
 export type Theme = (typeof THEMES)[number];
 import { ws } from '@/ws/client';
 import { desktop } from '@/desktop';
-import { applyMessage, applyTranscript, createConversation, isLightMessage, prependTranscript, walkTools, type Conversation } from '@/model/conversation';
+import { drawFrame } from './text-frames';
+import { applyMessage, textTarget, applyTranscript, createConversation, isAutoCompaction, isLightMessage, prependTranscript, walkTools, type Conversation } from '@/model/conversation';
 import { staleStopResult, stopFoundNothing } from './stop';
 import { EXTERNAL_LIVE_MS, externalLive, nextReadAt, readsFromOutside, shownSessions } from './external';
 import { isImportedSessionId } from '@/util';
@@ -331,9 +332,21 @@ function bump(s: State, id: string, fn: (o: OpenSession) => void): Partial<State
   return { open: { ...s.open, [id]: { ...o, version: o.version + 1 } } };
 }
 
-/** Conversations with streamed deltas applied to `conv` (in place) but not rendered yet: the next frame renders them. */
-const unrendered = new Set<string>();
+/** Conversations with streamed deltas applied to `conv` (in place) but not rendered yet. */
+const unrendered = new Map<string, ReturnType<typeof textTarget>>();
 let frameAsked = false;
+let lastStreamPaint = -Infinity;
+// Streamed text and counters can arrive faster than the display. Give typing and scrolling the
+// intervening frames, especially on 120 Hz screens. 32 ms tolerates frame timestamp rounding.
+const STREAM_PERIOD = 32;
+let inputAt = -Infinity;
+
+/** Give the active textarea the next paint. Only a timestamp is kept. The
+ * stream may skip one 60 Hz frame, but sustained typing cannot starve it. */
+export function noteComposerInput(now = performance.now()) {
+  inputAt = now;
+}
+
 function askFrame() {
   if (frameAsked) return;
   frameAsked = true;
@@ -341,11 +354,25 @@ function askFrame() {
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(renderStreamed);
   else setTimeout(renderStreamed, 16);
 }
-function renderStreamed() {
+function renderStreamed(now?: number) {
   frameAsked = false;
   if (!unrendered.size) return;
-  const ids = [...unrendered];
+  if (now !== undefined) {
+    const elapsed = now - lastStreamPaint;
+    if (elapsed < STREAM_PERIOD || (elapsed < 50 && now - inputAt < 16)) return askFrame();
+    lastStreamPaint = now;
+  }
+  const entries = [...unrendered];
   unrendered.clear();
+  const { open: sessions, layout, activeId } = useStore.getState();
+  const ids = entries.flatMap(([id, block]) => {
+    const conv = sessions[id]?.conv;
+    // A parallel run can be open in the store without ever mounting a chat
+    // tile here. Still render a split, a phone's active chat or a pop-out.
+    const background = !!block && !!activeId && activeId !== id && !paneShowing(layout, id);
+    return conv && drawFrame(conv, block, now, background) ? [id] : [];
+  });
+  if (!ids.length) return;
   useStore.setState((s) => {
     const open = { ...s.open };
     for (const id of ids) if (open[id]) open[id] = { ...open[id], version: open[id].version + 1, streamed: (open[id].streamed ?? 0) + 1 };
@@ -421,6 +448,13 @@ export class ModeChangedError extends Error {
 
 /** The latest session.resumeMode ask per conversation: an older reply that comes back later is dropped. */
 const resumeModeSeq = new Map<string, number>();
+
+// Metadata reloads may overlap (a write broadcasts meta.changed to every
+// window). Don't let a slow earlier snapshot undo a newer one, or replace
+// a UI preference written while the read was in flight. Keep only sequence
+// numbers here; the next fresh read can still pick up another window's edits.
+let metaRead = 0, metaApplied = 0, providerRead = 0, providerApplied = 0;
+const uiWrites = new Map<string, { through: number }>();
 
 export const useStore = create<State>((set, get) => ({
   connected: false,
@@ -508,7 +542,10 @@ export const useStore = create<State>((set, get) => ({
     set({ engine });
   },
   async loadProviders() {
+    const read = ++providerRead;
     const providers = await ws.request<Provider[]>({ kind: 'providers.list' });
+    if (read < providerApplied) return;
+    providerApplied = read;
     set({ providers });
   },
   agents: [],
@@ -520,10 +557,13 @@ export const useStore = create<State>((set, get) => ({
   metaLoaded: false,
   openSettings(o = {}) { set({ settingsOpen: o }); },
   async setSetting(key, value) {
+    const write = { through: Infinity };
+    if (key.startsWith('ui.')) uiWrites.set(key, write);
     set((s) => ({ settings: { ...s.settings, [key]: value } }));
     if (key.startsWith('ui.')) { applyUiSettings(get().settings); if (key === 'ui.theme') get().setTheme(resolveTheme((value as any) ?? DEFAULT_THEME), true); }
     if (key === 'ui.softwareRender' && desktop?.setFlags) { void desktop.setFlags({ softwareRender: !!value }); get().toast(tr('重启应用后生效'), true); }
-    await ws.request({ kind: 'settings.set', key, value });
+    try { await ws.request({ kind: 'settings.set', key, value }); }
+    finally { write.through = metaRead; }
     // the language is read when the page loads: the page loads again in the new one
     if (key === LANGUAGE_KEY) reconcileLanguage(value);
   },
@@ -534,12 +574,19 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async loadMeta() {
+    const read = ++metaRead;
     const [workspaces, sessionMeta, schedules, settings] = await Promise.all([
       ws.request<Workspace[]>({ kind: 'workspaces.list' }),
       ws.request<Record<string, SessionMeta>>({ kind: 'sessions.meta' }),
       ws.request<Schedule[]>({ kind: 'schedules.list' }),
       ws.request<Record<string, unknown>>({ kind: 'settings.get' }),
     ]);
+    if (read < metaApplied) return;
+    metaApplied = read;
+    for (const [key, write] of uiWrites) {
+      if (read <= write.through) settings[key] = get().settings[key];
+      else uiWrites.delete(key);
+    }
     // one-time: ui.singleWindow → ui.workbench, decided from the layout this window started with
     const saved = loadedLayout.saved ? initialLayoutState : null;
     const wb = migrateWorkbench(settings, saved);
@@ -551,7 +598,7 @@ export const useStore = create<State>((set, get) => ({
       if (notice) {
         settings[SIMPLIFIED_NOTICE_KEY] = true;
         void ws.request({ kind: 'settings.set', key: SIMPLIFIED_NOTICE_KEY, value: true }).catch(() => {});
-        get().toast(SIMPLIFIED_NOTICE, true, 12_000);
+        get().toast(SIMPLIFIED_NOTICE, true, 6_000);
       }
     }
     set({ workspaces, sessionMeta, schedules, settings, metaLoaded: true, showArchived: readView(settings[VIEW_KEY]).show.archived });
@@ -662,7 +709,7 @@ export const useStore = create<State>((set, get) => ({
     ws.on((e: ServerEvent) => {
       switch (e.kind) {
         case 'session.event': {
-          // a delta goes into the conversation now and is rendered with the next frame: one render per delta was
+          // a delta goes into the conversation now and is rendered on the next stream frame: one render per delta was
           // 10–33 ms, and a model streaming a token per delta (DeepSeek) left the window minutes behind the relay
           // …and so does what changes nothing but in-place counters (isLightMessage: a tool's elapsed seconds, the
           // binary's thinking_tokens 5–11 a second) — not while the conversation is shown as running elsewhere: any
@@ -671,11 +718,26 @@ export const useStore = create<State>((set, get) => ({
             const o = get().open[e.sessionId];
             if (!o) break;
             applyMessage(o.conv, e.message);
-            unrendered.add(e.sessionId);
+            const block = textTarget(o.conv, e.message);
+            const previous = unrendered.get(e.sessionId);
+            // A new block, an interleaved stream or a structural event in
+            // the same frame still has to visit the conversation tree.
+            unrendered.set(e.sessionId, previous === undefined || previous === block ? block : null);
             askFrame();
             break;
           }
-          set((s) => bump(s, e.sessionId, (o) => applyMessage(o.conv, e.message)));
+          // Announce only a new live boundary, never the transcript, a reconnect or a background tab.
+          // A keyed short receipt replaces its predecessor even when older servers send two ids.
+          let receipt: string | undefined;
+          set((s) => bump(s, e.sessionId, (o) => {
+            const before = o.conv.items.length;
+            applyMessage(o.conv, e.message);
+            if (o.conv.items.length > before && s.activeId === e.sessionId) {
+              const last = o.conv.items.at(-1);
+              if (isAutoCompaction(last)) receipt = last.text;
+            }
+          }));
+          if (receipt && document.visibilityState !== 'hidden') get().toast(receipt, true, 3200, 'auto-compact');
           if ((e.message as any)?.type === 'result') get().onTurnEnd(e.sessionId);
           break;
         }
@@ -693,7 +755,11 @@ export const useStore = create<State>((set, get) => ({
           set((s) => bump(s, e.request.sessionId, (o) => { if (!o.pending.some((p) => p.requestId === e.request.requestId)) o.pending = [...o.pending, e.request]; }));
           if (desktop) {
             const title = get().sessions.find((x) => x.sessionId === e.request.sessionId)?.title ?? tr('对话');
-            const body = e.request.toolName === 'AskUserQuestion' ? tr('Claude 有问题要问你') : e.request.toolName === 'ExitPlanMode' ? tr('Claude 请求批准计划') : tr('需要权限：{toolName}', { toolName: e.request.toolName });
+            const info = get().open[e.request.sessionId]?.info;
+            const agent = info?.agent && info.agent !== 'claude' ? info.agentName ?? info.agent : 'Claude';
+            const body = e.request.toolName === 'AskUserQuestion' ? tr('{agent} 有问题要问你', { agent })
+              : e.request.toolName === 'ExitPlanMode' ? tr('{agent} 的方案等你确认', { agent })
+                : tr('需要权限：{toolName}', { toolName: e.request.toolName });
             desktop.notify(title, body, e.request.sessionId);
           }
           break;
@@ -1274,7 +1340,11 @@ export const useStore = create<State>((set, get) => ({
 
   setDraft(sessionId, draft) {
     // never create a half-formed entry (no conv / state) for a session that is not open
-    set((s) => (s.open[sessionId] ? { open: { ...s.open, [sessionId]: { ...s.open[sessionId], draft } } } : {}));
+    set((s) => {
+      const o = s.open[sessionId];
+      if (!o || o.draft === draft) return s;
+      return { open: { ...s.open, [sessionId]: { ...o, draft } } };
+    });
   },
   composerInbox: {},
   addComposerAttachment(sessionId, b) {
@@ -1323,10 +1393,29 @@ useStore.subscribe((s, prev) => {
   for (const id of lastState.keys()) if (!s.open[id]) lastState.delete(id);
 });
 
+type PromptItem = { kind: string; id: string; meta?: boolean; hidden?: boolean };
+
+function lastPromptId(items: readonly PromptItem[]): string | null {
+  for (let i = items.length - 1; i >= 0; i--) if (isPrompt(items[i])) return items[i].id;
+  return null;
+}
+
 /** Whether `userItemId` is the conversation's last prompt (no message typed after it). */
-export function isLastPrompt(items: readonly { kind: string; id: string; meta?: boolean; hidden?: boolean }[], userItemId: string): boolean {
-  const at = items.findIndex((i) => i.id === userItemId);
-  return at >= 0 && isPrompt(items[at]) && !items.slice(at + 1).some(isPrompt);
+export function isLastPrompt(items: readonly PromptItem[], userItemId: string): boolean {
+  return lastPromptId(items) === userItemId;
+}
+
+// A message toolbar only needs to know whether it belongs to the last prompt.
+// Session snapshots change when items are appended or replaced. The conversation
+// and its array may instead be mutated in place, so never cache by those keys.
+const lastPrompts = new WeakMap<OpenSession, string | null>();
+export function latestPrompt(session: OpenSession | undefined): string | null {
+  if (!session) return null;
+  const cached = lastPrompts.get(session);
+  if (cached !== undefined) return cached;
+  const id = lastPromptId(session.conv.items);
+  lastPrompts.set(session, id);
+  return id;
 }
 
 const dataUrlImage = (u: string): { mediaType: string; data: string } | null => {
@@ -1350,7 +1439,7 @@ export function forkCarry(sessionId: string): ReturnType<typeof forkParams> {
 setSystemThemeHandler((t) => useStore.getState().setTheme(t, true));
 
 /**
- * An open session that re-renders its component for whole messages and every other change, but not for each frame of
+ * An open session that re-renders for whole messages and changes outside the draft, but not for each frame of
  * a stream (2026-11-17, 「一跑任务整个电脑都卡」: ~20 components — the composer, every panel the right panel and the
  * dock keep mounted while hidden — took the whole session and re-rendered 60 times a second while a turn streamed,
  * some walking every tool call of the conversation each time). The deltas are in `conv` already (mutated in place);
@@ -1360,7 +1449,7 @@ function useSettledOpen(pick: (s: State) => OpenSession | undefined): OpenSessio
   const last = useRef<OpenSession | undefined>(undefined);
   return useStore((s) => {
     const next = pick(s);
-    if (last.current && next && onlyStreamed(last.current, next)) return last.current;
+    if (last.current && next && sameTranscript(last.current, next)) return last.current;
     last.current = next;
     return next;
   });
@@ -1377,7 +1466,7 @@ export function useOpenSettled(): Record<string, OpenSession> {
     const next = s.open, prev = last.current;
     if (prev && prev !== next) {
       const ka = Object.keys(prev), kb = Object.keys(next);
-      if (ka.length === kb.length && kb.every((k) => k in prev && onlyStreamed(prev[k], next[k]))) return prev;
+      if (ka.length === kb.length && kb.every((k) => k in prev && sameTranscript(prev[k], next[k]))) return prev;
     }
     last.current = next;
     return next;
@@ -1404,7 +1493,7 @@ export const useScopedSessionLive = () => {
   return useStore((s) => {
     const id = ctx ? ctx.sessionId : s.activeId;
     const next = id ? s.open[id] : undefined;
-    if (!seen && last.current && next && onlyStreamed(last.current, next)) return last.current;
+    if (last.current && next && sameTranscript(last.current, next, seen)) return last.current;
     last.current = next;
     return next;
   });

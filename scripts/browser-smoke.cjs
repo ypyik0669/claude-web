@@ -175,8 +175,8 @@ document.addEventListener('mouseup', () => { held = false; });
 async function startServer(home, out, more = {}) {
   const { spawn } = require('node:child_process');
   const token = require('node:crypto').randomBytes(12).toString('hex');
-  const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', ...more };
-  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CODE_)/.test(k) || (!more.KEEP_PROXY && /^(no|http|https|all)_proxy$/i.test(k)) || k === 'CW_WEB_TOKEN' || k === 'CW_WEB_TOKEN_FILE') delete env[k];
+  const env = { ...process.env, HOME: home, USERPROFILE: home, PORT: '0', CLAUDE_WEB_TOKEN: token, CLAUDE_WEB_DIR: path.join(home, '.claude-web'), CW_NO_MODEL_REFRESH: '1', CW_NO_PUBLIC_BROKERS: '1', ...require('./lib/test-keychain.cjs').fixtureSecrets(), ...more };
+  for (const k of Object.keys(env)) if (/^(ANTHROPIC_|CLAUDE_CONFIG_DIR$|CLAUDE_CODE_)/.test(k) || (!more.KEEP_PROXY && /^(no|http|https|all)_proxy$/i.test(k)) || k === 'CW_WEB_TOKEN' || k === 'CW_WEB_TOKEN_FILE') delete env[k];
   const logFile = path.join(out, 'server.log');
   fs.writeFileSync(logFile, '');
   const server = spawn(process.execPath, [path.join(ROOT, 'server', 'dist', 'index.js')], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -204,9 +204,15 @@ function runElectron(env, timeoutMs) {
   return new Promise((res) => {
     // a profile of its own, never the user's (their Claude Web may be running)
     const udd = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-bsmoke-udd-'));
-    const c = spawn(electron, [__filename, `--user-data-dir=${udd}`], { env: e, stdio: 'ignore', windowsHide: false });
+    const c = spawn(electron, [__filename, ...require('./lib/test-keychain.cjs').testElectronFlags, `--user-data-dir=${udd}`], { env: e, stdio: 'ignore', windowsHide: false });
     const t = setTimeout(() => { c.kill(); res(-1); }, timeoutMs);
-    c.on('exit', (code) => { clearTimeout(t); res(code); });
+    c.on('exit', (code) => {
+      clearTimeout(t);
+      if (!arg('--keep', false)) {
+        try { fs.rmSync(udd, { recursive: true, force: true, maxRetries: 3 }); } catch { /* profile still in use */ }
+      }
+      res(code);
+    });
   });
 }
 
@@ -269,6 +275,7 @@ function driver() {
   const { app, BrowserWindow } = require('electron');
   const { spawn } = require('node:child_process');
   const E = process.env;
+  if (E.SMOKE_SHOW !== '1') app.dock?.hide();
   const SITE = E.SMOKE_SITE;
   const logFile = `${E.SMOKE_RESULT}.log`;
   const log = (s) => { try { fs.appendFileSync(logFile, `${new Date().toISOString()} ${s}\n`); } catch { /* ignore */ } };
@@ -309,12 +316,36 @@ function driver() {
   }
 
   app.whenReady().then(async () => {
-    const win = new BrowserWindow({ width: 1320, height: 860, show: false, webPreferences: { webviewTag: true, backgroundThrottling: false } });
-    win.showInactive();
+    const { ipcMain } = require('electron');
+    const { watchGuestEdits, guestCanSleep } = require(path.join(ROOT, 'desktop', 'dist', 'guest-sleep.js'));
+    const { hostedGuest } = require(path.join(ROOT, 'desktop', 'dist', 'browser-capture.js'));
+    const preload = path.join(E.SMOKE_DATA, 'smoke-browser.cjs');
+    fs.writeFileSync(preload, `const { contextBridge, ipcRenderer } = require('electron');
+contextBridge.exposeInMainWorld('desktop', {
+  version: '0.0.0-smoke', platform: process.platform,
+  pickDir: async () => null, pickFile: async () => null, openPath: async () => {}, openExternal: async () => {},
+  notify() {}, setBadge() {}, setTitleBarColors() {}, getLoginItem: async () => false, setLoginItem: async () => {},
+  onCommand: () => () => {}, onFocusSession: () => () => {},
+  guestCanSleep: id => ipcRenderer.invoke('smoke:canSleep', id),
+  onBrowserPopup: cb => {
+    const listener = (_, p) => cb(p);
+    ipcRenderer.on('smoke:popup', listener);
+    return () => ipcRenderer.removeListener('smoke:popup', listener);
+  },
+});`);
+    const win = new BrowserWindow({ width: 1320, height: 860, show: false, webPreferences: { preload, webviewTag: true, backgroundThrottling: false } });
+    require('./lib/test-window.cjs').present(win, E.SMOKE_SHOW === '1');
     const wc = win.webContents;
     // as the desktop shell does: a page of the browser gets no preload of ours, and opens no window of its own
     wc.on('will-attach-webview', (_e, prefs) => { delete prefs.preload; prefs.nodeIntegration = false; prefs.contextIsolation = true; });
-    wc.on('did-attach-webview', (_e, guest) => { guest.setWindowOpenHandler(() => ({ action: 'deny' })); });
+    ipcMain.handle('smoke:canSleep', (e, id) => e.sender === wc && guestCanSleep(hostedGuest(wc, id)));
+    wc.on('did-attach-webview', (_e, guest) => {
+      watchGuestEdits(guest);
+      guest.setWindowOpenHandler(({ url, disposition }) => {
+        if (/^https?:/.test(url) && !wc.isDestroyed()) wc.send('smoke:popup', { id: guest.id, url, background: disposition === 'background-tab' });
+        return { action: 'deny' };
+      });
+    });
     wc.on('console-message', (a, b, c) => {
       const level = typeof a === 'object' && a && 'level' in a ? a.level : b;
       const message = typeof a === 'object' && a && 'message' in a ? a.message : c;
@@ -513,6 +544,17 @@ function driver() {
           await act({ action: 'type', text: 'x' });
           const p4 = await padNow();
           check('key takes a shortcut: select all, and typing replaces what was there', all.ok && p4.value === 'x' && p4.keys.includes('C-a'), JSON.stringify({ value: p4.value, keys: p4.keys, e: all.error }));
+          if (process.platform === 'darwin') {
+            await act({ action: 'key', text: 'cmd+a' });
+            await act({ action: 'type', text: 'mac' });
+            const replaced = await padNow();
+            check('key: Command+A also replaces on macOS', replaced.value === 'mac', replaced.value);
+            await guest('window.addEventListener("keydown", e => e.preventDefault(), { once: true }); true');
+            await act({ action: 'key', text: 'ctrl+a' });
+            await act({ action: 'type', text: '!' });
+            const owned = await padNow();
+            check('key: a page handling its own shortcut keeps its selection', owned.value === 'mac!', owned.value);
+          }
           const dragged = await act({ action: 'left_click_drag', start: P(60, 220), coordinate: P(300, 280) });
           const p5 = await padNow();
           check('left_click_drag: pressed at the start, moved with the button held, released at the end', dragged.ok && near(p5.down, [60, 220]) && near(p5.up, [300, 280]) && p5.moves >= 4, JSON.stringify({ down: p5.down, up: p5.up, moves: p5.moves, e: dragged.error }));
@@ -740,6 +782,63 @@ function driver() {
       await js(`(() => { const s = window.__cwBrowser.state.getState(); const t = s.tabs.find((x) => x.agent === 'smoke-other'); const el = document.querySelector('.bw .bw-tab[data-tab="' + t.id + '"] .x'); el.click(); })()`);
       const closed = await op('smoke-other', 'read');
       check('a closed Agent tab is gone: its next read asks for browser_open', !closed.ok && /browser_open/.test(closed.error) && (await tabs()).every((t) => t.agent !== 'smoke-other'), JSON.stringify(closed));
+
+      // tabs nobody uses give their page back (tab-sleep.ts, 2026-12-06: one research run had left 87 Agent tabs and
+      // ~105 renderer processes open). Four Agent tabs behind the user's, swept as if five minutes had passed: their
+      // pages (guest webContents, processes) go and their rows stay; an operation wakes one in the background and reads
+      // it; a sleeping tab brought to the front gets its page back.
+      phase = 'sleep';
+      const { webContents } = require('electron');
+      const guests = () => webContents.getAllWebContents().filter((w) => !w.isDestroyed() && w.getType() === 'webview').length;
+      const renderers = () => app.getAppMetrics().filter((m) => m.type === 'Tab').length;
+      const settle = async (pred, ms = 6000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (pred()) return true; await sleep(150); } return pred(); };
+      const userFront = await js(`(() => { const s = window.__cwBrowser.state.getState(); const t = s.tabs.find((x) => !x.agent && x.src); return t ? t.id : null; })()`);
+      const temp = 'smoke-edit';
+      await js(`window.__store.getState().setSetting('web.browser.cookies', 'separate')`);
+      const draft = await op(temp, 'open', { url: `${E.SMOKE_SITE}/form?draft` });
+      const writer = refOf(draft.a, /input.*Your name|input.*Name/);
+      const editedDraft = await op(temp, 'type', { ref: writer, text: 'unfinished draft' });
+      await js(`window.__cwBrowser.state.setState({ active: ${JSON.stringify(userFront)} })`);
+      const guestCode = (code) => js(`(() => { const t = window.__cwBrowser.state.getState().tabs.find(t => t.agent === 'smoke-edit');
+        return t && document.querySelector('.bw-view[data-tab="' + t.id + '"] webview')?.executeJavaScript(${JSON.stringify(code)}, true); })()`);
+      await guestCode('window.open("/long?popup", "_blank");true');
+      const matched = await waitFor(`window.__cwBrowser.state.getState().tabs.some(t => t.url.endsWith('/long?popup'))`, 3000);
+      const popup = await js(`(() => { const s = window.__cwBrowser.state.getState(); const t = s.tabs.find(t => t.url.endsWith('/long?popup'));
+        return { active: s.active, agent: t?.agent, partition: t?.partition }; })()`);
+      check('popup: a background Agent opens a window in the same separate profile and leaves the user in front',
+        matched && popup.active === userFront && popup.agent === temp && popup.partition === 'persist:cw-agent', JSON.stringify(popup));
+      const made = [];
+      for (let i = 0; i < 4; i++) made.push(await op('smoke-sleep', 'tabs', { action: 'new', url: `${E.SMOKE_SITE}/form?n=${i}` }));
+      await js(`window.__cwBrowser.state.setState({ active: ${JSON.stringify(userFront)} })`);
+      await sleep(800);
+      const g0 = guests();
+      const r0 = renderers();
+      const slept = await js(`window.__cwBrowser.sweepTabs(${5 * 60_000 + 1000})`);
+      const mine = await js(`window.__cwBrowser.state.getState().tabs.filter((x) => x.agent === 'smoke-sleep').map((x) => ({ id: x.id, asleep: !!x.asleep, src: x.src, title: x.title }))`);
+      const dropped = await settle(() => guests() <= g0 - 4);
+      await settle(() => renderers() < r0, 4000);
+      const g1 = guests();
+      const r1 = renderers();
+      const domAsleep = await js(`document.querySelectorAll('.bw-view[data-asleep]').length`);
+      check('sleep: four Agent tabs behind the user\'s, five idle minutes later — asleep, rows and addresses kept, their pages and processes gone',
+        made.every((m) => m.ok) && mine.length === 4 && mine.every((t) => t.asleep && /\/form\?n=\d$/.test(t.src) && t.title) && slept.length >= 4 && dropped && g1 <= g0 - 4 && r1 < r0 && domAsleep === slept.length,
+        `made=${made.map((m) => m.ok).join()} slept=${slept.length} guests ${g0}→${g1} renderers ${r0}→${r1} dom=${domAsleep} ${JSON.stringify(mine).slice(0, 300)}`);
+      const preserved = await guestCode('document.querySelector("input[name=who]")?.value === "unfinished draft"');
+      check('sleep: an edited background form keeps its unsent draft', draft.ok && editedDraft.ok && preserved);
+      const woke = await op('smoke-sleep', 'read');
+      const after = await js(`(() => { const s = window.__cwBrowser.state.getState(); const t = s.tabs.find((x) => x.agent === 'smoke-sleep' && /n=3/.test(x.src)); return { active: s.active, asleep: !!(t && t.asleep) }; })()`);
+      check('sleep: an operation on a sleeping tab wakes it where it is (the user\'s tab stays in front) and reads the page',
+        woke.ok && /Sign up/.test(woke.a.page?.text ?? '') && /\/form\?n=3$/.test(woke.a.page?.url ?? '') && !after.asleep && after.active === userFront && guests() === g1 + 1,
+        `${JSON.stringify(woke).slice(0, 240)} ${JSON.stringify(after)} guests=${guests()}`);
+      const first = mine[0]?.id;
+      await js(`(() => { const el = document.querySelector('.bw .bw-tab[data-tab=${JSON.stringify(first)}]'); el && el.click(); })()`);
+      const shown = await waitFor(`(() => { const w = document.querySelector('.bw-view[data-tab=${JSON.stringify(first)}] webview'); return !!w && /n=0/.test(w.getURL()) && !w.isLoading(); })()`, 10_000);
+      check('sleep: a sleeping tab clicked in the row comes back with its page', shown && !(await js(`!!window.__cwBrowser.state.getState().tabs.find((x) => x.id === ${JSON.stringify(first)}).asleep`)), `shown=${shown}`);
+      const saved = await op(temp, 'open', { url: `${E.SMOKE_SITE}/form?next` });
+      await js(`window.__cwBrowser.state.setState({ active: ${JSON.stringify(userFront)} })`);
+      const afterNavigation = await js(`window.__cwBrowser.sweepTabs(${5 * 60_000 + 1000})`);
+      const nextId = await js(`window.__cwBrowser.state.getState().tabs.find(t => t.agent === 'smoke-edit' && t.url.endsWith('/form?next'))?.id`);
+      check('sleep: a fresh, untouched document in that same tab is eligible again', saved.ok && afterNavigation.includes(nextId));
     } catch (e) {
       check(`driver (${phase})`, false, String(e && e.stack || e));
     }

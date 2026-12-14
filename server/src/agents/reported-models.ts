@@ -1,5 +1,5 @@
 import os from 'node:os';
-import type { ReportedModel } from '../protocol.js';
+import { EFFORT_LEVELS, type ReportedModel } from '../protocol.js';
 import { modelLabel } from '../models/catalog.js';
 import { JsonRpcProcess } from './jsonrpc.js';
 
@@ -10,14 +10,36 @@ export function codexReported(data: unknown): ReportedModel[] {
   for (const m of data as any[]) {
     const value = typeof m?.model === 'string' && m.model ? m.model : typeof m?.id === 'string' ? m.id : '';
     if (!value || m.hidden || out.some((x) => x.value === value)) continue;
+    const effort = Array.isArray(m.supportedReasoningEfforts) ? new Set(m.supportedReasoningEfforts.map((s: any) => s?.reasoningEffort ?? s)) : undefined;
+    const levels = effort && EFFORT_LEVELS.filter((l) => effort.has(l));
     out.push({
       value,
+      // A mode switch needs a known way back to a fixed level. Never make
+      // Persistent a default after filtering a future CLI's unknown enums.
+      ...(levels ? { supportedEffortLevels: levels.some(l => l !== 'persistent') ? levels : [] } : {}),
       displayName: typeof m.displayName === 'string' && m.displayName ? m.displayName : modelLabel('codex', value),
       ...(typeof m.description === 'string' && m.description ? { description: m.description } : {}),
       ...(m.isDefault ? { isDefault: true } : {}),
     });
   }
   return out;
+}
+
+export async function codexModelPages(rpc: JsonRpcProcess, timeoutMs: number): Promise<unknown[]> {
+  const all: unknown[] = [];
+  const until = Date.now() + timeoutMs;
+  let cursor: string | null = null;
+  for (let page = 0; page < 10; page++) {
+    const remaining = until - Date.now();
+    if (remaining <= 0) break;
+    let r: any;
+    try { r = await rpc.request('model/list', cursor ? { cursor } : {}, remaining); }
+    catch (e) { if (!all.length) throw e; break; }
+    if (Array.isArray(r?.data)) all.push(...r.data);
+    if (!r?.nextCursor || typeof r.nextCursor !== 'string' || r.nextCursor === cursor) break;
+    cursor = r.nextCursor;
+  }
+  return all;
 }
 
 /**
@@ -32,15 +54,7 @@ export async function askCodexModels(launch: { command: string; args: string[]; 
   try {
     await rpc.request('initialize', { clientInfo: { name: 'claude-web', title: 'Claude Web', version: '0.1.0' }, capabilities: null }, timeoutMs);
     rpc.notify('initialized', {});
-    const all: unknown[] = [];
-    let cursor: string | null = null;
-    for (let page = 0; page < 10; page++) {
-      const r: any = await rpc.request('model/list', cursor ? { cursor } : {}, timeoutMs);
-      all.push(...(Array.isArray(r?.data) ? r.data : []));
-      cursor = typeof r?.nextCursor === 'string' && r.nextCursor ? r.nextCursor : null;
-      if (!cursor) break;
-    }
-    return codexReported(all);
+    return codexReported(await codexModelPages(rpc, timeoutMs));
   } finally {
     clearTimeout(timer);
     rpc.kill();

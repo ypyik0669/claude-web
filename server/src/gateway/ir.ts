@@ -103,10 +103,24 @@ export type IrEvent =
 
 export const newId = (prefix: string) => `${prefix}${crypto.randomBytes(12).toString('hex')}`;
 
+/** A function's argument object can go through several protocol conversions
+ * before reaching the tool, and again when the client sends its history.
+ * Preserve long integer IDs as JSON numbers across those round trips. Node 22
+ * provides source tokens to the reviver. Skip the reviver on ordinary calls. */
+export function parseToolJson(s: string) {
+  if (s.length < 18 || !s.trimStart().startsWith('{') || !/\d{16}/.test(s)) return JSON.parse(s);
+  return JSON.parse(s, (_key, value, context?: { source?: string }) => {
+    if (typeof value !== 'number' || Math.abs(value) <= Number.MAX_SAFE_INTEGER) return value;
+    // Only use a number token supplied by the parser, never user-supplied JSON text.
+    if (!context?.source) throw new RangeError('Missing numeric source');
+    return (JSON as JSON & { rawJSON(source: string): unknown }).rawJSON(context.source);
+  });
+}
+
 export function safeJson(s: string | undefined): Record<string, unknown> {
   if (!s) return {};
   try {
-    const v = JSON.parse(s);
+    const v = parseToolJson(s);
     return v && typeof v === 'object' && !Array.isArray(v) ? v : { value: v };
   } catch {
     return { _raw: s };
@@ -178,6 +192,8 @@ export function estimateTokens(r: IrRequest): number {
 
 /** Upstream SSE → IrEvents (one per outbound protocol). `end()` flushes at upstream EOF. */
 export interface StreamParser {
+  /** The upstream sent its protocol terminator. Do not wait for socket EOF. */
+  readonly terminalReceived?: boolean;
   feed(e: { event?: string; data: string }): IrEvent[];
   end(): IrEvent[];
 }

@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { useStore } from '@/store';
 import { clsx } from '@/util';
 import { Icon } from '@/ui/icons';
-import { useOrch, waitingOf } from '@/features/orchestra/state';
+import { useOrch, useWaiting } from '@/features/orchestra/state';
 import { NO_SELECTION, SessionRow, StatusMark, openFromSidebar, type RowCtx } from './rows';
 import { dismissKey, needsYou, type AttentionItem, type OpenLike } from './status';
 import type { SectionId } from './entries';
@@ -28,8 +28,7 @@ export function NeedsYou({ ctx: listCtx }: { ctx: RowCtx }) {
     for (const o of Object.values(useStore.getState().open)) out[o.sessionId] = { state: o.state, pending: o.pending, error: o.error };
     return out;
   }, [sig]);
-  const orchFull = useOrch((s) => s.full);
-  const orch = useMemo(() => waitingOf(orchFull), [orchFull]);
+  const orch = useWaiting();
   const dismissedMap = useStore((s) => s.attnDismissed);
   const dismissed = useMemo(() => new Set(Object.keys(dismissedMap)), [dismissedMap]);
   const items = useMemo(() => needsYou({ sessions, open, orch, dismissed }), [sessions, open, orch, dismissed]);
@@ -55,7 +54,7 @@ function Item({ it, ctx, dismiss }: { it: AttentionItem; ctx: RowCtx; dismiss: (
     // (redesign 2026-11 stage 3: like a conversation's row — the title, an orange dot at its end; the tooltip says what)
     const what = w.kind === 'approval' ? tr('待审批') : tr('待选择');
     return (
-      <div className="sess sb-row flat orch" role="button" tabIndex={0} title={tr('编排「{runName}」· {v}', { runName: w.runName, v: w.kind === 'approval' ? tr('等你审批') : tr('候选跑完了，等你选一个合并') })}
+      <div className="sess sb-row flat orch-wait" role="button" tabIndex={0} title={tr('编排「{runName}」· {v}', { runName: w.runName, v: w.kind === 'approval' ? tr('等你审批') : tr('候选跑完了，等你选一个合并') })}
         onClick={go} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } }}>
         <Icon name={w.kind === 'approval' ? 'approval' : 'compare'} size={13} className="orch-ic" />
         <span className="t">{w.title}</span>

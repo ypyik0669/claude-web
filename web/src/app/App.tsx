@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { hideSheet, useStore } from '@/store';
+import { ColumnResize } from '@/ui/ColumnResize';
 import { Sidebar } from '@/features/sidebar/Sidebar';
 import { Workbench } from '@/features/workbench/Workbench';
 import { Dock } from '@/features/workbench/Dock';
@@ -38,6 +39,8 @@ import { installCafe } from '@/features/cafe/state';
 import { CharacterLibrary } from '@/features/cafe/CharacterLibrary';
 import { CodexLoginHost } from '@/features/settings/CodexLoginDialog';
 import { installBrowserHost } from '@/features/browser/host';
+import { installTabSleep } from '@/features/browser/tab-sleep';
+import { hasWebview } from '@/features/browser/state';
 import { installThemes } from '@/themes/trial';
 import { installChecklist } from '@/features/home/checklist-sync';
 import { installAccountDefault } from '@/features/models/account-default';
@@ -75,7 +78,6 @@ const MIN_RAIL = 36;
 function SidebarColumn() {
   const width = useStore((s) => s.layout.sidebar.width);
   const dispatch = useStore((s) => s.dispatchLayout);
-  const drag = useRef<{ x0: number; w0: number } | null>(null);
   const el = useRef<HTMLDivElement>(null);
   // phone: the drawer a tap opened slides in (nothing happens anywhere else — ui/phone-drawer.ts)
   useLayoutEffect(() => { if (el.current) drawerEnter(el.current); }, []);
@@ -84,13 +86,8 @@ function SidebarColumn() {
   return (
     <div className="sidebar has-resizer" ref={el}>
       <div className="sb-sect"><ErrorBoundary area={tr('侧栏')}><Sidebar onNew={() => runCommand('new')} /></ErrorBoundary></div>
-      <div
-        className="resizer right"
-        onPointerDown={(e) => { drag.current = { x0: e.clientX, w0: width }; (e.target as HTMLElement).setPointerCapture(e.pointerId); }}
-        onPointerMove={(e) => { if (drag.current) dispatch({ t: 'sidebar.set', patch: { width: Math.max(200, Math.min(520, drag.current.w0 + (e.clientX - drag.current.x0))) } }); }}
-        onPointerUp={() => { drag.current = null; }}
-        onDoubleClick={() => dispatch({ t: 'sidebar.set', patch: { width: 264 } })}
-      />
+      <ColumnResize panel="sidebar" width={width} min={200} max={520} reset={264}
+        change={(value) => dispatch({ t: 'sidebar.set', patch: { width: value } })} />
     </div>
   );
 }
@@ -102,11 +99,24 @@ export function App() {
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   // phone width lives in the store: the workbench chrome, the session header and the panel commands all follow it
   const mobile = useStore((s) => s.mobile);
-  useEffect(() => { const on = () => useStore.setState({ mobile: MOBILE.matches }); on(); MOBILE.addEventListener('change', on); return () => MOBILE.removeEventListener('change', on); }, []);
   // ← → (workbench/nav-history.ts): follow the conversation in front from the start
   useEffect(() => { startNavHistory(); }, []);
-  // (before the paint: a phone never shows the drawer — or its scrim, which would fade — open for a frame on the way)
-  useLayoutEffect(() => { if (mobile) useStore.setState({ sidebarOpen: false }); }, [mobile]);
+  // Drawer state should not change the desktop layout when the window narrows briefly.
+  // Remember even a deliberately closed sidebar, and restore it before paint.
+  const wideSidebar = useRef<boolean | undefined>(undefined);
+  useLayoutEffect(() => {
+    const resize = () => {
+      const { sidebarOpen } = useStore.getState();
+      // Snapshot before publishing mobile. An open settings page synchronously closes a phone drawer.
+      if (MOBILE.matches) wideSidebar.current ??= sidebarOpen;
+      const next = MOBILE.matches ? false : wideSidebar.current ?? sidebarOpen;
+      if (!MOBILE.matches) wideSidebar.current = undefined;
+      useStore.setState({ mobile: MOBILE.matches, sidebarOpen: next });
+    };
+    resize();
+    MOBILE.addEventListener('change', resize);
+    return () => MOBILE.removeEventListener('change', resize);
+  }, []);
   // `html.phone`: what is portalled to <body> (action sheets, cards) knows it is on a phone too — no keyboard hints
   // anywhere there (ui/kbd.ts, styles/phone.css), the phone's sizes for the sheets
   useLayoutEffect(() => { document.documentElement.classList.toggle('phone', mobile); }, [mobile]);
@@ -119,6 +129,8 @@ export function App() {
   useEffect(() => installCafe(), []);
   // this window as the browser an Agent's web tools work in (the desktop app only)
   useEffect(() => installBrowserHost(), []);
+  // the built-in browser's tabs nobody is using give their page (a process each) back
+  useEffect(() => (hasWebview() ? installTabSleep(desktop?.guestCanSleep) : undefined), []);
   // the user's own character themes, and the theme skill's trial runs (themes/trial.ts)
   useEffect(() => installThemes(), []);
   useEffect(() => installZoom(), []);

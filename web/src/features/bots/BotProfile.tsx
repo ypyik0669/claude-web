@@ -14,10 +14,11 @@ import { ago, clsx } from '@/util';
 import { dateLocale, tr } from '@/i18n';
 import { BotAvatar } from './BotAvatar';
 import { avatarString, COLORS, SHAPES } from './avatar-model';
-import { cadenceText, runCost, usd } from './model';
+import { budgetCost, cadenceText, estimateHint, runCost, usd } from './model';
 import { lastScreen } from './profile-model';
 import { loadRuns, runNow, showProfile, updateBot, useBots, type BotProfileSection } from './state';
 import { BlurField, patchRoutines } from './fields';
+import { BotIdentity } from './Persona';
 import { PolicyEditor } from './PolicyEditor';
 
 const NO_RUNS: BotRun[] = [];
@@ -53,7 +54,8 @@ function ProfilePart({ bot }: { bot: BotStatus }) {
       </div>
       <div className="bd-form">
         <label><span>{tr('名字')}</span><BlurField label={tr('名字')} value={bot.name} onSave={(v) => (v.trim() ? updateBot(bot.id, { name: v.trim() }) : false)} /></label>
-        <label><span>{tr('职位')}</span><BlurField label={tr('职位')} placeholder={tr('一句话说它是干什么的')} value={bot.title ?? ''} onSave={(v) => updateBot(bot.id, { title: v.trim() || undefined })} /></label>
+        <label><span>{tr('职位')}</span><BlurField label={tr('职位')} placeholder={tr('一句话说它是干什么的')} value={bot.title ?? ''} onSave={(v) => updateBot(bot.id, { title: v.trim() })} /></label>
+        <BotIdentity key={bot.id} bot={bot} />
         <div className="bd-row"><span>{tr('通知我')}</span><Switch on={bot.notify !== false} label={tr('通知我')} onChange={(on) => void updateBot(bot.id, { notify: on })} /></div>
       </div>
     </div>
@@ -63,7 +65,7 @@ function ProfilePart({ bot }: { bot: BotStatus }) {
 /** 电脑 (最近画面): the last picture a browser / computer tool returned in its conversation or its latest run. */
 function ComputerPart({ bot }: { bot: BotStatus }) {
   const runs = useBots((s) => s.runs[bot.id] ?? NO_RUNS);
-  const runSid = runs.find((r) => r.sessionId)?.sessionId ?? '';
+  const runSid = runs.find((r) => !r.roomId && r.sessionId)?.sessionId ?? '';
   const thread = useStore((s) => (bot.threadId ? s.open[bot.threadId] : undefined));
   const run = useStore((s) => (runSid ? s.open[runSid] : undefined));
   const shot = useMemo(() => {
@@ -180,12 +182,14 @@ function MemoryPart({ bot, shown }: { bot: BotStatus; shown: boolean }) {
 /** 用量: this week against the budget, today, its own conversation, and how full that conversation's context is. */
 function UsagePart({ bot }: { bot: BotStatus }) {
   const ctx = useContextUsage(bot.threadId ?? '');
+  const weekly = budgetCost(bot.weekUsd, bot.weekEstimated);
   const weekBudget = bot.budget.weeklyUsd ?? (bot.budget.dailyUsd !== undefined ? bot.budget.dailyUsd * 7 : undefined);
   return (
     <div className="bd-form bp-usage">
-      <div className="bd-row"><span>{tr('本周')}</span><span>{weekBudget !== undefined ? tr('{used} / 预算 {budget}', { used: usd(bot.weekUsd), budget: usd(weekBudget) }) : usd(bot.weekUsd)}</span></div>
-      <div className="bd-row"><span>{tr('今天')}</span><span>{usd(bot.todayUsd)}</span></div>
-      <div className="bd-row"><span>{tr('这个对话')}</span><span>{usd(bot.threadUsd ?? 0)}</span></div>
+      <div className="bd-row"><span>{tr('本周')}</span><span>{weekBudget !== undefined ? tr('{used} / 预算 {budget}', { used: weekly, budget: usd(weekBudget) }) : weekly}</span></div>
+      <div className="bd-row"><span>{tr('今天')}</span><span>{budgetCost(bot.todayUsd, bot.todayEstimated)}</span></div>
+      <div className="bd-row"><span>{tr('这个对话')}</span><span>{budgetCost(bot.threadUsd ?? 0, bot.threadEstimated)}</span></div>
+      {(bot.todayEstimated || bot.weekEstimated || bot.threadEstimated) && <p className="bp-estimate">{estimateHint()}</p>}
       {ctx && (
         <div className="bd-row">
           <span>{tr('上下文')}</span>

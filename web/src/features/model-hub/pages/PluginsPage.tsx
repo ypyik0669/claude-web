@@ -97,6 +97,7 @@ function PluginCard({ p, busy, onToggle, onRemove }: { p: PluginView; busy: bool
           <h4>{p.name}</h4>
           <div className="hub-meta">
             {p.kind === 'declarative' ? tr('声明式 · 只提供来源') : tr('可执行 · 独立进程')}
+            {p.builtin ? ` · ${tr('内置')}` : ''}
             {p.version ? ` · v${p.version}` : ''}
           </div>
         </div>
@@ -126,7 +127,8 @@ function PluginCard({ p, busy, onToggle, onRemove }: { p: PluginView; busy: bool
         <span className={clsx('hub-chip', p.enabled && 'green')}>{p.enabled ? tr('已启用') : tr('已停用')}</span>
         {p.kind === 'executable' && !p.approved && p.enabled && <span className="hub-chip warn">{tr('待确认权限')}</span>}
         <span className="hub-grow" />
-        <button className="btn sm ghost danger" disabled={busy} onClick={onRemove}>{tr('删除')}</button>
+        {/* a built-in plugin ships with the app: its folder is read-only, there is nothing to delete */}
+        {!p.builtin && <button className="btn sm ghost danger" disabled={busy} onClick={onRemove}>{tr('删除')}</button>}
       </div>
     </div>
   );

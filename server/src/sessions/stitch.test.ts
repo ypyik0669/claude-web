@@ -184,6 +184,30 @@ describe('compactedHistory / SessionService.history', () => {
     expect(await compactedHistory(plain, SID)).toBeNull();
   });
 
+  it('recovers only delegate counters for the same SDK result across a chunk boundary and an oversized line', async () => {
+    const plain = path.join(tmp, 'counters.jsonl');
+    const call = { type:'assistant', message:{ content:[{type:'tool_use',name:'Agent',id:'abcd'}] } };
+    const m = { type:'user', uuid:'a', message:{ content:[{type:'tool_result',tool_use_id:'abcd'}] } };
+    const row = { ...m, sessionId:SID, toolUseResult:{ totalTokens:40, totalDurationMs:4, totalToolUseCount:0, stderr:'private', stdout:'unrelated' } };
+    const b = { ...m, uuid:'b' };
+    const sdk = [call,m,b];
+    await fs.writeFile(plain, [
+      'x'.repeat((1 << 20) - 15),
+      JSON.stringify(row),
+      'x'.repeat((4 << 20) + 8),
+      JSON.stringify({ ...row, uuid:'b', toolUseResult:{ isAsync:true, totalTokens:-1, secret:'private' } }),
+    ].join('\n'));
+    const view = await compactedHistory(plain, SID, async () => sdk);
+    expect(view?.[1].tool_use_result).toEqual({ totalTokens:40, totalDurationMs:4, totalToolUseCount:0 });
+    expect(view?.[2].tool_use_result).toEqual({ isAsync:true });
+    expect(m).not.toHaveProperty('tool_use_result');
+    const wrongTool = { ...call, message:{ content:[{type:'tool_use',name:'Read',id:'abcd'}] } };
+    expect((await compactedHistory(plain, SID, async () => [wrongTool,m]))?.[1]).not.toHaveProperty('tool_use_result');
+    const tags = [ {sessionId:'other'}, {isSidechain:true}, {uuid:'c'}, {message:{content:[...m.message.content,...m.message.content]}} ];
+    await fs.writeFile(plain, tags.map(t => JSON.stringify({...row,...t})).join('\n'));
+    expect((await compactedHistory(plain, SID, async () => sdk))?.[1]).not.toHaveProperty('tool_use_result');
+  });
+
   it('the stitched messages, a fresh array each time; a changed file is read again', async () => {
     const a = await compactedHistory(file, SID);
     expect(ids(a!)).toEqual(['u1', 'a1', 'a1b', 'r1', 'a1c', 'u2', 'b1', 's1', 'k1', 'k2', 'u3', 'a3', 'u4', 'b2', 's2', 'q1', 'q2', 'a5']);

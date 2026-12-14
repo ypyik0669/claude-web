@@ -10,9 +10,38 @@ import { useOpeningPacks } from './packs';
 import { EMBER_COLORS, EMBER_HALO, emberAlpha, emberCount, rgba, spawn, stepEmbers, type Ember } from './embers';
 import { DRIFT_COLORS, RAIN_CELL, makeRain, makeStars, rainChar, starAlpha, stepRain, stepStars, type Drop, type Star } from './drift';
 
-const reducedMotion = () => (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) || document.documentElement.dataset.reduceMotion === '1';
-/** On screen: the window is visible and has the focus (minimized or another program in front: nothing moves). */
-const watching = () => document.visibilityState === 'visible' && document.hasFocus();
+// Every welcome tile registers only while visible (a split may have more than one). Keep the last
+// painted frame behind the sidebar when working in a conversation. No per-frame DOM scan or polling.
+const useMotion = create<{ homes: number; enabled: boolean }>(() => ({ homes: 0, enabled: false }));
+export function useVisibleHome(visible: boolean) {
+  useEffect(() => {
+    if (!visible) return;
+    useMotion.setState((s) => ({ homes: s.homes + 1 }));
+    return () => useMotion.setState((s) => ({ homes: s.homes - 1 }));
+  }, [visible]);
+}
+
+function followMotion(apply: (running: boolean) => void) {
+  const prefers = typeof matchMedia === 'function' ? matchMedia('(prefers-reduced-motion: reduce)') : null;
+  const sync = () => {
+    const { homes, enabled } = useMotion.getState();
+    apply(enabled && homes > 0 && !prefers?.matches && document.visibilityState === 'visible' && document.hasFocus());
+  };
+  const unsubscribe = useMotion.subscribe(sync);
+  prefers?.addEventListener('change', sync);
+  document.addEventListener('visibilitychange', sync);
+  window.addEventListener('focus', sync);
+  window.addEventListener('blur', sync);
+  sync();
+  return () => {
+    unsubscribe();
+    prefers?.removeEventListener('change', sync);
+    document.removeEventListener('visibilitychange', sync);
+    window.removeEventListener('focus', sync);
+    window.removeEventListener('blur', sync);
+    apply(false);
+  };
+}
 
 /** Light themes: the film is dark, under a light shell it would only turn grey. */
 const LIGHT = new Set(['light', 'paper']);
@@ -38,7 +67,9 @@ export function OpeningBackdrop() {
   const load = useOpeningPacks((s) => s.load);
   useEffect(() => { if (metaLoaded && keep && !mobile && packs === null) void load(); }, [metaLoaded, keep, mobile, packs, load]);
   const kind = metaLoaded ? backdropKind({ keep, mobile, light: LIGHT.has(theme), themeBackdrop, pack, packs, url: (id, f) => appUrl(packFileUrl(id, f, authToken())) }) : null;
-  const on = !!kind;
+  const on = !!kind && opacity > 0;
+  const animate = useStore((s) => !s.settings['ui.reduceMotion'] && !s.settingsOpen);
+  useEffect(() => { useMotion.setState({ enabled: on && animate }); }, [on, animate]);
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('obd-on', on);
@@ -48,7 +79,7 @@ export function OpeningBackdrop() {
     useOpeningBackdropOn.setState({ on });
     return () => { root.classList.remove('obd-on'); useOpeningBackdropOn.setState({ on: false }); };
   }, [on, opacity]);
-  if (!kind) return null;
+  if (!kind || !on) return null;
   return createPortal(
     <div className="obd" aria-hidden data-kind={kind.kind}>
       {kind.kind === 'video' ? <LoopVideo key={kind.src} src={kind.src} />
@@ -65,24 +96,14 @@ function LoopVideo({ src }: { src: string }) {
   useEffect(() => {
     const v = ref.current;
     if (!v) return;
-    const still = reducedMotion();
-    const sync = () => {
-      if (!still && watching()) { const p = v.play(); if (p) p.catch(() => { /* not allowed yet: the next focus tries again */ }); }
-      else v.pause();
-    };
+    const stop = followMotion((running) => {
+      if (running && v.paused) void v.play().catch(() => { /* next focus will try again */ });
+      else if (!running) v.pause();
+    });
     const shown = () => v.classList.add('on');
     v.addEventListener('loadeddata', shown);
-    sync();
-    document.addEventListener('visibilitychange', sync);
-    window.addEventListener('focus', sync);
-    window.addEventListener('blur', sync);
-    return () => {
-      v.removeEventListener('loadeddata', shown);
-      document.removeEventListener('visibilitychange', sync);
-      window.removeEventListener('focus', sync);
-      window.removeEventListener('blur', sync);
-      v.pause();
-    };
+    if (v.readyState >= 2) shown();
+    return () => { v.removeEventListener('loadeddata', shown); stop(); };
   }, [src]);
   return <video ref={ref} src={src} muted loop playsInline preload="auto" disablePictureInPicture />;
 }
@@ -144,26 +165,18 @@ function Embers({ light }: { light: boolean }) {
     };
     const tick = (now: number) => {
       raf = 0;
-      if (!watching()) return;
       const dt = Math.min(0.1, (now - last) / 1000);
       if (dt >= 1 / 24) { last = now; stepEmbers(list, dt, w, h, rand); draw(); }
       raf = requestAnimationFrame(tick);
     };
-    const still = reducedMotion();
-    const sync = () => { if (!still && watching() && !raf) { last = performance.now(); raf = requestAnimationFrame(tick); } };
     resize();
-    draw();
     canvas.classList.add('on');
-    sync();
+    const stop = followMotion((running) => {
+      if (running && !raf) { last = performance.now(); raf = requestAnimationFrame(tick); }
+      else if (!running) { cancelAnimationFrame(raf); raf = 0; }
+    });
     window.addEventListener('resize', resize);
-    document.addEventListener('visibilitychange', sync);
-    window.addEventListener('focus', sync);
-    return () => {
-      cancelAnimationFrame(raf);
-      window.removeEventListener('resize', resize);
-      document.removeEventListener('visibilitychange', sync);
-      window.removeEventListener('focus', sync);
-    };
+    return () => { stop(); window.removeEventListener('resize', resize); };
   }, [light]);
   return <canvas ref={ref} />;
 }
@@ -222,7 +235,6 @@ function Drift({ what, light }: { what: 'stars' | 'rain'; light: boolean }) {
     };
     const tick = (now: number) => {
       raf = 0;
-      if (!watching()) return;
       const dt = Math.min(0.1, (now - last) / 1000);
       if (dt >= 1 / 24) {
         last = now; t += dt;
@@ -231,20 +243,14 @@ function Drift({ what, light }: { what: 'stars' | 'rain'; light: boolean }) {
       }
       raf = requestAnimationFrame(tick);
     };
-    const still = reducedMotion();
-    const sync = () => { if (!still && watching() && !raf) { last = performance.now(); raf = requestAnimationFrame(tick); } };
     resize();
     canvas.classList.add('on');
-    sync();
+    const stop = followMotion((running) => {
+      if (running && !raf) { last = performance.now(); raf = requestAnimationFrame(tick); }
+      else if (!running) { cancelAnimationFrame(raf); raf = 0; }
+    });
     window.addEventListener('resize', resize);
-    document.addEventListener('visibilitychange', sync);
-    window.addEventListener('focus', sync);
-    return () => {
-      cancelAnimationFrame(raf);
-      window.removeEventListener('resize', resize);
-      document.removeEventListener('visibilitychange', sync);
-      window.removeEventListener('focus', sync);
-    };
+    return () => { stop(); window.removeEventListener('resize', resize); };
   }, [what, light]);
   return <canvas ref={ref} data-drift={what} />;
 }

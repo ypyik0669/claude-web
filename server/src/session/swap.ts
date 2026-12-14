@@ -9,7 +9,7 @@ import { seedCanonical } from '../library/briefing.js';
 import { tr } from '../i18n/index.js';
 import { dropEmptyBlocks, findClaudeTranscript } from '../runtime/transcript-file.js';
 import { isClaudeModel } from '../models/context-window.js';
-import { providerModelId } from '../models/catalog.js';
+import { providerModelId, supportsChatOnly } from '../models/catalog.js';
 
 /**
  * Swapping what is behind a live session without the user losing the session.
@@ -258,8 +258,8 @@ async function swapProviderNow(d: Pick<SwapDeps, 'pool' | 'meta' | 'canonical'>,
 
 /** Different agent: close, spawn the new one on the same session id, hand it a briefing. */
 export function swapAgent(d: SwapDeps, sessionId: string, agent: AgentKind, model: string | undefined, objective?: string): Promise<SwapResult> {
-  // 只聊天 exists for Claude only (`tools: []`): another agent would get its files and commands back
-  if (agent !== 'claude' && d.meta.sessionMeta(sessionId).chatOnly) return Promise.reject(new Error(tr('只聊天的对话不能换成其它 agent：它们没有不带工具的模式')));
+  // Don't stop the old driver until the new one can honour the original tool restriction.
+  if (!supportsChatOnly(agent) && d.meta.sessionMeta(sessionId).chatOnly) return Promise.reject(new Error(tr('这个 Agent 不能关闭所有工具，请选择支持只聊天的 Agent。')));
   return withSessionLock(sessionId, () => swapAgentNow(d, sessionId, agent, model, objective));
 }
 async function swapAgentNow(d: SwapDeps, sessionId: string, agent: AgentKind, model: string | undefined, objective?: string): Promise<SwapResult> {
@@ -287,6 +287,7 @@ async function swapAgentNow(d: SwapDeps, sessionId: string, agent: AgentKind, mo
     cwd,
     model,
     permissionMode: prev?.permissionMode,
+    ...(d.meta.sessionMeta(sessionId).chatOnly ? { features: { chatOnly: true } } : {}),
     agent,
     // the provider the old agent ran on belongs to it: the new one starts on its own default (settings → 供应商 for
     // Claude, settings → Agents for the others) — explicit, or the pool would keep a recorded one the new agent

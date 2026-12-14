@@ -1,4 +1,8 @@
 import { createContext } from 'react';
+import type { RunStory } from '../swarm/trace';
+
+/** A dispatch may point to its answer only for the enclosing turn and the last top-level group. */
+export const RunStoryCtx = createContext<RunStory | null>(null);
 
 /** Tool calls blocked on the user right now: their step says 「等你确认」 (yellow = 需要你, spec §6.4). ChatView provides it. */
 export const WaitingCtx = createContext<ReadonlySet<string>>(new Set());

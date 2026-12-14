@@ -16,6 +16,77 @@ describe('GoalService', () => {
   let pool: FakePool, meta: FakeMeta, svc: GoalService;
   beforeEach(() => { pool = new FakePool(); meta = new FakeMeta(); svc = new GoalService(meta as any, pool as any); });
 
+  it.each(['missing','failed','stale','passed','echo','cancelled','wrong command','no status'])('checks the final status and required test evidence: %s', async scenario=>{
+    const g=await svc.create({objective:'必须通过 npm test',cwd:'C:/p'});
+    await svc.start(g.id);
+    const emit=(m:any)=>pool.emit('message','s1',m);
+    if(scenario!=='missing'){
+      emit({type:'assistant',message:{content:[{type:'tool_use',id:'t1',name:'Bash',input:{command:scenario==='wrong command'?'echo npm test':'npm test'}}]}});
+      emit({type:'user',message:{content:[{type:'tool_result',tool_use_id:'t1',is_error:scenario==='failed'}]}});
+    }
+    if(scenario==='stale')emit({type:'assistant',message:{content:[{type:'tool_use',id:'t2',name:'Edit',input:{file_path:'a.ts'}}]}});
+    emit(result(scenario==='echo'?'example GOAL_STATUS: complete\nGOAL_STATUS: blocked — blocked':scenario==='no status'?'example GOAL_STATUS: complete':'done\nGOAL_STATUS: complete',scenario==='cancelled'?{stop_reason:'cancelled'}:{}));
+    const actual=svc.get(g.id)!;
+    if(scenario==='passed')expect(actual.status).toBe('complete');
+    else expect(actual.status).not.toBe('complete');
+    if(scenario==='echo')expect(actual.status).toBe('blocked');
+    await svc.pause(g.id);
+  });
+
+  it('counts cache writes and preserves both counters when a restart would be over budget', async () => {
+    const g = await svc.create({ objective: 'ship', cwd: '/app', maxTurns: 2, tokenBudget: 190 });
+    await svc.start(g.id);
+    pool.emit('message', 's1', result('continue', { usage: {
+      input_tokens: 30, output_tokens: 10, cache_read_input_tokens: 40, cache_creation_input_tokens: 110,
+    } }));
+    expect(g).toMatchObject({ status: 'max_turns', turnsExecuted: 1, tokensUsed: 190 });
+    await expect(svc.resume(g.id)).rejects.toThrow(/190/);
+    await expect(svc.update(g.id, { tokensUsed: 0, status: 'active', sessionId: 'different' } as any)).rejects.toThrow();
+    await expect(svc.update(g.id, { tokenBudget: -10 })).rejects.toThrow();
+    expect(g).toMatchObject({ status: 'max_turns', turnsExecuted: 1, tokensUsed: 190, sessionId: 's1' });
+    await svc.update(g.id, { tokenBudget: 300 });
+    await svc.resume(g.id);
+    expect(g.turnsExecuted).toBe(1);
+    pool.emit('message', 's1', result('continue', { usage: undefined }));
+    expect(g.status).toBe('max_turns');
+  });
+
+  it('blocks a budgeted loop on incomplete accounting and disallows duplicate owners', async () => {
+    const g = await svc.create({ objective: 'ship', cwd: '/app', tokenBudget: 500 });
+    await svc.start(g.id);
+    const other = await svc.create({ objective: 'other', cwd: '/app', sessionId: 's1' });
+    await expect(svc.start(other.id)).rejects.toThrow(/运行/);
+    pool.emit('message', 's1', result('continue', { usage: { input_tokens: 10, output_tokens: -1 } }));
+    expect(g).toMatchObject({ status: 'blocked', tokensUsed: 10 });
+    await svc.start(other.id);
+    await svc.recover();
+    expect(other.status).toBe('paused');
+    expect(pool.runners.get('s1')!.sent).toHaveLength(2);
+  });
+
+  it('sends updated goals once, ignores obsolete completion and checks late budget edits before sending', async () => {
+    vi.useFakeTimers();
+    try {
+      const g = await svc.create({ objective: 'ship', cwd: '/app', spec: 'original' });
+      await svc.start(g.id);
+      const r = pool.runners.get('s1')!;
+      const spec = 'changed criteria';
+      await svc.update(g.id, { spec });
+      pool.emit('message', 's1', result('GOAL_STATUS: complete'));
+      await vi.advanceTimersByTimeAsync(1550);
+      expect(g.status).toBe('active');
+      expect(r.sent[1]).toContain(spec);
+      pool.emit('message', 's1', result('more work'));
+      await vi.advanceTimersByTimeAsync(1550);
+      expect(r.sent[2]).not.toContain(spec);
+      pool.emit('message', 's1', result('more again'));
+      await svc.update(g.id, { tokenBudget: 100 });
+      await vi.advanceTimersByTimeAsync(1550);
+      expect(r.sent).toHaveLength(3);
+      expect(g.status).toBe('max_turns');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('create → start opens a session and sends protocol + objective + spec', async () => {
     const g = await svc.create({ objective: 'ship it', spec: '- tests green', cwd: 'C:/p', permissionMode: 'acceptEdits' });
     expect(g.status).toBe('draft');

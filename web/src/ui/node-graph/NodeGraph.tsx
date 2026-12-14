@@ -27,8 +27,8 @@ function CardIcon({ n }: { n: NgNode }) {
   return <span className="ng-ic">{[...n.title][0]?.toUpperCase() ?? ''}</span>;
 }
 
-export function NodeGraph({ graph, ariaLabel, height = 360, cardW = NG_CARD_W, align = 'center', compact, entrance, selected, onSelect, canSelect, picks, onPick, className, fit, embedded, onFullscreen }: NodeGraphProps) {
-  const placed = useMemo(() => layoutNodes(graph.nodes, graph.edges, { cardW, align }), [graph, cardW, align]);
+export function NodeGraph({ graph, ariaLabel, height = 360, cardW = NG_CARD_W, align = 'center', gapX, gapY, pad, compact, entrance, selected, onSelect, canSelect, picks, onPick, className, fit, embedded, onFullscreen }: NodeGraphProps) {
+  const placed = useMemo(() => layoutNodes(graph.nodes, graph.edges, { cardW, align, gapX, gapY, pad }), [graph, cardW, align, gapX, gapY, pad]);
   const [offsets, setOffsets] = useState<Offsets>(dict);
   const boxes = useMemo(() => moveBoxes(placed.boxes, offsets), [placed, offsets]);
   const styles = useMemo(() => edgeStyles(graph, picks ?? EMPTY), [graph, picks]);
@@ -92,7 +92,7 @@ export function NodeGraph({ graph, ariaLabel, height = 360, cardW = NG_CARD_W, a
   // yet. D2 / D3 pass a new graph object every second — the key (card ids + size) keeps that from refitting.
   useEffect(() => {
     if (box.w <= 0 || box.h <= 0) return;
-    const key = `${nodeKey}\n${box.w}x${box.h}`;
+    const key = `${nodeKey}\n${box.w}x${box.h}/${placed.width}x${placed.height}`;
     if (fittedKey.current !== null && (fittedKey.current === key || touched.current)) return;
     fittedKey.current = key;
     setView(fitView({ w: placed.width, h: placed.height }, box, fitRef.current));

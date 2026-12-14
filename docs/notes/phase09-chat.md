@@ -151,3 +151,14 @@ perf-busy 加了 `--parallel N`（N 个对话同时跑同一个假任务）、`-
 - 服务端 30 秒超时、输出上限 64 KB；超时 / 超量都杀进程树（Windows `taskkill /pid <pid> /T /F`，其它 `SIGKILL`），
   结果带 `timedOut` / `truncated`，前端在代码块下面显示 stdout / stderr / 退出码 / 耗时。
 - 运行不会写进会话记录；长任务还是用终端窗格。测试在 `server/src/tools/run-code.test.ts`。
+
+## 打开一个对话就卡在「加载历史…」（2026-12-07 用户报告：更新后一直出问题）
+
+- 现象：点开一个长对话，界面停在「加载历史…」，渲染进程 CPU 100% 不退，server 闲着。
+- 原因：那个对话里中转模型陷进换行死循环，一条回复是 **200 万个 `\n`**（jsonl 第 756 行，4 MB）。
+  `Markdown.tsx` 的 `MATH_RE` 尾段 `^\s*\$…` 带 `m` 标志：每个行首都让 `\s*` 吃到串尾再回溯，平方级——
+  2 万个换行 0.2 秒，200 万个要几十分钟。改成 `^[ \t]*…[ \t]*$`。
+- 正则修好后 react-markdown 吃这 200 万个换行还要 ~5 秒：`<Markdown>` 先 `squeezeBlankRuns`，64 行以上的空行串压成一个
+  空行（Markdown 本来就只显示一个段落间隔）。测试 `features/chat/markdown-blank-run.test.ts`。
+- 查法：`ps` 看哪个进程在转（Renderer 还是 server 的 utility）；对话 jsonl 用 `awk '{print length($0), NR}' | sort -rn` 找超长行。
+  任何作用在整条回复上的正则都要防 `\s*` 跨行回溯。

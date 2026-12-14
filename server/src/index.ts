@@ -9,7 +9,7 @@ import { Hub } from './ws/hub.js';
 import { withLanguage } from './i18n/boot.js';
 import { LANGUAGE_KEY } from './i18n/core.js';
 import { RunnerPool } from './runtime/pool.js';
-import { SessionService } from './sessions/service.js';
+import { SessionService, claudeDir } from './sessions/service.js';
 import { appendLastPrompt } from './sessions/unlisted.js';
 import { getSessionInfo } from '@anthropic-ai/claude-agent-sdk';
 import { ConfigService } from './config/service.js';
@@ -126,6 +126,8 @@ import { configureComputerMcp } from './computer/launcher.js';
 import { noteDutyPid, refreshDutyFiles, restartDutyAfterApp } from './bots/duty.js';
 import { acquireServerLock, BUSY_EXIT, lockNonce, processLockEnv, releaseLock, setLockReady, watchLock, watchYield } from './bots/server-lock.js';
 import { BotService } from './bots/service.js';
+import { directModels } from './harness/model.js';
+import { localSpeaker } from './bots/room-local.js';
 import { isBotSession } from './bots/hidden.js';
 import { tr } from './i18n/index.js';
 import { CLAUDE_PROVIDER_ID } from './protocol.js';
@@ -520,6 +522,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   const ledger = new LedgerService((id) => meta.provider(id)?.type);
   pool.on('message', (sessionId: string, m: unknown) => ledger.observe(sessionId, m, meta.sessionMeta(sessionId).providerId));
+  pool.on('roomResult', (sid: string, result: unknown, providerId?: string) => ledger.observe(sid, result, providerId));
   // 账号池: Claude subscription logins, pools, and the targets a pool resolves to
   const upstreams = new UpstreamService({ meta, secrets });
   // 托管程序: CLIProxyAPI / Magpie on loopback, registered as providers; the ones running last time come back.
@@ -548,6 +551,13 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   });
   gateway = new GatewayService({
     meta,
+    persistentFor: (sessionId, providerId, model) => {
+      const runner = pool.get(sessionId);
+      const info = runner?.info;
+      if (!info || info.providerId !== providerId || info.model !== model || info.effort !== 'persistent' || info.ultracode) return;
+      if (info.agent === 'codex') return 'codex';
+      if (runner instanceof SessionRunner && runner.hostedPersistenceActive) return 'claude';
+    },
     privacy,
     secrets,
     ledger,
@@ -575,8 +585,15 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   setSplitHook({ endpoint: (main, sub, model) => gateway.splitEndpoint(main, sub, model), target: (id) => providers.subagentTarget(id) });
   // 智能路由 · 意图判断: the judge model is a provider candidate, asked with its own key (routing/intent-ask.ts)
   setIntentMember((id) => providers.member(id));
-  // plugins (declarative sources + isolated executable plugins), sync bundles, 远程共享 keys on the gateway
-  const plugins = new PluginService({ meta, secrets, appVersion: version });
+  // plugins (declarative sources + isolated executable plugins), sync bundles, 远程共享 keys on the gateway.
+  // The built-in root (plugins/ in the repo; the desktop app points CLAUDE_WEB_PLUGINS at <resources>/plugins) is
+  // scanned before the user's, like the openings; a plugin's skills/ folders materialize into ~/.claude/skills when
+  // it is enabled (the user's own skill of the same name wins).
+  const plugins = new PluginService({
+    meta, secrets, appVersion: version,
+    builtinDir: process.env.CLAUDE_WEB_PLUGINS || path.resolve(__dirname, '../../plugins'),
+    skillsDir: path.join(claudeDir, 'skills'),
+  });
   await plugins.init().catch((e) => console.error('[plugins]', e?.message ?? e));
   // request-before / response-after on every gateway attempt, inside 隐私保护's redact → restore (no plugin → no call)
   gateway.plugins = plugins;
@@ -632,7 +649,9 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   await federation.start();
   fedHealth = (nonce, authed) => federation.healthInfo(nonce, authed);
   const goals = new GoalService(meta, pool);
-  const orchestra = await createOrchestra({ pool, meta, canonical, transcripts, agents, git: gitSvc, goals, library, im });
+  await goals.recover();
+  const discussionModels = directModels(providers, (row) => ledger.record(row));
+  const orchestra = await createOrchestra({ models: discussionModels, pool, meta, canonical, transcripts, agents, git: gitSvc, goals, library, im, providers, ledger });
   const background = new BackgroundService({ pool, transcriptOf: findClaudeTranscript });
   characters = new CharacterService(path.join(dataDir(), 'characters'), { get: () => meta.settings()['cafe.assign'] as any, set: (a) => meta.setSetting('cafe.assign', a) });
   const customCss = new CustomCssService();
@@ -704,6 +723,8 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
   // 值班 Bot: one service per data dir; runs only while this server holds <dataDir>/bots/scheduler.lock
   const bots = new BotService({
     dataDir: path.join(dataDir(), 'bots'), pool, memory, ledger, meta,
+    discussionModels, discussionSlots: goals.slots,
+    localSpeaker: (id, model) => localSpeaker(meta.provider(id), model, () => providers.member(id)?.apiKey, (row) => ledger.record(row)),
     im: { sendTo: (g, c, t, b) => im.router.sendTo(g, c, t, b), onCallback: (p, h) => im.router.callbackHandlers.set(p, (parts, ctx) => h(parts, ctx)), onStop: (h) => { im.router.onStop = h; } },
     providerKind: (pid) => {
       const id = pid ?? pool.defaultProviderFor('claude');

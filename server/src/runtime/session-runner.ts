@@ -3,13 +3,14 @@ import { nodegraphHintPrompt } from './nodegraph-hint.js';
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { withExplanation } from '../errors/explain.js';
 import { spawnWsl } from '../wsl/spawn.js';
 import { rewriteMcpForWsl, type StdioServer } from '../wsl/launch.js';
 import { toWslPath } from '../wsl/paths.js';
 import { wslService } from '../wsl/service.js';
-import { addTranscriptRoot, dropEmptyBlocks, findClaudeTranscript, hasClaudeTranscript, hasEntry, lastCostState, lastHumanPrompt, repairLeaf } from './transcript-file.js';
+import { addTranscriptRoot, claudeProjectDir, dropEmptyBlocks, findClaudeTranscript, hasClaudeTranscript, hasEntry, lastCostState, lastHumanPrompt, repairLeaf } from './transcript-file.js';
 import { autoCompactSetting, compactCap, compactVarSet, ownAnthropicBase, ownOverride, ownRelaySetup, settingsOverride, userAnthropicEnv } from './user-env.js';
 import { providerKey, splitSupport, subAlias, subagentTarget, unalias, type SplitKind, type SubagentPick } from '../models/subagent.js';
 import { relayOffers } from '../models/relay-setup.js';
@@ -23,7 +24,7 @@ import { resolveEngine, spawnClaude } from '../claude-exe.js';
 import { loopbackNoProxy, providerEnv, type SessionProvider } from '../providers/service.js';
 import { privacyRoute } from '../privacy/route.js';
 import { ENGINE_DEFAULT_WINDOW, ONE_M, contextWindowFor, contextWindowsEnv, isClaudeModel, officialWindow } from '../models/context-window.js';
-import { ccbAccountEnv, ccbMisthinks, ccbModel, isChatModel, liveClaudeExtras, modelCaps, modelLabel, modelsFor, preferredRuntime, providerModelId, supportsUltracode, webCapsEnv } from '../models/catalog.js';
+import { ccbAccountEnv, ccbMisthinks, ccbModel, isChatModel, liveClaudeExtras, gptPersistence, modelCaps, modelLabel, modelsFor, preferredRuntime, providerModelId, supportsUltracode, webCapsEnv } from '../models/catalog.js';
 import { turnShare, type RunningTotals } from '../usage/turn-cost.js';
 import { claudeMcpServer } from '../memory/launcher.js';
 import { webAllowedTools, webClaudeMcpServer } from '../web/launcher.js';
@@ -39,6 +40,7 @@ import { delegateDecision, subagentPolicyPrompt } from './subagent-policy.js';
 import { accountModel, accountWindowOf, compactAtOk, effectiveCompact, familyWindows, type AccountWindows } from '../models/account-window.js';
 import { localEnv } from './local-env.js';
 import { SESSIONS_ALLOWED, SESSIONS_SERVER, sessionsMcpEnabled, sessionsMcpServer } from '../sessions-mcp/tools.js';
+import { PersistentTurn } from './persistent.js';
 import { botRuntime } from '../bots/runtime-hooks.js';
 import { stripBotTags } from '../bots/tags.js';
 import { withPdfText } from '../files/pdf-text.js';
@@ -270,6 +272,16 @@ export class SessionRunner extends EventEmitter {
   info: SessionInfoSnapshot;
   private model?: string;
   private effort?: EffortLevel;
+  private readonly persistence = new PersistentTurn(() =>
+    !this.closed && !this.pending.size && this.effort === 'persistent' && !this.info.ultracode &&
+    this.info.runtime === 'ccb' ? gptPersistence(this.provider, this.model) : undefined);
+
+  get hostedPersistenceActive() { return this.busy() && this.persistence.hosted; }
+
+  private engineEffort() {
+    if (this.effort === 'persistent') return modelCaps(this.provider, this.model ?? '').levels.at(-1) ?? 'high';
+    return this.effort === 'ultra' ? 'max' : this.effort;
+  }
   private permissionMode: PermissionMode;
   private provider?: SessionProvider; // resolved third-party profile (undefined = claude.ai login)
   /**
@@ -290,6 +302,8 @@ export class SessionRunner extends EventEmitter {
   private extraArgs: Record<string, string | null> = {};
   /** the CLI has (or is about to write) a transcript for this id: a respawn resumes instead of starting anew */
   private hasTranscript = false;
+  /** Only a completed foreground turn may be released early by the memory saver. */
+  private answered = false;
   /** `plan().key` of the running process: a model / effort change that needs another one restarts it */
   private planKey = '';
   /** a restart asked for during a turn: done when that turn's result arrives */
@@ -386,7 +400,7 @@ export class SessionRunner extends EventEmitter {
     this.cacheKey = params.cacheParentId ?? params.sessionId ?? this.sessionId;
     this.ledgerId = isFork ? undefined : this.sessionId;
     this.model = params.model || provider?.defaultModel || undefined;
-    this.effort = params.effort;
+    this.effort = params.effort === 'persistent' && (params.ultracode || this.gated || this.drivenBy || !gptPersistence(this.provider, this.model)) ? undefined : params.effort;
     this.permissionMode = params.permissionMode ?? 'default';
     // in WSL (NAT) this computer's gateway is not at 127.0.0.1: subagents stay on the main model
     this.subagent = this.wsl ? '' : params.subagentModel ?? '';
@@ -532,7 +546,8 @@ export class SessionRunner extends EventEmitter {
     // the official binary sends strength only for models it knows itself (our table) and has no prompt way
     const native = onOurs ? c.native : c.native && c.reasoning;
     const supportsEffort = onOurs || native;
-    return { value, displayName, description, supportsEffort, supportedEffortLevels: supportsEffort ? levels : [], effortMode: native ? 'native' : 'prompt' };
+    const allowPersistent = onOurs && !this.gated && !this.drivenBy && gptPersistence(this.provider, value);
+    return { value, displayName, description, supportsEffort, supportedEffortLevels: !supportsEffort ? [] : allowPersistent ? [...levels, 'persistent'] : levels, effortMode: native ? 'native' : 'prompt' };
   }
 
   /**
@@ -609,6 +624,10 @@ export class SessionRunner extends EventEmitter {
     if (onDisk) this.known.add(onDisk);
     const exe = engine.file;
     this.info.runtime = engine.kind;
+    if (engine.kind !== 'ccb' && this.effort === 'persistent') {
+      this.persistence.cancel();
+      this.info.effort = this.effort = undefined;
+    }
     const fenv = this.featureEnv();
     // the subagents' model: one of this conversation's own provider goes to the engine as it is; one of another goes
     // through the gateway's split route (subagentSplit), the engine asking for it by an alias
@@ -730,7 +749,10 @@ export class SessionRunner extends EventEmitter {
     // taken away below (`disallowedTools`), unless the user chose a backend for it themselves (web/engine-search.ts).
     // 只聊天: no tool of any kind — the engine's own (`tools: []`), ours (no MCP servers, no plugin), the user's
     // (`strictMcpConfig`: the servers in their settings files are not loaded either)
-    const chatOnly = !!this.features.chatOnly;
+    // A team discussion never inherits the bot's project files, personal memory, extensions or local hooks.
+    const room = this.botRole === 'room';
+    const chatOnly = room || !!this.features.chatOnly;
+    if (room) fenv.CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1';
     // A Gemini-web / WorkBuddy sidecar has no native tool calling: every schema rides in the prompt, past 128 KB the
     // prompt is uploaded as an attachment and past ~163 KB its tail (the tool-call format) is cut. Narrowing the
     // engine's tools also takes its tool search away, so every MCP tool got inlined — the account's claude.ai
@@ -762,7 +784,7 @@ export class SessionRunner extends EventEmitter {
     // Other vendors' models on Windows keep writing `cmd.exe /c '<PowerShell code>'` into the Bash tool: cmd cannot run
     // it, and its GBK error text reaches the transcript as mojibake. Claude models get Git Bash right without this.
     const winShell = process.platform === 'win32' && this.provider && !bare ? WINDOWS_SHELL_HINT : '';
-    const append = [verify, this.thinkingSection, delegate, winShell, this.projectInstructions, bare || this.drivenBy ? '' : nodegraphHintPrompt(nodegraphHintOn), botPrompt].filter(Boolean).join('\n\n');
+    const append = [verify, this.thinkingSection, delegate, winShell, room ? '' : this.projectInstructions, bare || this.drivenBy ? '' : nodegraphHintPrompt(nodegraphHintOn), botPrompt].filter(Boolean).join('\n\n');
     const allowed = bare ? [] : [...webAllowedTools(), ...(Object.keys(computer).length ? computerAllowedTools() : []), ...(Object.keys(sessionsMcp).length ? SESSIONS_ALLOWED : []), ...(Object.keys(previewMcp).length ? PREVIEW_ALLOWED : [])];
     this.preAllowed = new Set(allowed);
     const noEngineSearch = engineSearchOff({ engine: engine.kind, userChoice: 'WEB_SEARCH_ADAPTER' in fenv || userPickedSearchAdapter(this.cwd) });
@@ -793,11 +815,11 @@ export class SessionRunner extends EventEmitter {
     const options: Options = {
       cwd: this.cwd,
       // a project's extra folders (stage C2) and the conversation's own (添加文件夹): Claude Code may read and edit them like the main one
-      ...(this.extraDirs.length ? { additionalDirectories: this.extraDirs } : {}),
+      ...(!room && this.extraDirs.length ? { additionalDirectories: this.extraDirs } : {}),
       env,
       model: this.engineModel(engine.kind, this.model),
       // `ultra` is Codex-only; the Claude SDK's ladder tops out at max
-      effort: this.effort === 'ultra' ? 'max' : this.effort,
+      effort: this.engineEffort(),
       permissionMode: this.permissionMode,
       // The SDK defaults to an EMPTY system prompt. We want the real Claude Code prompt: same behaviour as the
       // CLI, and relays that fingerprint Claude Code requests (e.g. super-nb) reject bodies without it.
@@ -834,7 +856,8 @@ export class SessionRunner extends EventEmitter {
       // 后台: every background task has its own Stop (the 后台 page, the task panel, a workflow card), so the turn's
       // Stop only stops the turn — without this the CLI kills running workflows / background agents with it
       perTaskStopAffordance: true,
-      settingSources: ['user', 'project', 'local'],
+      settingSources: room ? [] : ['user', 'project', 'local'],
+      ...(room ? { persistSession: false, maxTurns: 1, promptSuggestions: false } : {}),
       ...(this.nextFlag ? { settings: this.nextFlag.file } : {}),
       pathToClaudeCodeExecutable: exe,
       spawnClaudeCodeProcess: ((o: Parameters<typeof spawnClaude>[0]) => this.spawnProcess(o)) as Options['spawnClaudeCodeProcess'],
@@ -850,6 +873,9 @@ export class SessionRunner extends EventEmitter {
     // read / search / run / edit calls are refused with a pointer to the Agent tool — the prompt section alone stopped
     // holding (2026-11-19, a real relay: Opus 5.5 read the files itself). A subagent's calls (agent_id) pass
     if (delegate) options.hooks = { ...options.hooks, PreToolUse: [...(options.hooks?.PreToolUse ?? []), { hooks: [this.delegateHook] }] };
+    if (engine.kind === 'ccb' && this.provider?.type === 'openai' && !this.gated && !this.drivenBy) {
+      options.hooks = this.persistence.attach(options.hooks);
+    }
     this.q = query({ prompt: this.input, options });
     void this.pump();
   }
@@ -1002,7 +1028,7 @@ export class SessionRunner extends EventEmitter {
         ...this.info,
         sessionId: m.session_id,
         model: m.model,
-        effort: m.effort ?? this.effort ?? null,
+        effort: this.effort === 'persistent' ? this.effort : m.effort ?? this.effort ?? null,
         permissionMode: m.permissionMode,
         tools: m.tools,
         skills: m.skills,
@@ -1021,6 +1047,9 @@ export class SessionRunner extends EventEmitter {
     }
     this.trackBackground(m);
     // a subagent through the split route: the engine names its messages after the alias it asked with
+    if (this.effort === 'persistent' && m.type === 'user' && !m.parent_tool_use_id && Array.isArray(m.message.content)) {
+      for (const b of m.message.content) if (b.type === 'tool_result' && !b.is_error) this.persistence.progress();
+    }
     if (m.type === 'assistant' && typeof (m as any).message?.model === 'string') (m as any).message.model = unalias((m as any).message.model);
     if ((m.type === 'result' || (m.type === 'system' && m.subtype === 'init')) && (m as any).fast_mode_state) this.noteFast((m as any).fast_mode_state, (m as any).fast_mode_disabled_reason);
     if (m.type === 'system' && m.subtype === 'session_state_changed') {
@@ -1061,6 +1090,7 @@ export class SessionRunner extends EventEmitter {
       const said = `${(m as any).result ?? ''} ${JSON.stringify((m as any).errors ?? '')}`;
       if ((m as any).is_error && /empty text blocks|text content blocks must be non-empty|thinking block must contain non-whitespace|Invalid `signature` in `thinking` block/.test(said)) { this.repairEmptyBlocks = true; this.respawnPending = true; }
       if ((m as any).is_error && /Invalid `signature` in `thinking` block/.test(said)) this.repairUnsigned = true;
+      this.answered = m.subtype === 'success' && !m.is_error && !(m.queued_turn_count ?? 0);
       this.setState('idle');
       this.maybeRetryStall(m);
     }
@@ -1203,6 +1233,7 @@ export class SessionRunner extends EventEmitter {
     // is required and turned every 允许 without it into "Tool permission request failed" — every tool that asks
     // failed (user report 2026-10-14, a relay's Claude on ccb). The input as it was asked is what was allowed.
     const answer = r.behavior === 'allow' && !r.updatedInput ? { ...r, updatedInput: p.event.input as Record<string, unknown> } : r;
+    if (r.behavior !== 'allow') this.persistence.cancel();
     p.resolve(answer as PermissionResult);
     this.emit('permissionResolved', requestId);
     if (this.pending.size === 0) this.setState('running');
@@ -1224,6 +1255,7 @@ export class SessionRunner extends EventEmitter {
     // a bot's hidden blocks (<cw-bot-events> …) come only from the server (serverSend): from a window, IM, a peer or a
     // tool, a leading one would reach the model while the bot page hides it from the user
     text = stripBotTags(text);
+    this.answered = false;
     this.hasTranscript = true; // the CLI writes the JSONL with this message
     uuid ??= randomUUID(); // becomes the transcript uuid: how this conversation's own prompts are told from others
     this.known.add(uuid);
@@ -1252,6 +1284,7 @@ export class SessionRunner extends EventEmitter {
       ...(steer ? { priority: 'now' } : {}),
     } as SDKUserMessage;
     this.lastActivity = Date.now();
+    if (this.effort === 'persistent' && !this.sendingRetry && !steer) this.persistence.begin();
     this.setState('running');
     this.input.push(msg);
     this.emit('sent', msg);
@@ -1278,6 +1311,7 @@ export class SessionRunner extends EventEmitter {
    * after the grace period the turn is ended here and the process restarted on the same conversation.
    */
   async interrupt(o: { closing?: boolean } = {}) {
+    this.persistence.cancel();
     // deny any pending permission first so the turn can unwind
     for (const [id, p] of this.pending) {
       this.pending.delete(id);
@@ -1312,6 +1346,42 @@ export class SessionRunner extends EventEmitter {
     if (this.closed || this.state !== 'idle' || this.respawnPending || Date.now() - this.lastActivity < 3000) return false;
     const last = lastHumanPrompt(findClaudeTranscript(this.sessionId));
     return !!last && !this.known.has(last);
+  }
+
+  /** Restrict early release to ordinary local chats. Do not touch an automation,
+   * Bot thread, WSL or worktree, even when its process temporarily reports idle. */
+  isInteractiveChat(): boolean {
+    return !this.drivenBy && !this.gated && !this.botRole && !this.wsl && !('worktree' in this.extraArgs);
+  }
+
+  /** Do not trust elapsed time alone. On a missing / delayed transcript, keep the normal
+   * lifetime. Check the exact local project file without scanning unrelated projects or WSL. */
+  canReleaseEarly(): boolean {
+    if (!this.isInteractiveChat() || !this.quiet() || !this.q || !this.hasTranscript || !this.answered ||
+        this.pending.size || this.deferredChange || this.reloading || this.stallRetryTimer || !/^[a-zA-Z0-9_-]+$/.test(this.sessionId)) return false;
+    let result = false;
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      const m = this.history[i];
+      if (m.type === 'result') {
+        if (result) return false; // no answer between the last two results
+        result = true;
+      } else if (m.type === 'user') return false;
+      else if (m.type === 'assistant' && !m.parent_tool_use_id) {
+        if (!result || !m.uuid) return false;
+        const name = this.sessionId + '.jsonl';
+        const direct = join(claudeProjectDir(this.cwd), name);
+        try {
+          const stat = lstatSync(direct, { throwIfNoEntry: false });
+          if (stat) return stat.isFile() && hasEntry(direct, m.uuid);
+          // A CLI launched through a symlink may use getcwd() instead (e.g. /var → /private/var).
+          // No search through other projects, no resolving UNC paths, and no overriding a conflicting file.
+          if (/^[\\/]{2}/.test(this.cwd)) return false;
+          const physical = join(claudeProjectDir(realpathSync(this.cwd)), name);
+          return physical !== direct && lstatSync(physical, { throwIfNoEntry: false })?.isFile() === true && hasEntry(physical, m.uuid);
+        } catch { return false; }
+      }
+    }
+    return false;
   }
 
   /** Idle, nothing waiting to restart or still running in the background, quiet for a few seconds: safe to write its transcript from outside. */
@@ -1581,6 +1651,7 @@ export class SessionRunner extends EventEmitter {
 
   async setModel(model: string) {
     await this.fitBeforeSwitch(model);
+    if (this.effort === 'persistent' && this.model !== model) await this.setEffort('high');
     // the model can decide the engine (see plan()): crossing over means another process, resuming this conversation
     // what one vendor's model left in the history another's API can refuse (DeepSeek's blank thinking → Claude): the
     // next process reads the transcript cleaned. An in-process switch keeps the history in memory — the 400 does it;
@@ -1612,6 +1683,10 @@ export class SessionRunner extends EventEmitter {
   }
 
   async setEffort(effort: EffortLevel) {
+    if (effort === 'persistent' && (this.gated || this.drivenBy || this.info.runtime !== 'ccb' || !gptPersistence(this.provider, this.model))) {
+      throw new Error(tr('这个模型不支持所选的 Effort 档位'));
+    }
+    if (effort !== 'persistent') this.persistence.cancel();
     this.effort = effort;
     this.info.effort = effort;
     if (this.info.ultracode) this.info.ultracode = false; // picking a rung leaves ultracode
@@ -1621,7 +1696,7 @@ export class SessionRunner extends EventEmitter {
       // claude-web-engine: the level (and leaving ultracode, in the same call) is a flag setting of the running
       // process — the next request has it, no restart, not even mid-turn. `ultra` is Codex's own: max here.
       try {
-        await this.q?.applyFlagSettings({ effortLevel: effort === 'ultra' ? 'max' : effort, ultracode: false } as any);
+        await this.q?.applyFlagSettings({ effortLevel: this.engineEffort(), ultracode: false } as any);
       } catch {
         await this.respawnWhenIdle(); // an engine without it: the level is an option of the process
       }
@@ -1637,6 +1712,7 @@ export class SessionRunner extends EventEmitter {
    * `/effort ultracode` in the conversation. Turning it off restores the rung.
    */
   async setUltracode(on: boolean) {
+    if (on && this.effort === 'persistent') await this.setEffort('high');
     this.info.ultracode = on;
     this.ultracodeFirst = false; // the command below says it now
     this.emit('info', this.info);
@@ -1730,6 +1806,7 @@ export class SessionRunner extends EventEmitter {
       this.account = p;
     }
     else this.provider = p;
+    if (this.effort === 'persistent' && !gptPersistence(this.provider, this.model)) await this.setEffort('high');
     this.engineWindow = null; // another provider / account setting: the old process's report says nothing of it
     this.noteWindow();
     // another kind of profile (OpenAI ↔ Anthropic format…): the running process talks to an endpoint that no longer

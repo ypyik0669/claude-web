@@ -187,7 +187,12 @@ export class FilesService extends EventEmitter {
     this.local(p);
     if (await fs.stat(p).catch(() => null)) throw new Error(tr('已存在同名文件'));
     await fs.mkdir(path.dirname(p), { recursive: true });
-    await fs.writeFile(p, text, 'utf8');
+    // The name can be taken while the picker is up (including by a dangling symlink).
+    try { await fs.writeFile(p, text, { encoding: 'utf8', flag: 'wx' }); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(tr('已存在同名文件'));
+      throw e;
+    }
   }
 
   async rename(from: string, to: string) {

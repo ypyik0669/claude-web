@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { connectorSummary, contextBreakdown, contextTitle, ctxCanRefresh, ctxLive, fmtTokens, fmtWindow, moveCard, normInfoLayout, nudgeCard, toggleCard, toneOf } from './info-model';
+import { cardFolded, connectorSummary, contextBreakdown, contextTitle, ctxCanRefresh, ctxLive, fmtTokens, fmtWindow, moveCard, normInfoLayout, nudgeCard, toggleCard, toneOf } from './info-model';
 
 describe('上下文 card title (A7)', () => {
   it('a window: whole K, M from 1M (a decimal only when it is not whole)', () => {
@@ -27,8 +27,23 @@ describe('上下文 card title (A7)', () => {
 
 describe('信息栏 layout', () => {
   it('a stored layout is repaired: unknown dropped, duplicates gone, new cards appended; context folded by default', () => {
-    expect(normInfoLayout(undefined)).toEqual({ order: ['env', 'context', 'connectors', 'changes', 'background', 'pins'], collapsed: ['context'] });
+    expect(normInfoLayout(undefined)).toEqual({ order: ['env', 'context', 'connectors', 'changes', 'background', 'pins'], collapsed: ['context'], autoFold: ['connectors', 'changes', 'background'] });
     expect(normInfoLayout({ order: ['changes', 'bogus', 'changes', 'env'], collapsed: ['env', 'x'] })).toEqual({ order: ['changes', 'env', 'context', 'connectors', 'background', 'pins'], collapsed: ['env'] });
+  });
+  it('opens when work arrives until the person makes an explicit choice for that section', () => {
+    const l = normInfoLayout(undefined);
+    for (const section of ['connectors', 'changes', 'background'] as const) {
+      expect(cardFolded(l, section, false)).toBe(true);
+      expect(cardFolded(l, section, true)).toBe(false);
+      const opened = normInfoLayout(toggleCard(l, section, true));
+      const closed = normInfoLayout(toggleCard(l, section, false));
+      expect(cardFolded(opened, section, false)).toBe(false);
+      expect(cardFolded(closed, section, true)).toBe(true);
+      expect(opened.autoFold).toHaveLength(2);
+    }
+    expect(cardFolded(normInfoLayout({ collapsed: ['context'] }), 'connectors', false)).toBe(false);
+    expect(cardFolded(l, 'env', false)).toBe(false);
+    expect(cardFolded(l, 'context', true)).toBe(true);
   });
   it('drag to before another card, or to the end; Alt+arrows swap neighbours', () => {
     const l = normInfoLayout(undefined);

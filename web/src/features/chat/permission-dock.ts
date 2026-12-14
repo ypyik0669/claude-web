@@ -29,7 +29,8 @@ export const isEgoScriptRequest = (p: Pick<PermissionRequestEvent, 'toolName' | 
  * The card's status line after its title: what an empty Enter does on it. A script card (ego lite, or a script in the
  * built-in browser) is allowed only with a click, like 操控电脑 — it never says Enter allows it.
  */
-export function dockStatus(p: Pick<PermissionRequestEvent, 'toolName' | 'input'>): string {
+export function dockStatus(p: Pick<PermissionRequestEvent, 'toolName' | 'input' | 'acp'>): string {
+  if (p.acp && !p.acp.allowOnce) return tr('当前客户端没有提供「允许一次」，可拒绝这次请求');
   return isClickOnly(p) ? DOCK_STATUS_CLICK : DOCK_STATUS[dockKind(p)];
 }
 
@@ -38,8 +39,10 @@ export const isClickOnly = (p: Pick<PermissionRequestEvent, 'toolName' | 'input'
   isEgoScriptRequest(p) || (p.toolName === SITE_TOOL && (p.input as Record<string, unknown> | undefined)?.eval === true);
 
 /** The composer's placeholder under a docked card: a click-only card's says nothing about Enter allowing it. */
-export const dockPlaceholder = (p: Pick<PermissionRequestEvent, 'toolName' | 'input'>, agent: string): string =>
-  isClickOnly(p) ? DOCK_PLACEHOLDER.click(agent) : DOCK_PLACEHOLDER[dockKind(p)](agent);
+export const dockPlaceholder = (p: Pick<PermissionRequestEvent, 'toolName' | 'input' | 'acp'>, agent: string): string => {
+  if (p.acp) return tr('输入下一条消息，发送后会排队');
+  return isClickOnly(p) ? DOCK_PLACEHOLDER.click(agent) : DOCK_PLACEHOLDER[dockKind(p)](agent);
+};
 
 /** `access`: 操控电脑 asking which applications it may control — answered by a click on the card, never by a key. */
 export type DockKind = 'tool' | 'ask' | 'plan' | 'access';
@@ -64,7 +67,8 @@ export function asAsked<P extends { toolName: string; input?: unknown }>(p: P): 
   return { ...p, toolName: name, input: (params ?? {}) as Record<string, unknown> };
 }
 
-export const dockKind = (p: { toolName: string; input?: unknown }): DockKind => {
+export const dockKind = (p: { toolName: string; input?: unknown; acp?: PermissionRequestEvent['acp'] }): DockKind => {
+  if (p.acp) return 'tool';
   const t = asAsked(p).toolName;
   return t === 'AskUserQuestion' ? 'ask' : t === 'ExitPlanMode' ? 'plan' : isAccessRequest(t) ? 'access' : 'tool';
 };
@@ -111,6 +115,11 @@ export function dockDecide(p: PermissionRequestEvent | undefined, o: DockInput):
   if (o.enter?.repeat) return { act: 'ignore' };
   const seen = o.seen && o.seen.requestId === p.requestId ? o.seen : null;
   const words = o.text.trim();
+  if (p.acp) {
+    // A permission answer can only select an option. Keep typed words as a real message.
+    if (words || o.attachments) return { act: 'send' };
+    if (!p.acp.allowOnce) return { act: 'ignore' };
+  }
   if (words) {
     if (isSlashCommand(words) || seen?.carried) return { act: 'send' };
     return { act: o.attachments ? 'blocked' : 'deny' };

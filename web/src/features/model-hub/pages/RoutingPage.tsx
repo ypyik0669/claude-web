@@ -8,6 +8,7 @@ import { routingPolicyLabel } from '@/features/models/menu';
 import { Icon } from '@/ui/icons';
 import { clsx } from '@/util';
 import { tr } from '@/i18n';
+import { TERMS } from '@/ui/terms';
 import { showHubPage } from '../state';
 import { RoutingDetail } from '@/features/routing/RoutingDetail';
 import { RoutesTab } from '@/features/gateway/RoutesTab';
@@ -229,7 +230,7 @@ export function RoutingPage() {
                     <span className="to">
                       {rule.prefer.length ? `→ ${rule.prefer.map(candidateLabel).join(' · ')}` : tr('不指定模型')}
                     </span>
-                    <button className="icon-btn" title={tr('更多')} aria-label={tr('更多')} onClick={() => toast(tr('设定推理强度 / 暂停该模型 / 复制 / 删除'))}>
+                    <button className="icon-btn" title={tr('更多')} aria-label={tr('更多')} onClick={() => toast(tr('调整 {control} / 暂停该模型 / 复制 / 删除', { control: TERMS.effort }))}>
                       <Icon name="more" size={14} />
                     </button>
                   </div>

@@ -14,6 +14,16 @@ const ELECTRON = 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electro
 const SOURCES = ['package.json', 'package-lock.json', 'server/src/index.ts', 'server/tsconfig.json', 'web/src/main.tsx', 'web/index.html',
   'web/vite.config.ts', 'web/public/icon.png', 'desktop/src/main.ts', 'desktop/tsconfig.json'];
 const OUTPUTS = ['server/dist/index.js', 'web/dist/index.html', 'desktop/dist/main.js'];
+/** The app's own bundle (launch.sh brand): made on macOS only — elsewhere the app opens from Electron's. */
+const MAC = process.platform === 'darwin';
+const BRANDED = `${CACHE}/Claude Web.app`;
+const ICON = path.resolve(__dirname, '../build/icon-mac.png');
+const PLIST = (id = 'com.github.Electron', name = 'Electron') => `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Electron</string><key>CFBundleIdentifier</key><string>${id}</string>
+<key>CFBundleName</key><string>${name}</string><key>CFBundleDisplayName</key><string>${name}</string><key>CFBundleIconFile</key><string>electron.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string></dict></plist>
+`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe.skipIf(process.platform === 'win32')('Mac source launcher (launch.sh)', () => {
@@ -50,6 +60,10 @@ describe.skipIf(process.platform === 'win32')('Mac source launcher (launch.sh)',
     write('node_modules/electron/dist/version', '44.1.1');
     // the app: says where it was opened, by which path (its full one: Electron relaunches itself with it) and with what
     write(ELECTRON, '#!/bin/sh\necho "$PWD $0 $*" >> "$CW_TEST_OPENED"\n', 0o755);
+    write('node_modules/electron/dist/Electron.app/Contents/Info.plist', PLIST());
+    write('node_modules/electron/dist/Electron.app/Contents/Resources/electron.icns', 'atom');
+    fs.mkdirSync(path.join(repo, 'desktop/build'), { recursive: true });
+    fs.copyFileSync(ICON, path.join(repo, 'desktop/build/icon-mac.png'));
     // npm run build:all: CW_TEST_EDIT edits a source while it runs, CW_TEST_SLEEP takes that long, CW_TEST_FAIL fails it
     fs.mkdirSync(path.join(root, 'bin'));
     fs.writeFileSync(path.join(root, 'bin', 'npm'), [
@@ -131,7 +145,7 @@ describe.skipIf(process.platform === 'win32')('Mac source launcher (launch.sh)',
     expect(run('status')).toBe('deps');
   });
 
-  it('never builds under an open app (vite empties web/dist): it only brings that one forward', async () => {
+  it('never builds under an open app (vite empties web/dist): Launch Services only brings that one forward', async () => {
     // the open app holds Chromium's lock in its data folder, a link to "<host>-<pid>"; macOS and Linux name the
     // process after the path it was started by, here a link named Electron
     const userData = path.join(root, 'userData');
@@ -145,15 +159,46 @@ describe.skipIf(process.platform === 'win32')('Mac source launcher (launch.sh)',
       fs.symlinkSync(`host-${app.pid}`, singleton);
       expect(run('status')).toBe('running');
       const opened = path.join(root, 'opened');
-      run('open', { CW_TEST_OPENED: opened });
-      for (let i = 0; i < 30 && !fs.existsSync(opened); i++) await sleep(100);
-      expect(fs.readFileSync(opened, 'utf8').trim()).toBe(`${repo} ${repo}/${ELECTRON} .`); // a second instance: it hands over and quits
+      // `open -a` on the app's bundle: no second Electron (one more app in the Dock, which macOS can keep there)
+      const opener = path.join(root, 'bin', 'fake-open');
+      fs.writeFileSync(opener, '#!/bin/sh\necho "open $*" >> "$CW_TEST_OPENED"\n', { mode: 0o755 });
+      run('open', { CW_TEST_OPENED: opened, CW_OPEN: opener });
+      expect(fs.readFileSync(opened, 'utf8').trim()).toBe(`open -a ${repo}/node_modules/electron/dist/Electron.app --args ${repo}`);
       expect(fs.existsSync(logFile())).toBe(false);
     } finally {
       app.kill();
     }
+    // the one that is open runs from the app's own bundle: that bundle is the one brought forward
+    const own = path.join(root, 'own', 'Claude Web.app', 'Contents', 'MacOS', 'Electron');
+    fs.mkdirSync(path.dirname(own), { recursive: true });
+    fs.symlinkSync(process.execPath, own);
+    const app2 = spawn(own, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+    try {
+      await sleep(300);
+      if (process.platform === 'linux') {
+        // procps comm is just "Electron". Give this one fixture process
+        // macOS's full executable path, taken from its actual argv[0].
+        fs.writeFileSync(path.join(root, 'bin', 'ps'), `#!/bin/bash
+if [[ "$*" == "-p ${app2.pid} -o comm=" && -r /proc/${app2.pid}/cmdline ]]; then
+  IFS= read -r -d '' exe < /proc/${app2.pid}/cmdline && printf '%s\\n' "$exe"
+else
+  command -p ps "$@"
+fi
+`, { mode: 0o755 });
+      }
+      fs.rmSync(singleton);
+      fs.symlinkSync(`host-${app2.pid}`, singleton);
+      const opened = path.join(root, 'opened2');
+      run('open', { CW_TEST_OPENED: opened, CW_OPEN: path.join(root, 'bin', 'fake-open') });
+      expect(fs.readFileSync(opened, 'utf8').trim()).toBe(`open -a ${repo}/${BRANDED} --args ${repo}`);
+    } finally {
+      app2.kill();
+    }
+    await new Promise((r) => (app2.exitCode !== null || app2.signalCode !== null ? r(null) : app2.once('exit', r)));
+    fs.rmSync(singleton);
     await new Promise((r) => (app.exitCode !== null || app.signalCode !== null ? r(null) : app.once('exit', r)));
     // after a crash the lock stays behind: a dead pid, or one the system has given to something else
+    fs.symlinkSync(`host-${app2.pid}`, singleton);
     expect(run('status')).toBe('build');
     fs.rmSync(singleton);
     fs.symlinkSync(`host-${process.pid}`, singleton);
@@ -230,7 +275,52 @@ describe.skipIf(process.platform === 'win32')('Mac source launcher (launch.sh)',
     const opened = path.join(root, 'opened');
     run('open', { CW_TEST_OPENED: opened });
     for (let i = 0; i < 30 && !fs.existsSync(opened); i++) await sleep(100);
-    expect(fs.readFileSync(opened, 'utf8').trim()).toBe(`${repo} ${repo}/${ELECTRON} .`);
+    // from the app's own bundle (named Claude Web, the app's icon) where it can be made
+    expect(fs.readFileSync(opened, 'utf8').trim()).toBe(`${repo} ${repo}/${MAC ? `${BRANDED}/Contents/MacOS/Electron` : ELECTRON} .`);
     expect(fs.readFileSync(logFile(), 'utf8')).toMatch(/npm run build:all\n\n=== .* open .*\n/);
+  });
+
+  it.skipIf(!MAC)('the app\'s own bundle: Electron\'s copied under the name Claude Web with the app\'s icon, signed; made again only when Electron or the icon changes', () => {
+    const plist = (k: string) => execFileSync('plutil', ['-extract', k, 'raw', path.join(repo, BRANDED, 'Contents/Info.plist')], { encoding: 'utf8' }).trim();
+    write('package.json', JSON.stringify({ name: 'claude-web', version: '9.9.9', main: 'desktop/dist/main.js' }, null, 2));
+    run('brand');
+    expect(plist('CFBundleName')).toBe('Claude Web');
+    expect(plist('CFBundleDisplayName')).toBe('Claude Web');
+    expect(plist('CFBundleIdentifier')).toBe('com.claude-web.source');
+    expect(plist('CFBundleExecutable')).toBe('Electron');
+    const icns = fs.readFileSync(path.join(repo, BRANDED, 'Contents/Resources/electron.icns'));
+    expect(icns.subarray(0, 4).toString('latin1')).toBe('icns'); // the app's icon, not the stand-in atom
+    execFileSync('codesign', ['--verify', '--deep', '--strict', path.join(repo, BRANDED)]);
+    // a direct open of the bundle (the Dock, Spotlight) loads Claude Web, not Electron's default page: a tiny app
+    // inside loads the checkout's desktop main, under the name 'claude-web' so app.getPath('userData') is unchanged
+    const appDir = path.join(repo, BRANDED, 'Contents/Resources/app');
+    const stub = JSON.parse(fs.readFileSync(path.join(appDir, 'package.json'), 'utf8'));
+    expect(stub.name).toBe('claude-web'); // the data folder stays ~/Library/Application Support/claude-web
+    expect(stub.version).toBe('9.9.9'); // from the checkout's package.json, so the About box is right
+    expect(stub.main).toBe('main.js');
+    expect(fs.readFileSync(path.join(appDir, 'main.js'), 'utf8')).toMatch(/desktop.*dist.*main\.js/);
+    // Resources/app -> up seven is the checkout, so it requires <checkout>/desktop/dist/main.js
+    expect(path.resolve(appDir, '..', '..', '..', '..', '..', '..', '..', 'desktop/dist/main.js')).toBe(path.join(repo, 'desktop/dist/main.js'));
+    // Electron's own bundle is left as it was
+    expect(fs.readFileSync(path.join(repo, 'node_modules/electron/dist/Electron.app/Contents/Resources/electron.icns'), 'utf8')).toBe('atom');
+    const ino = fs.statSync(path.join(repo, BRANDED)).ino;
+    run('brand');
+    expect(fs.statSync(path.join(repo, BRANDED)).ino).toBe(ino);
+    write('node_modules/electron/dist/version', '44.2.0');
+    write('node_modules/electron/package.json', JSON.stringify({ name: 'electron', version: '44.2.0' }, null, 2));
+    run('brand');
+    expect(fs.statSync(path.join(repo, BRANDED)).ino).not.toBe(ino);
+    expect(fs.readdirSync(path.join(repo, CACHE)).filter((f) => f.startsWith('app-bundle.'))).toEqual([]);
+  });
+
+  it('when the bundle cannot be made the app opens from Electron\'s own, as before', async () => {
+    fs.rmSync(path.join(repo, 'node_modules/electron/dist/Electron.app/Contents/Info.plist'));
+    run('build');
+    const opened = path.join(root, 'opened');
+    run('open', { CW_TEST_OPENED: opened });
+    for (let i = 0; i < 30 && !fs.existsSync(opened); i++) await sleep(100);
+    expect(fs.readFileSync(opened, 'utf8').trim()).toBe(`${repo} ${repo}/${ELECTRON} .`);
+    expect(fs.existsSync(path.join(repo, BRANDED))).toBe(false);
+    expect(fs.readdirSync(path.join(repo, CACHE)).filter((f) => f.startsWith('app-bundle'))).toEqual([]);
   });
 });

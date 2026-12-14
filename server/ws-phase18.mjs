@@ -212,8 +212,10 @@ ws.on('open', async () => {
     const rj = rb ? JSON.parse(rb.body) : {};
     check('gpt-*: sent to /v1/responses with store:false + prompt_cache_key + 24h retention', !!rb && rj.store === false && rj.prompt_cache_key === `cw:${t4.sid}` && rj.prompt_cache_retention === '24h' && Array.isArray(rj.input) && typeof rj.instructions === 'string' && h4.every((h) => h.url.endsWith('/responses')), `${h4.map((h) => h.url).join(',')}`);
     check('gpt-*: the answer comes back to ccb as chat chunks, with the hit counted', !!t4.result && !t4.result.is_error && t4.text.includes('done via responses') && (t4.result.usage?.cache_read_input_tokens ?? 0) >= 27000, `text=${JSON.stringify(t4.text.slice(0, 40))} cache_read=${t4.result?.usage?.cache_read_input_tokens} hit=${pct(t4.result?.usage)}%`);
+    const firstProbeHit = O.hits.length;
     const pr = await req({ kind: 'providers.probe', id: gpt.id });
-    check('probe of a gpt-* profile: /v1/responses checked next to chat', pr.ok && pr.chat?.ok && pr.responses?.ok === true && O.hits.some((h) => h.url.endsWith('/responses') && !h.body.includes('"stream":true')), `chat=${JSON.stringify(pr.chat ?? null).slice(0, 100)} responses=${JSON.stringify(pr.responses ?? null).slice(0, 100)}`);
+    const probeHits = O.hits.slice(firstProbeHit);
+    check('probe of a gpt-* profile: streaming /v1/responses checked next to chat', pr.ok && pr.chat?.ok && pr.responses?.ok === true && pr.responses.streaming === true && probeHits.some((h) => h.url.endsWith('/chat/completions')) && probeHits.some((h) => h.url.endsWith('/responses') && JSON.parse(h.body).stream === true && JSON.parse(h.body).store === false), `chat=${JSON.stringify(pr.chat ?? null).slice(0, 100)} responses=${JSON.stringify(pr.responses ?? null).slice(0, 100)}`);
 
     // 4b) review probe: parallel tool calls through /v1/responses, a mid-stream failure, a 404 model_not_found
     const rtp = await req({ kind: 'providers.upsert', provider: { name: 'e2e-rt', type: 'openai', baseUrl: `${R.url}/v1`, apiKey: 'sk-e2e-rt', defaultModel: 'gpt-rt-5' } });

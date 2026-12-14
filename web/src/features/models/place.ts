@@ -67,6 +67,17 @@ export function leftInside(right: number, w: number, vw: number): number {
   return Math.max(MARGIN, Math.min(right, vw - MARGIN) - w);
 }
 
+/** Correct once in layout coordinates. On fractional zoom a full-width menu can measure
+ * one pixel wider than its available gutter. Alternating the pinned side never converges
+ * there (or when a hidden webview briefly has a zero-size viewport). */
+export function fitHorizontal(pos: Placement, width: number, vw: number): Placement | null {
+  if (width <= 0 || vw <= MARGIN * 2) return null;
+  if (pos.left === undefined && pos.right === undefined) return null;
+  const left = pos.left ?? vw - pos.right! - width;
+  const target = Math.max(MARGIN, Math.min(vw - MARGIN - width, left));
+  return target === left ? null : { ...pos, right: undefined, left: target };
+}
+
 /** Same coordinates: the layout observers fire often (every keystroke that grows the composer), skip the re-render. */
 export function samePlacement(a: Placement | null, b: Placement): boolean {
   return !!a && a.top === b.top && a.bottom === b.bottom && a.left === b.left && a.right === b.right && a.maxHeight === b.maxHeight;

@@ -20,6 +20,9 @@ describe('routePick (in-session model menu)', () => {
   it('the Claude login default → `default`', () => {
     expect(routePick(item('claude', ''), ctx({ currentProvider: 'claude' }))).toEqual({ kind: 'setModel', model: 'default' });
   });
+  it('lets the official Antigravity client restore its initial model', () => {
+    expect(routePick(item('claude', ''), ctx({ agent: 'agy', currentProvider: 'claude' }))).toEqual({ kind: 'setModel', model: 'default' });
+  });
   it('a foreign agent default entry → its configured default, else an error that points at the agent settings', () => {
     expect(routePick(item('claude', ''), ctx({ agent: 'codex', currentProvider: 'claude', agentDefault: 'gpt-5.6-sol' }))).toEqual({ kind: 'setModel', model: 'gpt-5.6-sol' });
     const r = routePick(item('claude', ''), ctx({ agent: 'codex', currentProvider: 'claude' }));

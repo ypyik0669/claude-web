@@ -1,5 +1,7 @@
 # 界面改版 阶段 7：首页 / 首次引导 / 自动化页 / 手机（2026-09-29）
 
+2026-12-12 更新见[首页用量、小伙伴和动效控制](studio-and-teams.md#新对话与工作区)。
+
 spec §5.8 / §5.9 / §5.11 / §7 第 7 行、`mock-home.png`。
 
 - **首页**（`workbench/Welcome.tsx`，纯逻辑在 `features/home/model.ts` + `model.test.ts`）：「今天想做点什么？」（不按时间问候、不用衬线）· 输入框 · 四个起手建议（`STARTERS`，**只填进输入框不发送**：`applyStarter()` 空框直接填、替换上一个建议、已有文字就接在后面）· 引擎提示 · 入门清单 · 「最近任务 / 定时任务 / 已归档」（`homeRows()`：行 = 标题 · 项目 · 时间，行尾是侧栏同一个 `rowStatus()` 的文字版或 +N −M，定时任务行是 `scheduleText()`（「工作日 09:00」，cron 原文在 tooltip）、行尾是下次运行 `nextRunText()`（见下面「定时任务的文字」）；每页 5 条，「查看全部」= 命令面板 / 侧栏显示已归档 / 自动化页）。**往输入框里填东西走窗口事件** `composer/fill.ts` 的 `fillComposer({tileId?, text?, cwd?, focus?})`（`cw:composer-fill`，不带 tileId = 每个欢迎页输入框），起手建议、入门清单、首次引导都用它，不往 store 里加状态。项目 chip 的初始值 `initialCwd({stored, sessions, workspaces, meta})`：上次用的（`cw.lastCwd`）→ 最新的本机对话的目录（优先它的 `SessionMeta.groupCwd`；跳过分叉（`parentId`）、远端、编排的 worktree 目录 `<dataDir>/worktrees/…`；Claude 的 `<repo>/.claude/worktrees/<name>` 取仓库根，审查 7 M10）→ 第一个项目，列表晚到时空的会补上。

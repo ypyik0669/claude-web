@@ -81,6 +81,9 @@ export interface ResultItem {
   subtype: string;
   durationMs: number;
   apiMs: number;
+  firstTokenMs?: number;
+  elapsedMs?: number;
+  context?: ContextUsage;
   costUsd: number;
   /** no real price for this turn (non-Claude model, Codex, ACP): `costUsd` is 0, show 「费用未知」 */
   costUnknown?: boolean;
@@ -101,6 +104,19 @@ export interface ResultItem {
   idleBeforeMs?: number;
 }
 export type Item = UserItem | AssistantItem | SystemItem | ResultItem;
+
+/** Codex keeps appending to the same assistant message across a compaction. A separate
+ * divider after that message would stay below every future block for the rest of the turn. */
+export function isAutoCompaction(it?: Item): it is SystemItem & { subtype: 'compact'; data: { trigger: 'auto' } } {
+  return it?.kind === 'system' && it.subtype === 'compact' && (it.data as { trigger?: unknown } | undefined)?.trigger === 'auto';
+}
+
+export function lastAutoCompaction(items: readonly Item[]): SystemItem | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (isAutoCompaction(item)) return item;
+  }
+}
 
 export interface TaskInfo {
   id: string;
@@ -314,6 +330,20 @@ function resetText(resetsAt: number) {
  */
 const streamed = new WeakMap<AssistantItem, Map<number, Block>>();
 const blockAt = (item: AssistantItem, index: number): Block | undefined => streamed.get(item)?.get(index);
+
+/** Only a delta appending to the current last block can take the local
+ * render path. An earlier block can change grouping, and a tool input can
+ * affect the plan, title or progress elsewhere. */
+export function textTarget(c: Conversation, m: any): TextBlock | ThinkingBlock | null {
+  if (m?.type !== 'stream_event' || m.event?.type !== 'content_block_delta') return null;
+  const cur = c.streaming.get(key(m.parent_tool_use_id));
+  if (!cur?.streaming) return null;
+  const b = blockAt(cur, m.event.index);
+  if (!b || cur.blocks.at(-1) !== b) return null;
+  if (b.type === 'text' && m.event.delta?.type === 'text_delta') return b;
+  if (b.type === 'thinking' && m.event.delta?.type === 'thinking_delta') return b;
+  return null;
+}
 
 function applyStream(c: Conversation, m: any) {
   const ev = m.event;
@@ -696,6 +726,9 @@ function applyResult(c: Conversation, m: any) {
     subtype: m.subtype,
     durationMs: m.duration_ms,
     apiMs: m.duration_api_ms,
+    ...(m.context_usage ? { context: toContextUsage(m.context_usage) } : {}),
+    ...(Number.isFinite(m.cw_first_token_ms) && m.cw_first_token_ms >= 0 ? { firstTokenMs: m.cw_first_token_ms } : {}),
+    ...(Number.isFinite(m.cw_elapsed_ms) && m.cw_elapsed_ms >= 0 ? { elapsedMs: m.cw_elapsed_ms } : {}),
     costUsd: m.total_cost_usd,
     ...(m.cost_unknown ? { costUnknown: true } : {}),
     numTurns: m.num_turns,
@@ -747,11 +780,16 @@ function applySystem(c: Conversation, m: any) {
     }
     case 'compact_boundary': {
       c.compacting = false;
+      if (m.uuid && c.items.some(it => it.kind === 'system' && it.subtype === 'compact' && it.id === m.uuid)) return;
       const meta = m.compact_metadata ?? {};
-      const pre = meta.pre_tokens ?? 0, post = meta.post_tokens;
-      const pct = pre && post !== undefined && post <= pre ? Math.round(((pre - post) / pre) * 100) : undefined;
+      const pre = Number.isFinite(meta.pre_tokens) && meta.pre_tokens > 0 ? meta.pre_tokens : 0;
+      const post = meta.post_tokens;
+      const pct = pre && typeof post === 'number' && post >= 0 && post <= pre ? Math.round(((pre - post) / pre) * 100) : undefined;
       const head = meta.trigger === 'auto' ? tr('上下文已自动压缩') : tr('上下文已压缩');
-      c.items.push({ kind: 'system', id: m.uuid, subtype: 'compact', text: pct !== undefined ? tr('{head} · 释放 {pct}%', { head, pct }) : `${head}${pre ? `（${Math.round(pre / 1000)}K tok）` : ''}`, data: meta });
+      const tokens = pre >= 1000 ? `${Math.round(pre / 1000)}K` : pre;
+      const text = pct !== undefined ? tr('{head} · 释放 {pct}%', { head, pct })
+        : pre ? tr('{head}（{tokens} tok）', { head, tokens }) : head;
+      c.items.push({ kind: 'system', id: m.uuid, subtype: 'compact', text, data: meta });
       return;
     }
     case 'task_started': {

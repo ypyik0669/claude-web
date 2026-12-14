@@ -92,7 +92,7 @@ describe('agent registry', () => {
     const doc = readJson(file);
     expect(doc.model).toEqual({ name: 'gemini-3-pro', maxSessionTurns: 5 });
     expect(fs.readFileSync(file, 'utf8')).toContain('// chosen by hand');
-    await expect(a.writeModel(home, 'gemini-3-pro', 'HIGH')).rejects.toThrow(/没有可设置的推理强度/);
+    await expect(a.writeModel(home, 'gemini-3-pro', 'HIGH')).rejects.toThrow(/不支持设置 Effort/);
 
     await a.restore(home, point);
     expect(readJson(file).model).toEqual({ name: 'gemini-2.5-pro', maxSessionTurns: 5 });
@@ -108,7 +108,7 @@ describe('agent registry', () => {
     const point = await a.writeModel(home, 'group/coder');
     expect(fs.readFileSync(file, 'utf8')).toContain('// theme stays');
     expect(readJson(file)).toEqual({ theme: 'tokyonight', model: 'group/coder' });
-    await expect(a.writeModel(home, 'm', 'high')).rejects.toThrow(/没有可设置的推理强度/);
+    await expect(a.writeModel(home, 'm', 'high')).rejects.toThrow(/不支持设置 Effort/);
     await a.restore(home, point);
     expect(readJson(file).model).toBe('old/model');
   });

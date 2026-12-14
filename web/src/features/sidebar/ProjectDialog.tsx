@@ -15,7 +15,10 @@ import { imeComposing } from '@/ui/ime';
 import { trapTab } from '@/ui/focus-trap';
 import { MODE_LABEL, PERMISSION_MODE_ORDER } from '@/ui/terms';
 import { tr } from '@/i18n';
-import { projectSessions, uploadTo } from '@/features/cloud/logic';
+import { projectSessions } from '@/features/cloud/logic';
+import { addMaterials, listMaterials, sharingNote } from '@/features/folders/materials';
+import { sizeLabel } from '@/features/folders/folder-utils';
+import { noteMaterials } from '@/features/folders/material-count';
 import { isWinPath, samePath } from './project-paths';
 
 import { useProjectDialog, type ProjectTab } from './project-dialog-open';
@@ -33,7 +36,6 @@ const TABS: { id: ProjectTab; label: () => string }[] = [
   { id: 'files', label: () => tr('资料') },
   { id: 'conversations', label: () => tr('对话') },
 ];
-const kb = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
 export function ProjectDialogHost() {
   const id = useProjectDialog((s) => s.id);
@@ -49,19 +51,23 @@ function ProjectFiles({ w }: { w: Workspace }) {
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const toast = (t: string) => useStore.getState().toast(t);
-  const load = () => ws.request<{ dir: string; files: ProjectFile[] }>({ kind: 'projects.files.list', workspaceId: w.id }).then((r) => { setFiles(r.files); setDir(r.dir); }, (e) => toast(e.message));
-  useEffect(() => { void load(); }, [w.id]); // eslint-disable-line react-hooks/exhaustive-deps
-  const add = async (list: FileList | File[]) => {
+  useEffect(() => {
+    void listMaterials(w.id).then(r => {
+      if (input.current) { setFiles(r.files); setDir(r.dir); }
+    }, e => toast(e.message));
+  }, [w.id]);
+  const add = async (list: FileList, dragged = false) => {
+    if (busy || !list.length) return;
     setBusy(true);
     try {
-      for (const f of Array.from(list)) await uploadTo(`api/project-files?workspaceId=${encodeURIComponent(w.id)}&name=${encodeURIComponent(f.name)}`, f);
-    } catch (e: any) { toast(e.message); }
-    setBusy(false);
-    void load();
+      const result = await addMaterials(w, Array.from(list), dragged, () => !!input.current);
+      if (result) { setFiles(result.materials.files); setDir(result.materials.dir); }
+    } catch (e) { toast((e as Error).message); }
+    finally { setBusy(false); }
   };
   const remove = async (name: string) => {
     if (!(await dlg.confirm(tr('删除资料「{name}」？', { name }), { danger: true }))) return;
-    await ws.request<{ files: ProjectFile[] }>({ kind: 'projects.files.remove', workspaceId: w.id, name }).then((r) => setFiles(r.files), (e) => toast(e.message));
+    await ws.request<{ files: ProjectFile[] }>({ kind: 'projects.files.remove', workspaceId: w.id, name }).then((r) => { setFiles(r.files); noteMaterials(w.id, r.files, dir); }, (e) => toast(e.message));
   };
   return (
     <div className="pj-files" data-id="project-files">
@@ -69,7 +75,7 @@ function ProjectFiles({ w }: { w: Workspace }) {
         className={`pj-drop${over ? ' over' : ''}`}
         onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); setOver(true); } }}
         onDragLeave={() => setOver(false)}
-        onDrop={(e) => { e.preventDefault(); setOver(false); if (e.dataTransfer.files.length) void add(e.dataTransfer.files); }}
+        onDrop={(e) => { e.preventDefault(); setOver(false); if (e.dataTransfer.files.length) void add(e.dataTransfer.files, true); }}
       >
         <Icon name="attach" size={16} />
         <span>{busy ? tr('正在上传…') : tr('把文件拖到这里')}</span>
@@ -80,14 +86,14 @@ function ProjectFiles({ w }: { w: Workspace }) {
         <ul className="pj-folders">
           {files.map((f) => (
             <li key={f.name} className="pj-folder" title={f.name}>
-              <Icon name="files" size={14} /><span className="pj-path">{f.name}</span><span className="pj-tag">{kb(f.size)}</span>
-              <button className="icon-btn" data-act="remove-file" aria-label={tr('删除 {name}', { name: f.name })} title={tr('删除 {name}', { name: f.name })} onClick={() => void remove(f.name)}><Icon name="close" size={12} /></button>
+              <Icon name="files" size={14} /><span className="pj-path">{f.name}</span><span className="pj-tag">{sizeLabel(f.size)}</span>
+              <button className="icon-btn" data-act="remove-file" disabled={busy} aria-label={tr('删除 {name}', { name: f.name })} title={tr('删除 {name}', { name: f.name })} onClick={() => void remove(f.name)}><Icon name="close" size={12} /></button>
             </li>
           ))}
         </ul>
       )}
       <div className="dialog-msg pj-note">
-        <div>{tr('这个项目里的对话都能读这些文件（单个文件上限 20 MB）。')}</div>
+        <div>{sharingNote()}</div>
         {dir && <div className="pj-path" title={dir}>{dir}</div>}
       </div>
     </div>

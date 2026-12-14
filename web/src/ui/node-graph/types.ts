@@ -1,16 +1,13 @@
 import type { NodeGraphData } from './schema';
 import type { Picks } from './marks';
 import type { FitOpts } from './viewport';
+import type { LayoutOpts } from './layout';
 
-export interface NodeGraphProps {
+export interface NodeGraphProps extends LayoutOpts {
   graph: NodeGraphData;
   ariaLabel: string;
   /** canvas height, px (default 360) — or a CSS length: the fullscreen viewer's graph fills its stage with '100%' */
   height?: number | string;
-  /** default NG_CARD_W */
-  cardW?: number;
-  /** default 'center' */
-  align?: 'center' | 'top';
   /** right panel: smaller text and controls, no title / badge */
   compact?: boolean;
   /** play the entrance on mount (still subject to reduced motion and the 150-card limit) */

@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { imeComposing } from '@/ui/ime';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { backdropOn } from '@/features/home/letter-flow';
 import { useStore } from '@/store';
 import { clsx } from '@/util';
@@ -27,7 +28,7 @@ import { ModelHubLink, PrivacyLink } from './HubLinks';
 import { MemorySettings } from '@/features/memory/MemorySettings';
 import { UsagePanel } from '@/features/panels/UsagePanel';
 import { openExtensions } from '@/features/extensions/state';
-import { openBotSettings } from '@/features/bots/state';
+import { openBots, openBotSettings, showRoomEditor } from '@/features/bots/state';
 import { Icon } from '@/ui/icons';
 import { ErrorBoundary } from '@/ui/ErrorBoundary';
 import { MODE_LABEL } from '@/ui/terms';
@@ -70,7 +71,9 @@ const CONTROLS: Record<EntryId, (e: EntryMeta) => ReactNode> = {
   'vcs.resolveOnReply': (e) => <Toggle k={e.id} label={e.label} />,
   'ui.infoPanel': (e) => <Toggle k={e.id} label={e.label} def />,
   'ui.sidebarFolded': (e) => <Toggle k={e.id} label={e.label} def />,
-  // default on; while unset, an old 新对话页的动态背景 = 关 shows (and acts) as off — the same rule the page uses
+  'ui.homeActivity': (e) => <Toggle k={e.id} label={e.label} def />,
+  'ui.companions': (e) => <Seg k={e.id} def="auto" label={e.label} options={[{ id: 'auto', l: tr('自动') }, { id: 'off', l: tr('关闭') }, { id: 'solo', l: tr('只看 Web 娘') }, { id: 'team', l: tr('小队') }]} />,
+  // default on; while unset an old 新对话页的动态背景 = 关 stays off.
   'ui.backdropMotion': (e) => <Toggle k={e.id} label={e.label} def read={backdropOn} />,
   'ui.backdropInChat': (e) => <Toggle k={e.id} label={e.label} def />,
   'ui.welcomeLayout': (e) => <Seg k={e.id} def="under" label={e.label} options={[{ id: 'under', l: tr('框下一行') }, { id: 'inbox', l: tr('框里') }]} />,
@@ -87,6 +90,7 @@ const CONTROLS: Record<EntryId, (e: EntryMeta) => ReactNode> = {
   'ui.notifications': (e) => <Toggle k={e.id} def label={e.label} />,
   'ui.closeToTray': (e) => <Toggle k={e.id} def label={e.label} />,
   'ui.confirmExit': (e) => <Toggle k={e.id} def label={e.label} />,
+  'sessions.memorySaver': (e) => <Toggle k={e.id} label={e.label} read={(s) => s[e.id] === true} />,
   'ui.softwareRender': (e) => <Toggle k={e.id} label={e.label} />,
   'orchestra.maxParallel': (e) => <NumberSelect k={e.id} def={3} label={e.label} options={[1, 2, 3, 4, 6, 8]} />,
   'ui.language': (e) => <Select k={e.id} def="auto" label={e.label} options={LANGUAGES} />,
@@ -114,7 +118,7 @@ const CONTROLS: Record<EntryId, (e: EntryMeta) => ReactNode> = {
 
 const muted = { color: 'var(--ink-3)', fontSize: 12 } as const;
 /** Every page part (catalog.ts BodyId); the components keep their own requests and state. */
-const BODIES: Record<BodyId, () => ReactNode> = {
+const BODIES: Record<BodyId, (reveal?: string) => ReactNode> = {
   account: () => <AccountSection />,
   engine: () => <Overview part="engine" />,
   usage: () => <UsagePanel />,
@@ -122,7 +126,7 @@ const BODIES: Record<BodyId, () => ReactNode> = {
   providers: () => <ProviderProfiles />,
   proxy: () => <ProxySection />,
   gateway: () => <GatewaySection />,
-  agents: () => <AgentsSection />,
+  agents: (reveal) => <AgentsSection reveal={reveal} />,
   subagents: () => <SimpleList kind="config.agents" empty={tr('还没有子代理。~/.claude/agents 里的 .md 文件和插件带的子代理会出现在这里。')} render={(a) => <div className="grow"><div>{a.name} <span style={muted}>{a.source}{a.model ? ` · ${a.model}` : ''}</span></div><div className="sub">{a.description}</div></div>} />,
   memory: () => <MemorySettings />,
   remote: () => <RemoteSection />,
@@ -149,6 +153,7 @@ const BODIES: Record<BodyId, () => ReactNode> = {
 export function goAway(t: AwayTarget): void {
   useStore.setState({ settingsOpen: null });
   if (t.to === 'extensions') openExtensions(t.tab, { json: t.json });
+  else if (t.to === 'new-room') { if (openBots()) showRoomEditor(); }
   else openBotSettings(t.reveal);
 }
 
@@ -187,7 +192,10 @@ function SettingsDialog({ open }: { open: SettingsAsk }) {
   const root = useRef<HTMLDivElement>(null);
   const close = () => useStore.setState({ settingsOpen: null });
   // desktop: the search box; phones: the dialog itself (focusing an input would pop the keyboard up)
-  const focusStart = () => { if (useStore.getState().mobile) root.current?.focus({ preventScroll: true }); else inp.current?.focus(); };
+  const focusStart = () => {
+    if (useStore.getState().mobile || open.reveal === 'agent.pi' || open.reveal === 'agent.agy') root.current?.focus({ preventScroll: true });
+    else inp.current?.focus();
+  };
 
   const go = (t: SettingsTarget) => {
     setTarget(t);
@@ -249,6 +257,12 @@ function SettingsDialog({ open }: { open: SettingsAsk }) {
     const el = find();
     if (!el) { box.scrollTop = 0; return; }
     el.scrollIntoView({ block: 'center' });
+    if (target.reveal && !useStore.getState().mobile) {
+      // A search result disappears on activation. Move the keyboard to the revealed switch
+      // or disclosure, without activating a setting just because the result was opened.
+      const selector = target.reveal === 'agent.pi' || target.reveal === 'agent.agy' ? '.agent-show' : 'button[role=switch]:enabled';
+      el.querySelector<HTMLButtonElement>(selector)?.focus({ preventScroll: true });
+    }
     // a part that shares its page (stage 2: 对话库 under 共享记忆, IM under 手机与远程) sits under parts that are still
     // loading and grow after this: keep it in view while they settle — for two seconds, or until the user scrolls
     const inner = box.firstElementChild;
@@ -275,9 +289,43 @@ function SettingsDialog({ open }: { open: SettingsAsk }) {
   const status = useNavStatus();
   const sec = findSection(target.section) ?? SETTINGS_SECTIONS[0];
   const searching = !!q.trim();
-  esc.current = () => { if (searching) setQ(''); else close(); };
+  esc.current = () => {
+    if (!searching) { close(); return; }
+    setQ('');
+    if (!mobile) inp.current?.focus();
+  };
   const hits = searching ? searchSettings(q) : [];
   const pick = (t: SettingsTarget) => { setQ(''); go(t); };
+
+  // Navigate the result links only. A result can contain real switches, text inputs and destructive actions.
+  const onDialogKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || imeComposing(e.nativeEvent)) return;
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      esc.current();
+      return;
+    }
+    // Holding Return through the focus change must not also click the newly focused switch.
+    if (e.key === 'Enter' && e.repeat && (e.target as HTMLElement).closest('.sp-hits button, .sp-row-wrap.reveal button[role=switch], .agent-show')) {
+      e.preventDefault();
+      return;
+    }
+    if (!searching || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.repeat && e.key === 'Enter') return;
+    const box = inp.current;
+    const fromBox = e.target === box;
+    const enter = e.key === 'Enter';
+    if (!box || (!enter && e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
+    const links = Array.from(scroller.current?.querySelectorAll<HTMLButtonElement>('.sp-hits > button.sp-jump, .sp-hit > button.sp-crumb') ?? []);
+    const i = links.indexOf(e.target as HTMLButtonElement);
+    if (!links.length || (!fromBox && i < 0)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (enter) { links[fromBox ? 0 : i].click(); return; }
+    const next = e.key === 'ArrowDown' ? i + 1 : fromBox ? links.length - 1 : i - 1;
+    const dest = links[next] ?? box;
+    dest.focus({ preventScroll: true });
+    dest.scrollIntoView({ block: 'nearest' });
+  };
 
   const navItem = (s: SectionMeta) => (
     <button key={s.id} className={clsx('sp-si', s.id === sec.id && !searching && 'on')} data-section={s.id} aria-current={s.id === sec.id && !searching ? 'page' : undefined} onClick={() => pick({ section: s.id })}>
@@ -297,11 +345,7 @@ function SettingsDialog({ open }: { open: SettingsAsk }) {
         aria-label={tr('设置')}
         data-section={sec.id}
         data-tab={activeTab(sec, target.tab)?.id}
-        onKeyDown={(e) => {
-          if (e.key !== 'Escape') return;
-          e.stopPropagation();
-          esc.current();
-        }}
+        onKeyDown={onDialogKey}
       >
         <nav className="sp-nav">
           {/* phones: the list's own bar — × closes the settings */}
@@ -434,7 +478,7 @@ function Page({ sec, tab, reveal, moreOpen, setMoreOpen, setTab }: { sec: Sectio
   }
   const body = (b: BodyId) => (
     <div key={b} className="sp-body" data-body={b}>
-      <ErrorBoundary area={parts === 1 && !t ? tr('设置 · {l}', { l: sec.l }) : tr('设置 · {l} · {l2}', { l: sec.l, l2: BODY_INFO[b].l })} resetKeys={[sec.id, t?.id]}>{BODIES[b]()}</ErrorBoundary>
+      <ErrorBoundary area={parts === 1 && !t ? tr('设置 · {l}', { l: sec.l }) : tr('设置 · {l} · {l2}', { l: sec.l, l2: BODY_INFO[b].l })} resetKeys={[sec.id, t?.id]}>{BODIES[b](reveal)}</ErrorBoundary>
     </div>
   );
   return (
@@ -500,10 +544,10 @@ function SearchResults({ q, hits, pick }: { q: string; hits: SettingsHit[]; pick
             default:
               return (
                 <button
-                  key={`p:${h.section.id}:${h.tab?.id ?? ''}:${h.body ?? ''}`}
+                  key={`p:${h.section.id}:${h.tab?.id ?? ''}:${h.body ?? ''}:${h.reveal ?? ''}`}
                   className="sp-jump"
-                  data-target={`${h.section.id}${h.tab ? `/${h.tab.id}` : ''}${h.body ? `#${h.body}` : ''}`}
-                  onClick={() => pick({ section: h.section.id, tab: h.tab?.id, body: h.body, more: h.more })}
+                  data-target={h.reveal ?? `${h.section.id}${h.tab ? `/${h.tab.id}` : ''}${h.body ? `#${h.body}` : ''}`}
+                  onClick={() => pick({ section: h.section.id, tab: h.tab?.id, body: h.body, reveal: h.reveal, more: h.more })}
                 >
                   <Icon name={h.section.ic} size={15} />
                   <span className="t">{h.title}</span>

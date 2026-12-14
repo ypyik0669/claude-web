@@ -1,4 +1,4 @@
-import type { ClientRequest, ServerEvent, WireDown, WireUp } from '@shared';
+import type { ClientRequest, DisplayFrame, ServerEvent, WireDown, WireUp } from '@shared';
 import { tunnelHost } from './tunnel';
 
 type Listener = (e: ServerEvent) => void;
@@ -16,7 +16,7 @@ const OPEN = 1;
 function openWebSocket(): WebSocketLike {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const token = authToken();
-  return new WebSocket(`${proto}://${location.host}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`);
+  return new WebSocket(`${proto}://${location.host}/ws?stream=display-v1&frames=1${token ? `&token=${encodeURIComponent(token)}` : ''}`);
 }
 
 export class WsClient {
@@ -75,12 +75,19 @@ export class WsClient {
     ws.onclose = onClose;
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return; // a socket that is no longer current: its replies and events are stale
-      const d: WireDown = JSON.parse(ev.data);
+      const d: WireDown | DisplayFrame = JSON.parse(ev.data);
       if (d.type === 'reply') {
         const p = this.pending.get(d.reply.id);
         if (!p) return;
         this.pending.delete(d.reply.id);
         d.reply.ok ? p.res(d.reply.data) : p.rej(new Error(d.reply.error));
+      } else if (d.type === 'display') {
+        for (const event of d.events) {
+          if (this.ws !== ws) return;
+          // A bad listener must not discard another session's frame.
+          try { for (const l of this.listeners) l(event); }
+          catch (error) { queueMicrotask(() => { throw error; }); }
+        }
       } else {
         for (const l of this.listeners) l(d.event);
       }

@@ -3,9 +3,9 @@
 // no token) and the real MCP entry (server/dist/computer/mcp.js, driven with raw JSON-RPC over stdio). The one thing
 // this is about: which applications may be controlled is the user's answer to a card of this app — whatever the
 // conversation's own permission mode lets through. Checks:
-//   · engine.info says whether this machine can do it (Windows, for now); the per-start secret is in a file under the
+//   · engine.info says whether this machine can do it (Windows and supported Macs); the per-start secret is in a file under the
 //     data folder and in no reply;
-//   · a Claude conversation opened with the capability is handed the server (Windows; nowhere else), one opened
+//   · a Claude conversation opened with the capability gets desktop on supported Macs and Windows, computer on Windows. One opened
 //     without it is not;
 //   · POST /api/computer/ask: no secret / a wrong one 401, a body without applications 400, a conversation that is not
 //     open is refused without a card; for an open one the card goes to every window as a permission request of that
@@ -34,6 +34,8 @@ const dataDir = path.join(home, '.claude-web');
 fs.mkdirSync(home, { recursive: true });
 fs.mkdirSync(proj, { recursive: true });
 const WIN = process.platform === 'win32';
+const DESKTOP = (WIN || process.platform === 'darwin') && ['x64', 'arm64'].includes(process.arch);
+const CAPABLE = WIN || DESKTOP;
 
 const results = [];
 const check = (name, ok, detail = '') => { results.push([name, !!ok]); console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`); };
@@ -137,7 +139,7 @@ async function main() {
 
   // ---- what this machine can do, and where the secret lives ----
   const engine = await a.req({ kind: 'engine.info' });
-  check(`engine.info: 操控电脑 ${WIN ? 'can' : 'cannot'} run on this machine (${process.platform})`, engine.computerUse === WIN, JSON.stringify({ computerUse: engine.computerUse, runtime: engine.runtime }));
+  check(`engine.info: 操控电脑 ${CAPABLE ? 'can' : 'cannot'} run on this machine (${process.platform})`, engine.computerUse === CAPABLE, JSON.stringify({ computerUse: engine.computerUse, runtime: engine.runtime }));
   const tokenFile = path.join(dataDir, 'runtime', 'computer-mcp', `${server.pid}.token`);
   const secret = await until(() => { try { return fs.readFileSync(tokenFile, 'utf8').trim(); } catch { return null; } }, 5000);
   check('the per-start secret is in a file under the data folder (the MCP processes are pointed at it)', /^[0-9a-f]{64}$/.test(secret ?? ''), tokenFile);
@@ -155,16 +157,18 @@ async function main() {
   const plain = await openClaude();
   if (!plain.servers) { check('a Claude conversation starts in the throwaway HOME (the engine is there, nothing is sent to it)', false, plain.error ?? 'no session.info with its MCP servers in 120 s'); return; }
   const names = (s) => s.map((m) => m.name).sort().join(',');
-  check('a conversation opened without the capability is not handed the computer server', !plain.servers.some((m) => m.name === 'computer') && plain.servers.some((m) => m.name === 'web'), names(plain.servers));
+  check('a conversation opened without the capability has neither desktop server', !plain.servers.some((m) => m.name === 'computer' || m.name === 'desktop') && plain.servers.some((m) => m.name === 'web'), names(plain.servers));
   const withIt = await openClaude({ computerUse: true });
   const computer = withIt.servers?.find((m) => m.name === 'computer');
+  check('only supported platforms get the desktop accessibility server when enabled',
+    withIt.servers?.some((m) => m.name === 'desktop') === DESKTOP, withIt.servers ? names(withIt.servers) : withIt.error);
   if (WIN) {
     check('one opened with it is handed `computer` next to the web and the shared memory', !!computer && withIt.servers.some((m) => m.name === 'web') && withIt.servers.some((m) => m.name === 'claude-web-memory'), withIt.servers ? names(withIt.servers) : withIt.error);
     // the engine reports its servers as soon as it is up: a server still connecting is "pending" there
     const settled = computer?.status === 'connected';
     check('… the engine started it (connected: its 29 tools; or still connecting)', !!computer && (settled ? computer.tools?.length === 29 : computer.status === 'pending'), JSON.stringify({ status: computer?.status, tools: computer?.tools?.length, error: computer?.error }));
   } else {
-    check('off Windows the capability starts nothing: no computer server even when asked for', !!withIt.servers && !computer, withIt.servers ? names(withIt.servers) : withIt.error);
+    check('the classic computer server is absent off Windows', !!withIt.servers && !computer, withIt.servers ? names(withIt.servers) : withIt.error);
   }
   const sid = withIt.sessionId;
 
@@ -252,7 +256,7 @@ async function main() {
       skip('with a grant the screen can be looked at / input is refused for what is not granted', `no picture (a locked or sleeping display?): ${textOf(shot).slice(0, 200)}`);
     }
   } else {
-    skip('the MCP server itself', `操控电脑 is Windows-only for now (this is ${process.platform})`);
+    skip('the MCP server itself', `the classic computer server is Windows-only (this is ${process.platform})`);
   }
 
   // ---- the conversation closing answers what is still asked ----

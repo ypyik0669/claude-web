@@ -71,8 +71,10 @@ export function OverPage(p: {
   // the page takes the keyboard when it opens; closing gives it back to the composer (review 7 M1)
   const wasOpen = useRef(p.open);
   useEffect(() => {
-    if (p.open) root.current?.focus({ preventScroll: true });
-    else if (wasOpen.current) focusComposer();
+    if (p.open) {
+      // A deep link may already have placed the cursor in a new form inside this page.
+      if (!root.current?.contains(document.activeElement)) root.current?.focus({ preventScroll: true });
+    } else if (wasOpen.current) focusComposer();
     wasOpen.current = p.open;
   }, [p.open]);
   // Esc also when the focus fell to <body> (a click on empty space, a closed menu) or sits in the section's sidebar

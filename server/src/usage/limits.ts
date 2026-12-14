@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { claudeDir } from '../sessions/service.js';
 import { proxy } from '../net/proxy.js';
+import { isolatedSecrets } from '../secrets/test-home.js';
 
 export interface LimitWindow {
   label: string; // "5h", "7d", "7d Fable"
@@ -91,7 +92,7 @@ export async function readCredentials(): Promise<string> {
   try {
     return await fs.readFile(path.join(claudeDir, '.credentials.json'), 'utf8');
   } catch (e) {
-    if (process.platform !== 'darwin') throw e;
+    if (process.platform !== 'darwin' || isolatedSecrets()) throw e;
     return new Promise((res, rej) =>
       execFile('security', ['find-generic-password', '-s', 'Claude Code-credentials', '-w'], { windowsHide: true, timeout: 10_000 }, (err, out) => (err ? rej(e) : res(String(out).trim()))),
     );

@@ -63,6 +63,22 @@ html.desktop .as-sheet { -webkit-app-region: no-drag; }
 .as-layer > .as-sheet.tall > .as-body { display: flex; flex-direction: column; overflow: hidden; }
 .as-layer > .as-sheet.tall > .as-body > .menu { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
 
+/* The phone has effort, Fast, a subagent row and two lines of settings beneath the list.
+   Even with the keyboard up keep the first results in view. Let a swipe past the last
+   result reach every option without shrinking a touch target or hiding the field. */
+.as-layer > .as-sheet.tall > .as-body > .menu.mm {
+  overflow-y: auto; overscroll-behavior-y: contain; scroll-padding-top: 50px;
+}
+.as-sheet .menu.mm .mm-list {
+  flex: 1 1 auto; min-height: min(188px, max(112px, calc((100dvh - var(--kb, 0px)) * 0.92 - 188px)));
+  overscroll-behavior-y: auto;
+}
+.as-sheet .menu.mm .mm-search {
+  position: sticky; top: 0; z-index: 2; background: var(--surface-2);
+  box-shadow: 0 0 0 6px var(--surface-elev);
+}
+.as-sheet .menu.mm .mm-foot { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.as-sheet .menu.mm .mm-foot button { white-space: normal; line-height: 1.35; padding-block: 5px; overflow-wrap: anywhere; }
 /* ---- rows: 48px, 16px text, 20px icons ---- */
 .as-sheet :is(.menu > button, .menu .sub-menu > button, .menu .menu-grid button, .menu [role='group'] > button, .menu.cm button[data-mi], .menu.dirmenu .dirmenu-list button) {
   min-height: 48px; padding: 6px 12px; gap: 12px; border-radius: var(--r-lg); font-size: var(--fs-lg); line-height: 22px;

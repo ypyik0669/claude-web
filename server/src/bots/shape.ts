@@ -226,6 +226,10 @@ export function botFields(input: unknown, prev?: Bot): BotFields {
     maxRoutines: num('maxRoutines', prev?.maxRoutines),
     paused: flag('paused', prev?.paused),
     title: pick(v, 'title', prev?.title, (x) => optStr(x, 'title')?.trim() || undefined),
+    persona: pick(v, 'persona', prev?.persona, (x) => {
+      const text = optStr(x, 'persona')?.trim();
+      return text && text.length > 1600 ? bad('persona') : text || undefined;
+    }),
     notify: flag('notify', prev?.notify),
     pinned: flag('pinned', prev?.pinned),
     hidden: flag('hidden', prev?.hidden),

@@ -2,6 +2,7 @@
 // (desktop/src/main.ts mirrors the `desktop` column) and the cheat sheet all read this table.
 import { desktop, isDesktop } from '@/desktop';
 import { tr } from '@/i18n';
+import { TERMS } from '@/ui/terms';
 
 export interface Shortcut { id: string; label: string; desktop: string; browser: string; group: string }
 
@@ -56,7 +57,7 @@ export const SHORTCUTS: Shortcut[] = [
   { id: 'close', label: tr('结束当前对话的进程'), desktop: 'Ctrl+Shift+Q', browser: tr('命令面板'), group: tr('对话') },
   { id: 'side', label: tr('旁聊：问一个不进对话的小问题'), desktop: 'Ctrl+;', browser: 'Ctrl+;', group: tr('对话') },
   { id: 'menu.model', label: tr('模型菜单'), desktop: 'Alt+M', browser: 'Alt+M', group: tr('输入') },
-  { id: 'menu.effort', label: tr('思考强度菜单'), desktop: 'Ctrl+Shift+E', browser: 'Ctrl+Shift+E', group: tr('输入') },
+  { id: 'menu.effort', label: tr('{control} 菜单', { control: TERMS.effort }), desktop: 'Ctrl+Shift+E', browser: 'Ctrl+Shift+E', group: tr('输入') },
   { id: 'perm.cycle', label: tr('下一个权限模式（输入框为空时）'), desktop: 'Shift+Tab', browser: 'Shift+Tab', group: tr('输入') },
   { id: 'view.cycle', label: tr('查看模式：普通 / 显示思考 / 详细'), desktop: 'Ctrl+O', browser: 'Ctrl+O', group: tr('对话') },
   { id: 'tab', label: tr('对话 / 步骤视图'), desktop: 'Alt+J', browser: 'Alt+J', group: tr('对话') },

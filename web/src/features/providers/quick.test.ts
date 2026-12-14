@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PRESETS, anthropicBase, cleanBase, explainProbe, quickPlan, relayName, uniqueName } from './quick';
+import { PRESETS, anthropicBase, cleanBase, explainProbe, quickPlan, relayName, relayPaste, uniqueName } from './quick';
 
 const relay = PRESETS.find((p) => p.id === 'relay')!;
 const deepseek = PRESETS.find((p) => p.id === 'deepseek')!;
@@ -7,6 +7,21 @@ const gemini = PRESETS.find((p) => p.id === 'gemini')!;
 const CLAUDE_RELAY = ['claude-haiku-4-5-20251001', 'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929', 'deepseek-chat', 'text-embedding-3-small'];
 
 describe('quick connect: the address people paste', () => {
+  it('keeps pasted keys out of the URL field, including ambiguous or multi-key input', () => {
+    const key = 'sk-fixture-only';
+    expect(relayPaste('https\\://relay.example/v1\\\r\n ' + key)).toEqual({ base: 'https://relay.example/v1', key });
+    expect(relayPaste('https://relay.example/v1')).toBeUndefined();
+    for (const text of [key, 'https://relay.example/v1' + key, 'https://relay.example/v1?key=' + key,
+      'https://relay.example\n' + key + '\n' + key, 'https://user:pass@relay.example\n' + key]) {
+      expect(relayPaste(text)).toBe('separate');
+    }
+  });
+  it('accepts escaped URLs copied from chat and allows a Responses-only selection', () => {
+    expect(cleanBase('https\\://relay.example/v1\\')).toBe('https://relay.example/v1');
+    expect(quickPlan(relay, 'responses', 'https://relay.example/v1/responses', ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.3-astra'])).toEqual({
+      type: 'openai', baseUrl: 'https://relay.example/v1', defaultModel: 'gpt-6.3-astra', responsesOnly: true,
+    });
+  });
   it('bare host, no scheme, full endpoint URL → a base', () => {
     expect(cleanBase(' relay.example.com/ ')).toBe('https://relay.example.com');
     expect(cleanBase('https://relay.example.com/v1/chat/completions')).toBe('https://relay.example.com/v1');
@@ -48,6 +63,8 @@ describe('quick connect: the plan from the model list', () => {
 describe('quick connect: a failed check in plain words', () => {
   it('wrong key / no balance / wrong address / unreachable', () => {
     expect(explainProbe({ ok: false, status: 401, error: 'invalid key' }, 'list')).toMatch(/API Key 不对/);
+    expect(explainProbe({ ok: false, status: 200, responses: { ok: false, model: 'gpt-6', error: 'HTTP 429' } }, 'chat')).toMatch(/限流/);
+    expect(explainProbe({ ok: false, status: 200, responses: { ok: false, model: 'gpt-6', error: 'HTTP 404 model not found' } }, 'chat')).toContain('gpt-6');
     expect(explainProbe({ ok: false, error: '无效的令牌' }, 'list')).toMatch(/API Key 不对/);
     expect(explainProbe({ ok: false, chat: { ok: false, model: 'm', error: 'HTTP 402 insufficient balance' } }, 'chat')).toMatch(/余额不足/);
     expect(explainProbe({ ok: false, status: 404, error: 'Not Found' }, 'list')).toMatch(/地址不对/);

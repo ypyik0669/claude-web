@@ -62,7 +62,7 @@ export interface AgentDef {
   kind: AgentKind;
   name: string;
   icon: string;
-  protocol: 'claude' | 'acp' | 'codex';
+  protocol: AgentInfo['protocol'];
   command: string; // default executable
   args: string[]; // default args to enter the protocol mode
   versionArgs: string[];
@@ -78,6 +78,8 @@ export interface AgentDef {
 export const AGENT_DEFS: AgentDef[] = [
   { kind: 'claude', name: 'Claude Code', icon: 'claude', protocol: 'claude', command: 'claude', args: [], versionArgs: ['--version'], install: 'npm i -g @anthropic-ai/claude-code', login: 'claude auth login', models: catalogIds('claude'), docs: 'https://docs.anthropic.com/claude-code', builtin: true },
   { kind: 'codex', name: 'Codex', icon: 'codex', protocol: 'codex', command: 'codex', args: ['app-server'], versionArgs: ['--version'], install: 'npm i -g @openai/codex', login: 'codex login', models: catalogIds('codex'), docs: 'https://github.com/openai/codex' },
+  // Standalone CLI. The desktop app's imported 'antigravity' history is read-only, with different ids.
+  { kind: 'agy', name: 'Antigravity CLI', icon: 'gemini', protocol: 'acp', command: 'agy', args: ['acp', '--disable-telemetry'], versionArgs: ['--version'], install: '', login: 'agy acp --login', models: [], docs: 'https://antigravity.google/docs/cli/acp/' },
   { kind: 'gemini', name: 'Gemini CLI', icon: 'gemini', protocol: 'acp', command: 'gemini', args: ['--acp'], versionArgs: ['--version'], install: 'npm i -g @google/gemini-cli', login: 'gemini', models: catalogIds('gemini'), docs: 'https://github.com/google-gemini/gemini-cli' },
   { kind: 'qwen', name: 'Qwen Code', icon: 'qwen', protocol: 'acp', command: 'qwen', args: ['--acp'], versionArgs: ['--version'], install: 'npm i -g @qwen-code/qwen-code', login: 'qwen', models: catalogIds('qwen'), docs: 'https://github.com/QwenLM/qwen-code' },
   { kind: 'kimi', name: 'Kimi CLI', icon: 'kimi', protocol: 'acp', command: 'kimi', args: ['acp'], versionArgs: ['--version'], install: 'uv tool install kimi-cli', login: 'kimi login', models: catalogIds('kimi'), docs: 'https://github.com/MoonshotAI/kimi-cli' },
@@ -168,10 +170,16 @@ export class AgentRegistry {
   }
 
   config(kind: AgentKind): AgentConfig {
+    if (kind === 'agy') {
+      // Keep the built-in Google route on the official client and its own login, also on a settings import.
+      const saved = (this.meta.settings().agents as Record<string, AgentConfig> | undefined)?.agy;
+      return { enabled: saved?.enabled };
+    }
     return ((this.meta.settings().agents as Record<string, AgentConfig> | undefined)?.[kind]) ?? {};
   }
 
   async setConfig(kind: AgentKind, patch: AgentConfig | null) {
+    if (kind === 'agy' && patch) patch = { enabled: patch.enabled };
     const all = { ...((this.meta.settings().agents as Record<string, AgentConfig> | undefined) ?? {}) };
     if (patch === null) delete all[kind]; else all[kind] = { ...all[kind], ...patch };
     await this.meta.setSetting('agents', all);

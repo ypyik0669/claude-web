@@ -62,6 +62,71 @@ function toChat(upstream: string, includeUsage = true) {
 }
 
 describe('Responses stream → chat.completion.chunk', () => {
+  const call = (id: string, args = '') => ({ type: 'function_call', id, call_id: 'call_' + id, name: 'Read', arguments: args });
+  const added = (id: string, output_index: number) => ({ type: 'response.output_item.added', output_index, item: call(id) });
+  const delta = (item_id: string, delta: string) => ({ type: 'response.function_call_arguments.delta', item_id, delta });
+  const completed = { type: 'response.completed', response: { status: 'completed' } };
+  it('keeps parallel calls separate even if argument deltas and closing events interleave', () => {
+    const { ir } = toChat(sse([
+      added('a', 0), added('b', 1), delta('a', '{"file":'), delta('b', '{"file":"B"}'),
+      { type: 'response.output_item.done', output_index: 1, item: call('b', '{"file":"B"}') },
+      { type: 'response.function_call_arguments.delta', output_index: 0, delta: '"A"}' },
+      completed,
+    ]));
+    expect(ir.filter(x => x.t === 'tool' || x.t === 'args')).toEqual([
+      { t: 'tool', id: 'call_a', name: 'Read' }, { t: 'args', json: '{"file":"A"}' },
+      { t: 'tool', id: 'call_b', name: 'Read' }, { t: 'args', json: '{"file":"B"}' },
+    ]);
+  });
+  it('preserves wire arguments with large identifiers and fills in a partial text item once', () => {
+    const args = '{"ticket": 9007199254740993}';
+    const item = { id: 'm', type: 'message', content: [{ type: 'output_text', text: '读取工单' }] };
+    const { ir } = toChat(sse([
+      { type: 'response.output_text.delta', output_index: 0, delta: '读取' },
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { output: [item, call('a', args)] } },
+    ]));
+    expect(ir.filter(e => e.t === 'text').map(e => e.text).join('')).toBe('读取工单');
+    expect(ir.filter(e => e.t === 'args')).toEqual([{ t: 'args', json: args }]);
+  });
+  it('shows a terminal-only message and tool once, including the original Unicode arguments', () => {
+    const response = { status: 'completed', output: [
+      { id: 'x', type: 'message', content: [{ type: 'output_text', text: 'Hello' }] }, call('a', '{"key":"你好"}'),
+    ] };
+    for (const lead of [[], [{ type: 'response.output_text.delta', item_id: 'x', delta: 'Hello' }, added('a', 1)]]) {
+      const { ir } = toChat(sse([...lead, { type: 'response.completed', response }]));
+      expect(ir.filter(x => x.t === 'text')).toEqual([{ t: 'text', text: 'Hello' }]);
+      expect(ir.filter(x => x.t === 'args')).toEqual([{ t: 'args', json: '{"key":"你好"}' }]);
+      expect(ir.at(-1)).toEqual({ t: 'end', stop: 'tool_use' });
+    }
+  });
+  it('streams visible text but withholds every tool until a successful terminal event', () => {
+    const parser = new R.ResponsesStreamParser();
+    const push = (data: object) => parser.feed({ data: JSON.stringify(data) });
+    expect(push({ type: 'response.output_text.delta', item_id: 'x', delta: 'working' })).toContainEqual({ t: 'text', text: 'working' });
+    expect(push(added('a', 1))).toEqual([]);
+    expect(push(delta('a', '{}'))).toEqual([]);
+    expect(push({ type: 'response.output_item.done', item: call('a', '{}') })).toEqual([]);
+    expect(push({ type: 'response.failed', response: { error: { message: 'failed' } } })).toEqual([{ t: 'error', message: 'failed' }]);
+  });
+  it('never hands off a failed, truncated, incomplete, duplicate or ambiguously addressed batch', () => {
+    for (const tail of [
+      [], [{ type: 'response.cancelled' }], [{ type: 'response.incomplete', response: { status: 'incomplete' } }],
+      [{ type: 'response.completed', response: { status: 'failed' } }],
+      [added('b', 1), delta('b', '{"x"'), completed],
+      [added('a', 0), delta('a', '{}'), completed],
+      [{ ...added('b', 1), item: { ...call('b'), status: 'in_progress' } }, delta('b', '{}'), completed],
+      [{ type: 'response.output_item.done', item: { ...call('a', '{}'), status: 'incomplete' } }, completed],
+      [{ type: 'response.completed', response: { output: [call('a', '{}'), call('a', '{}')] } }],
+      [{ type: 'response.completed', response: { output: [] } }],
+      [{ type: 'response.output_item.done', item: { ...call('a', '{}'), name: 'Write' } }, completed],
+      [added('b', 1), { ...delta('a', '{}'), output_index: 1 }, completed],
+    ]) {
+      const { ir } = toChat(sse([added('a', 0), delta('a', '{}'), ...tail]));
+      expect(ir.filter(x => x.t === 'tool' || x.t === 'args')).toEqual([]);
+      expect(ir.at(-1)?.t).toBe('error');
+    }
+  });
   const up = sse([
     { type: 'response.created', response: { id: 'resp_1', model: 'gpt-5.6', status: 'in_progress' } },
     { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'rs_1' } },
@@ -112,6 +177,25 @@ describe('Responses stream → chat.completion.chunk', () => {
 });
 
 describe('Responses JSON → chat.completion', () => {
+  it('preserves nested 64-bit IDs as numbers in a full reply, a replayed stream and the next request', () => {
+    const args = '{"tickets":[9007199254740993,-9223372036854775808,18446744073709551615],"n":2,"label":"9007199254740993"}';
+    const item = { type: 'function_call', call_id: 'c', name: 'FindTickets', arguments: args };
+    const ir = R.parseResponse({ status: 'completed', output: [item] });
+    const reply = C.renderResponse(ir, 'gpt-6.3-astra').choices[0].message;
+    expect(reply.tool_calls[0].function.arguments).toBe(args);
+    expect(R.irEvents(ir).find(e => e.t === 'args')).toEqual({ t: 'args', json: args });
+    const next = R.renderRequest(C.parseRequest({ model: 'gpt-6.3-astra', messages: [reply] }));
+    expect(next.input).toContainEqual(item);
+    // A bare number remains an invalid argument list, even if it needs extra precision.
+    expect(() => R.parseResponse({ output: [{ ...item, arguments: '90071992547409931234' }] })).toThrow();
+  });
+  it('does not turn broken arguments or incomplete tool items into an executable call', () => {
+    const item = { type: 'function_call', call_id: 'c', name: 'Read', arguments: '{}' };
+    for (const output of [[{ ...item, arguments: '{' }], [{ ...item, arguments: '[1]' }], [{ ...item, status: 'incomplete' }], [item, item]]) {
+      expect(() => R.parseResponse({ status: 'completed', output })).toThrow();
+    }
+    expect(() => R.parseResponse({ status: 'incomplete', output: [item] })).toThrow();
+  });
   it('non-stream', () => {
     const ir = R.parseResponse({ id: 'resp_2', model: 'gpt-5.6', status: 'completed', output: [{ type: 'reasoning', id: 'r' }, { type: 'message', content: [{ type: 'output_text', text: 'hi' }] }, { type: 'function_call', call_id: 'c1', name: 'Ls', arguments: '{"a":1}' }], usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 4 }, output_tokens: 2 } });
     expect(ir).toMatchObject({ parts: [{ type: 'text', text: 'hi' }, { type: 'tool_call', id: 'c1', name: 'Ls', args: { a: 1 } }], stop: 'tool_use', usage: { input: 6, cacheRead: 4, output: 2 } });

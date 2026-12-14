@@ -10,7 +10,7 @@ import { tr } from '@/i18n';
  */
 export function projectsEmpty(o: { projects: number; otherFolders: number }): { text: string; openButton: boolean } | null {
   if (o.projects > 0) return null;
-  if (o.otherFolders > 0) return { text: tr('把常用的文件夹设为项目：点下面「文件夹」里的「设为项目」，它就钉在最上面。'), openButton: false };
+  if (o.otherFolders > 0) return { text: tr('把常用的文件夹设为项目，方便置顶。'), openButton: false };
   return { text: tr('还没有项目。打开一个文件夹，Claude 就在里面工作。'), openButton: true };
 }
 

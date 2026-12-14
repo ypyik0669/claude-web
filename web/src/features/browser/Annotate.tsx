@@ -17,6 +17,7 @@ import { tr } from '@/i18n';
 import { annotationCount, annotationName, annotationNote, keepMark, reconcileOrder, rectBetween, type Mark, type PickedEl } from './annotate-model';
 import { pickIn, stopPicking, unpickLast } from './guest';
 import { guestElOf, guestOf, hasWebview, type BrowserTab } from './state';
+import { holdTab } from './tab-sleep';
 
 export type AnnotateTool = 'pick' | 'pen' | 'rect' | 'text';
 
@@ -168,6 +169,8 @@ export function Annotate({ tab, front, start, startKey, onCount, onClose }: { ta
 
   // the page's boxes go when this does (sent, closed, the tab closed)
   useEffect(() => () => { void stopPicking(tab.id, true); }, [tab.id]);
+  // the numbered boxes live in the page: it is not put to sleep while they are there (tab-sleep.ts)
+  useEffect(() => holdTab(tab.id), [tab.id]);
 
   const at = (e: React.PointerEvent): [number, number] => {
     const r = canvas.current!.getBoundingClientRect();

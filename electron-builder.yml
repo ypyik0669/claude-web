@@ -75,6 +75,10 @@ extraResources:
   # before the server is up (desktop/src/opening-pack.ts), the server serves them to the app (server/src/openings)
   - from: desktop/openings
     to: openings
+  # 内置插件 — read-only plugin sources that ship with the app; the server scans them
+  # before the user's plugins directory (CLAUDE_WEB_PLUGINS, server/src/plugins/service.ts)
+  - from: plugins
+    to: plugins
 # Releases carry one installer per system (0.5.19 on; the portable exe is gone): dmg / exe / AppImage + deb, plus what
 # the installed apps fetch by themselves — latest*.yml, and the exe's .blockmap (a Windows update downloads ~3–4 % of
 # the installer with it, 8–13 MB instead of 318 MB, measured 0.5.16→0.5.18). release.yml uploads exactly those.

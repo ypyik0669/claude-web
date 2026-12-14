@@ -12,8 +12,9 @@ import { EMPTY, emptyText } from '@/ui/terms';
 import { clsx } from '@/util';
 import { tr } from '@/i18n';
 import { BotAvatar, type BotAvatarState } from './BotAvatar';
-import { lastLineOf, pendingByBot, rowState, usd } from './model';
+import { lastLineOf, pendingByBot, rowState, budgetCost, estimateHint } from './model';
 import { rosterView, rowTime } from './roster-model';
+import { RoomList } from './RoomList';
 import { deleteBot, openBotSettings, openThread, pauseBot, showNewBot, stopAll, updateBot, useBots } from './state';
 
 function faceState(b: BotStatus): BotAvatarState {
@@ -40,6 +41,7 @@ function RowMenu({ bot, onClose }: { bot: BotStatus; onClose: () => void }) {
 function Row({ bot, pending, on }: { bot: BotStatus; pending: number; on: boolean }) {
   const [menu, setMenu] = useState(false);
   const st = rowState(bot);
+  const last = lastLineOf(bot, pending);
   const open = () => void openThread(bot.id);
   return (
     <div
@@ -58,12 +60,12 @@ function Row({ bot, pending, on }: { bot: BotStatus; pending: number; on: boolea
         <div className="br-line">
           <span className="br-name">{bot.name}</span>
           {bot.manager && <span className="br-star" title={tr('总管')} aria-label={tr('总管')}>★</span>}
-          {bot.title && <span className="br-title">{bot.title}</span>}
+          {bot.title && bot.title !== last && <span className="br-title">{bot.title}</span>}
           <span className="grow" />
           <span className="br-time">{rowTime(bot.lastLine?.at)}</span>
         </div>
         <div className="br-line sub">
-          <span className="br-last">{lastLineOf(bot, pending)}</span>
+          <span className="br-last">{last || bot.charter.role}</span>
           <span className="grow" />
           {st === 'attention' && <span className="br-count" title={tr('需要你')}>{pending || bot.pendingInbox || ''}</span>}
           {st === 'fresh' && <span className="br-dot" title={tr('有新结果')} />}
@@ -85,8 +87,10 @@ function LoadLine() {
   const stop = async () => { if (await dlg.confirm(tr('停下所有 Bot？'))) void stopAll(); };
   return (
     <div className="bots-load" role="status">
-      <span className="bl-text">{tr('在跑 {running} · 排队 {queued} · 今天 {today}', { running: load.running, queued: load.queued, today: usd(load.todayUsd) })}</span>
-      <span className="grow" />
+      <span className="bl-text">
+        <span>{tr('在跑 {running} · 排队 {queued}', { running: load.running, queued: load.queued })}</span>
+        <span title={load.todayEstimated ? estimateHint() : undefined}>{tr('今天 {today}', { today: budgetCost(load.todayUsd, load.todayEstimated) })}</span>
+      </span>
       {going && <button className="btn sm ghost" onClick={() => void stop()}><Icon name="stop" size={12} />{tr('全部停')}</button>}
     </div>
   );
@@ -112,7 +116,7 @@ function RosterBody({ phone }: { phone?: boolean }) {
           className="field"
           type="search"
           value={q}
-          placeholder={tr('搜索 Bot')}
+          placeholder={tr('搜索 Bot 和群聊')}
           aria-label={tr('搜索 Bot')}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => { if (imeComposing(e.nativeEvent)) return; if (e.key === 'Escape' && q) { e.preventDefault(); e.stopPropagation(); setQ(''); } }}
@@ -129,6 +133,7 @@ function RosterBody({ phone }: { phone?: boolean }) {
         </div>
       )}
       <div className="br-list" role="list" aria-label={tr('Bot')}>
+        <RoomList query={q} />
         {v.attention.length > 0 && (
           <section className="br-group" data-group="attention">
             <div className="br-group-h">{tr('需要你 ({n})', { n: v.attention.length })}</div>

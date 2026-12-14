@@ -73,6 +73,9 @@ export class BotStore {
     this.bots = this.readAll();
   }
 
+  /** In-flight writes only. Another service can keep using the same store after this one exits. */
+  async flush(): Promise<void> { await Promise.all(this.locks.values()); }
+
   private async locked<T>(file: string, fn: () => Promise<T>): Promise<T> {
     const key = process.platform === 'win32' ? path.resolve(file).toLowerCase() : path.resolve(file);
     const prev = this.locks.get(key) ?? Promise.resolve();

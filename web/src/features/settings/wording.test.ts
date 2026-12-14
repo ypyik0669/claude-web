@@ -29,7 +29,7 @@ const BODY_SOURCE: Record<BodyId, { comp: string; file: string; props?: string }
   providers: { comp: 'ProviderProfiles', file: CONFIG },
   proxy: { comp: 'ProxySection', file: S('ProxySection.tsx') },
   gateway: { comp: 'GatewaySection', file: S('GatewaySection.tsx') },
-  agents: { comp: 'AgentsSection', file: S('AgentsSection.tsx') },
+  agents: { comp: 'AgentsSection', file: S('AgentsSection.tsx'), props: 'reveal={reveal}' },
   subagents: { comp: 'SimpleList', file: CONFIG, props: 'kind="config.agents"' },
   memory: { comp: 'MemorySettings', file: 'features/memory/MemorySettings.tsx' },
   remote: { comp: 'RemoteSection', file: S('RemoteSection.tsx') },
@@ -61,7 +61,7 @@ function bodiesTable(): Record<string, string> {
   expect(start, 'BODIES table in SettingsModal.tsx').toBeGreaterThan(0);
   const out: Record<string, string> = {};
   for (const line of MODAL.slice(start, end).split('\n')) {
-    const m = /^ {2}(\w+): \(\) => (<.*),$/.exec(line);
+    const m = /^ {2}(\w+): \((?:reveal)?\) => (<.*),$/.exec(line);
     if (m) out[m[1]] = m[2];
   }
   return out;
@@ -385,6 +385,8 @@ describe('the whole interface: 对话 not 会话, no implementation words by def
     for (const f of ALL) {
       if (NOT_DEFAULT.includes(f)) continue;
       for (const t of textsOf(f, read(f), { skipKeys: SKIP_KEYS })) {
+        // Explicit model-control name in both languages. All other uses still go through the check.
+        if (f === 'ui/terms.ts' && t === 'Effort') continue;
         if (PROTOCOL_KIND.test(t) || ALLOWED.some(([af, piece]) => af === f && t.includes(piece))) continue;
         for (const w of badWords(t)) bad.push(`${f} — ${w}: ${t.trim().slice(0, 80)}`);
       }

@@ -12,10 +12,18 @@ describe('codexReported (Codex model/list → the menus)', () => {
       { id: 'gpt-7', model: '', displayName: '' },
     ];
     expect(codexReported(data)).toEqual([
-      { value: 'gpt-6-luna', displayName: 'GPT-6-Luna', description: 'Fast and affordable model for easier tasks.', isDefault: true },
+      { value: 'gpt-6-luna', displayName: 'GPT-6-Luna', description: 'Fast and affordable model for easier tasks.', isDefault: true, supportedEffortLevels: ['low'] },
       { value: 'gpt-5.6-terra', displayName: 'GPT-5.6-Terra' },
       { value: 'gpt-7', displayName: expect.any(String) },
     ]);
+  });
+  it('retains the advertised Persistent choice per model and ignores unknown values', () => {
+    const [supported, unavailable] = codexReported([
+      { model: 'gpt-6.3-astra', supportedReasoningEfforts: ['ultra', { reasoningEffort: 'persistent' }, 'future', 'max', 'persistent'] },
+      { model: 'lite', supportedReasoningEfforts: [] },
+    ]);
+    expect(supported.supportedEffortLevels).toEqual(['max', 'ultra', 'persistent']);
+    expect(unavailable.supportedEffortLevels).toEqual([]);
   });
   it('anything else is no list', () => {
     expect(codexReported(undefined)).toEqual([]);

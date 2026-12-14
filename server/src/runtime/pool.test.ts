@@ -34,6 +34,9 @@ vi.mock('./session-runner.js', async () => {
     getPendingPermissions() { return []; }
     bg = false;
     hasBackgroundWork() { return this.bg; }
+    isInteractiveChat() { return !this.params.drivenBy && !this.params.gated; }
+    saved = true;
+    canReleaseEarly() { return this.saved; }
     async close() {
       this.closeCalls++;
       await new Promise((r) => setTimeout(r, 5));
@@ -176,6 +179,43 @@ describe('RunnerPool', () => {
     (p as any).reap();
     expect(rs.filter((r) => r.closeCalls).map((r) => r.sessionId)).toEqual(['cap-0', 'cap-1', 'cap-2']);
     expect(busy.closeCalls).toBe(0);
+  });
+
+  it('memory saver is opt-in, ignores active work and unflushed chats, and leaves the latest ordinary chat warm', () => {
+    let enabled: unknown = 'true';
+    const meta = { sessionMeta: () => ({}), settings: () => ({ 'sessions.memorySaver': enabled }), setSessionMeta: async () => {} };
+    const p = new RunnerPool({ forSession: () => undefined, meta } as any);
+    const open = (sessionId: string, age: number, extra = {}) => {
+      const r: any = p.open({ sessionId, cwd: '/x', ...extra });
+      r.state = 'idle'; r.lastActivity = Date.now() - age;
+      return r;
+    };
+    const running = open('active', 300_000); running.state = 'running';
+    const approval = open('ask', 300_000); approval.state = 'waiting';
+    const bg = open('background', 300_000); bg.bg = true;
+    const notSaved = open('flush', 240_000); notSaved.saved = false;
+    const automated = open('automation', 240_000, { drivenBy: 'schedule' });
+    const older = open('older', 160_000);
+    const recent = open('recent', 100_000);
+    const last = open('last', 60_000);
+    const bot = open('bot', 10_000, { gated: true });
+    const others = [running, approval, bg, notSaved, automated, recent, last, bot];
+    (p as any).reap(); // a string setting from an older / malformed config does not enable this
+    expect(older.closeCalls).toBe(0);
+    enabled = true;
+    (p as any).reap();
+    expect(older.closeCalls).toBe(1);
+    expect(others.every((r) => !r.closeCalls)).toBe(true);
+    last.lastActivity -= 100_000;
+    recent.lastActivity -= 100_000;
+    (p as any).reap();
+    expect(recent.closeCalls).toBe(1);
+    expect(last.closeCalls).toBe(0);
+    enabled = false;
+    notSaved.saved = true;
+    (p as any).reap();
+    expect(notSaved.closeCalls).toBe(0);
+    expect(older.closeCalls).toBe(1);
   });
 
   it('an idle process with background work (a workflow, a background agent) is not reaped', () => {

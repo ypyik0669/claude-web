@@ -7,6 +7,7 @@ import { dlg } from '@/ui/dialog';
 import { Select } from '@/ui/Select';
 import { clsx } from '@/util';
 import { tr } from '@/i18n';
+import { TERMS } from '@/ui/terms';
 
 interface AgentRow {
   id: string;
@@ -91,7 +92,7 @@ export function AgentsPage() {
   const savePreset = async () => {
     const name = await dlg.prompt(tr('方案名称'), tr('我的方案'));
     if (!name) return;
-    const models = Object.fromEntries(rows.filter((a) => a.installed).map((a) => [a.kind, a.model]));
+    const models = Object.fromEntries(rows.filter((a) => a.installed && a.kind !== 'agy').map((a) => [a.kind, a.model]));
     const next = [...presets.filter((p) => p.name !== name), { id: `${Date.now().toString(36)}`, name, models }];
     await savePresets(next);
     toast(tr('已保存方案「{name}」', { name }), true);
@@ -100,6 +101,7 @@ export function AgentsPage() {
     setBusy(true);
     try {
       for (const [kind, value] of Object.entries(p.models)) {
+        if (kind === 'agy') continue;
         await ws.request({ kind: 'agents.set', agent: kind as any, patch: { model: value } });
       }
       await loadAgents(false);
@@ -178,7 +180,9 @@ export function AgentsPage() {
                 </span>
                 {a.probeError && <span style={{ color: 'var(--warn)' }}>{a.probeError}</span>}
               </div>
-              {a.installed ? (
+              {a.kind === 'agy' ? (
+                <button className="btn sm" onClick={() => useStore.getState().openSettings({ section: 'agents', reveal: 'agent.agy' })}>{tr('设置')}</button>
+              ) : a.installed ? (
                 <>
                   <span className={clsx('hub-chip', 'green')}>{a.model}</span>
                   {a.effort && <span className="hub-chip">{a.effort}</span>}
@@ -251,7 +255,7 @@ export function AgentsPage() {
   );
 }
 
-const fieldName = (f: string) => (f === 'model' ? tr('模型') : tr('推理强度'));
+const fieldName = (f: string) => (f === 'model' ? tr('模型') : TERMS.effort);
 const shown = (v: string) => v || tr('未设置');
 
 /**
@@ -281,7 +285,7 @@ function AgentConfigFiles() {
     if (model === null || !model.trim()) return;
     let effort: string | null | undefined;
     if (a.effortField) {
-      const e = await dlg.prompt(tr('{name} 的推理强度', { name: a.name }), a.effort, { message: tr('留空 = 不设置') });
+      const e = await dlg.prompt(tr('{name} 的 {control}', { control: TERMS.effort, name: a.name }), a.effort, { message: tr('留空 = 不设置') });
       if (e === null) return;
       effort = e.trim() || null;
     }
@@ -293,7 +297,7 @@ function AgentConfigFiles() {
     } catch (e: any) { toast(e.message); } finally { setBusy(''); }
   };
   const restore = async (a: AgentSelectionState) => {
-    if (!(await dlg.confirm(tr('还原 {name} 的配置？', { name: a.name }), { message: tr('把模型和推理强度改回 claude-web 第一次写入之前的值。'), okLabel: tr('还原') }))) return;
+    if (!(await dlg.confirm(tr('还原 {name} 的配置？', { name: a.name }), { message: tr('将模型和 {control} 恢复到 Claude Web 首次写入前的值。', { control: TERMS.effort }), okLabel: tr('还原') }))) return;
     await act(a, 'agentConfig.selection.restore', tr('已还原 {name}', { name: a.name }));
   };
 

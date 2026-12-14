@@ -9,8 +9,23 @@ let loading: Promise<RtcModule | { error: string }> | null = null;
 /** The W3C-style RTCPeerConnection from node-datachannel, or why it could not be loaded. Never throws; cached. */
 export function loadRtc(): Promise<RtcModule | { error: string }> {
   loading ??= import('node-datachannel/polyfill').then(
-    (m): RtcModule | { error: string } =>
-      typeof m.RTCPeerConnection === 'function' ? { RTCPeerConnection: m.RTCPeerConnection } : { error: 'node-datachannel/polyfill has no RTCPeerConnection' },
+    (m): RtcModule | { error: string } => {
+      if (typeof m.RTCPeerConnection !== 'function') return { error: 'node-datachannel/polyfill has no RTCPeerConnection' };
+      // node-datachannel queues RTCDataChannel.close() with setImmediate but closes the peer synchronously.
+      // Keep the channel-before-peer order from closeRtc, even when both calls are made in one stack.
+      // Only this Node adapter needs it. Browsers keep their normal synchronous close.
+      class OrderedConnection extends m.RTCPeerConnection {
+        #closing = false;
+        override close() {
+          if (this.#closing) return;
+          this.#closing = true;
+          setImmediate(() => {
+            try { super.close(); } catch { /* already closed */ }
+          });
+        }
+      }
+      return { RTCPeerConnection: OrderedConnection };
+    },
     (e: unknown) => ({ error: e instanceof Error ? e.message : String(e) }),
   );
   return loading;

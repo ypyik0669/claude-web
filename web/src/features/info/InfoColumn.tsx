@@ -15,12 +15,13 @@ import { usePrs } from '@/features/vcs/PrBar';
 import { openReview } from '@/features/workbench/right-panel';
 import { useRepoContext } from '@/features/workbench/repo-context';
 import { openExtensions } from '@/features/extensions/state';
+import { contextPercent } from '@/features/composer/stats';
 import { useContextUsage } from '@/features/composer/ContextMeter';
 import { envFolders } from '@/features/composer/extra-dirs';
 import { removeOwnDir } from '@/features/composer/extra-dirs-actions';
 import { projectRoots } from '@/features/paths';
 import './info.css';
-import { connectorSummary, contextBreakdown, contextTitle, ctxCanRefresh, ctxLive, fmtTokens, moveCard, normInfoLayout, nudgeCard, toggleCard, type CtxBreakdown, type InfoCard, type InfoLayout } from './info-model';
+import { cardFolded, connectorSummary, contextBreakdown, contextTitle, ctxCanRefresh, ctxLive, fmtTokens, moveCard, normInfoLayout, nudgeCard, toggleCard, type CtxBreakdown, type InfoCard, type InfoLayout } from './info-model';
 
 const SETTING = 'ui.infoCards';
 
@@ -32,6 +33,8 @@ function useLayout(): [InfoLayout, (l: InfoLayout) => void] {
 
 export function InfoColumn({ sessionId }: { sessionId: string }) {
   const [layout, setLayout] = useLayout();
+  const summaries = useCardSummaries(sessionId);
+  const folded = (card: InfoCard) => cardFolded(layout, card, !!summaries[card]);
   const [drag, setDrag] = useState<InfoCard | null>(null);
   const titles: Record<InfoCard, string> = { env: tr('环境'), context: tr('上下文'), connectors: tr('连接器'), changes: tr('改动'), background: tr('后台任务'), pins: tr('钉住的回复') };
   // 钉住 is there once a reply is pinned
@@ -41,7 +44,7 @@ export function InfoColumn({ sessionId }: { sessionId: string }) {
       {layout.order.filter((card) => card !== 'pins' || pins > 0).map((card) => (
         <section
           key={card}
-          className={clsx('info-card', layout.collapsed.includes(card) && 'folded', drag === card && 'dragging')}
+          className={clsx('info-card', folded(card) && 'folded', drag === card && 'dragging')}
           data-card={card}
           onDragOver={(e) => { if (drag && drag !== card) e.preventDefault(); }}
           onDrop={(e) => { e.preventDefault(); if (drag) setLayout(moveCard(layout, drag, card)); setDrag(null); }}
@@ -49,18 +52,18 @@ export function InfoColumn({ sessionId }: { sessionId: string }) {
           <div className="ic-head">
             <button
               className="ic-title"
-              aria-expanded={!layout.collapsed.includes(card)}
-              onClick={() => setLayout(toggleCard(layout, card))}
+              aria-expanded={!folded(card)}
+              onClick={() => setLayout(toggleCard(layout, card, folded(card)))}
               onKeyDown={(e) => { if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) { e.preventDefault(); setLayout(nudgeCard(layout, card, e.key === 'ArrowUp' ? -1 : 1)); } }}
               title={tr('点击折叠 / 展开；Alt+↑↓ 调整顺序')}
             >
-              {titles[card]}<Icon name={layout.collapsed.includes(card) ? 'chevronRight' : 'chevronDown'} size={12} />
+              {titles[card]}<Icon name={folded(card) ? 'chevronRight' : 'chevronDown'} size={12} />
             </button>
-            <span className="ic-sum">{layout.collapsed.includes(card) && <CardSummary card={card} sessionId={sessionId} />}</span>
+            <span className="ic-sum">{folded(card) && summaries[card]}</span>
             <span className="ic-grip" draggable onDragStart={(e) => { setDrag(card); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', card); }} onDragEnd={() => setDrag(null)} title={tr('拖动调整顺序')} aria-hidden><Icon name="grip" size={12} /></span>
           </div>
           {card === 'context' && <ContextWindowLine sessionId={sessionId} />}
-          {!layout.collapsed.includes(card) && <div className="ic-body"><CardBody card={card} sessionId={sessionId} /></div>}
+          {!folded(card) && <div className="ic-body"><CardBody card={card} sessionId={sessionId} /></div>}
         </section>
       ))}
     </aside>
@@ -81,20 +84,26 @@ function ContextWindowLine({ sessionId }: { sessionId: string }) {
   return title ? <div className="ic-window" title={title}>{title}</div> : null;
 }
 
-function CardSummary({ card, sessionId }: { card: InfoCard; sessionId: string }) {
+// One subscription per column. A folded connector / change / task card does not need to estimate context.
+function useCardSummaries(sessionId: string): Record<InfoCard, React.ReactNode> {
   const o = useSettledSession(sessionId);
+  const stat = o ? cachedDiffStat(o.conv, settledVersion(o)) : null;
+  const conns = connectorSummary(o?.info?.mcpServers as { name: string; status?: string }[] | undefined);
+  const tasks = useBackground((s) => s.sessions[sessionId]?.tasks);
+  const running = tasks?.filter((t) => t.status === 'running').length ?? 0;
+  return {
+    env: null,
+    context: <ContextSummary sessionId={sessionId} />,
+    connectors: conns.broken ? <span className="warn">{tr('{n} 个要重连', { n: conns.broken })}</span> : conns.rows.length ? <span>{conns.rows.length}</span> : null,
+    changes: stat?.files ? <><span className="add">+{stat.added}</span> <span className="del">−{stat.removed}</span></> : null,
+    background: running ? <span>{running}</span> : null,
+    pins: <PinCount sessionId={sessionId} />,
+  };
+}
+
+function ContextSummary({ sessionId }: { sessionId: string }) {
   const cu = useContextUsage(sessionId);
-  // only the 改动 card shows it; shared and worked out once per settled version (cachedDiffStat)
-  const stat = o && card === 'changes' ? cachedDiffStat(o.conv, settledVersion(o)) : null;
-  const conns = connectorSummary(o?.info?.mcpServers as any);
-  const bg = useBackground((s) => s.sessions[sessionId]);
-  const running = bg?.tasks.filter((t) => t.status === 'running').length ?? 0;
-  if (card === 'context') return cu ? <><span>{cu.percentage}%</span><span className="ic-meter"><i style={{ width: `${Math.min(100, cu.percentage)}%` }} /></span></> : null;
-  if (card === 'connectors') return conns.broken ? <span className="warn">{tr('{n} 个要重连', { n: conns.broken })}</span> : conns.rows.length ? <span>{conns.rows.length}</span> : null;
-  if (card === 'changes') return stat && stat.files ? <><span className="add">+{stat.added}</span> <span className="del">−{stat.removed}</span></> : null;
-  if (card === 'background') return running ? <span>{running}</span> : null;
-  if (card === 'pins') return <PinCount sessionId={sessionId} />;
-  return null;
+  return cu ? <><span>{contextPercent(cu.percentage, cu.totalTokens)}%</span><span className="ic-meter"><i style={{ width: `${Math.min(100, cu.percentage)}%` }} /></span></> : null;
 }
 
 function CardBody({ card, sessionId }: { card: InfoCard; sessionId: string }) {

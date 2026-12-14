@@ -31,7 +31,9 @@ function collectRanges(root: HTMLElement, query: string): Range[] {
 }
 
 /** Ctrl+F search inside the transcript using the CSS Custom Highlight API (no DOM mutation). */
-export function FindBar({ open, onClose, root }: { open: boolean; onClose: () => void; root: () => HTMLElement | null }) {
+export function FindBar({ open, onClose, root, onHasQuery }: {
+  open: boolean; onClose: () => void; root: () => HTMLElement | null; onHasQuery: (active: boolean) => void;
+}) {
   const [q, setQ] = useState('');
   const [idx, setIdx] = useState(0);
   const [count, setCount] = useState(0);
@@ -47,10 +49,11 @@ export function FindBar({ open, onClose, root }: { open: boolean; onClose: () =>
     ranges.current = collectRanges(el, q);
     setCount(ranges.current.length);
     setIdx((i) => Math.min(i, Math.max(0, ranges.current.length - 1)));
-    paint(0);
   }, [q, open]);
 
-  useEffect(() => { paint(idx); scrollTo(idx); }, [idx]);
+  // The first match is usually index zero before AND after typing. Scroll after
+  // the search has mounted the matching tool rows, even if the index didn't move.
+  useEffect(() => { if (open) { paint(idx); scrollTo(idx); } }, [idx, q, open]);
 
   function paint(cur: number) {
     if (!hasHighlight) return;
@@ -79,7 +82,7 @@ export function FindBar({ open, onClose, root }: { open: boolean; onClose: () =>
   if (!open) return null;
   return (
     <div className="find-bar" onKeyDown={(e) => { if (e.key === 'Escape') onClose(); if (e.key === 'Enter') step(e.shiftKey ? -1 : 1); }}>
-      <input ref={input} value={q} onChange={(e) => { setQ(e.target.value); setIdx(0); }} placeholder={tr('在对话中查找…')} />
+      <input ref={input} value={q} onChange={(e) => { setQ(e.target.value); setIdx(0); onHasQuery(!!e.target.value); }} placeholder={tr('在对话中查找…')} />
       <span className="cnt">{count ? `${idx + 1} / ${count}` : q ? tr('无结果') : ''}</span>
       <button className="icon-btn" title={tr('上一个 (Shift+Enter)')} onClick={() => step(-1)} aria-label={tr('上一个')}><Icon name="chevronRight" size={14} /></button>
       <button className="icon-btn" title={tr('下一个 (Enter)')} onClick={() => step(1)} aria-label={tr('下一个')}><Icon name="chevronDown" size={14} /></button>

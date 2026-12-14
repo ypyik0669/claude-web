@@ -64,7 +64,7 @@ export async function codeHash(dir: string): Promise<string> {
   return h.digest('hex');
 }
 
-interface Executable { folder: string; dir: string; manifest?: PluginManifest; error?: string; runner?: PluginRunner; code?: string; watcher?: FSWatcher }
+interface Executable { folder: string; dir: string; builtin?: boolean; manifest?: PluginManifest; error?: string; runner?: PluginRunner; code?: string; watcher?: FSWatcher }
 
 export class PluginService {
   private declarative: LoadedDeclarative[] = [];
@@ -75,7 +75,7 @@ export class PluginService {
   /** remote market: config, cache, verified install (writes the files; installPlugin reloads) */
   readonly market: PluginMarketService;
 
-  constructor(private deps: { meta: MetaStore; secrets?: SecretService; dir?: string; appVersion?: string; fetch?: typeof fetch; /** tests */ isolation?: 'permission' | 'process' }) {
+  constructor(private deps: { meta: MetaStore; secrets?: SecretService; dir?: string; appVersion?: string; fetch?: typeof fetch; /** tests */ isolation?: 'permission' | 'process'; /** read-only plugin sources that ship with the app (scanned before `dir`, same rule as openings) */ builtinDir?: string | null; /** the user's skills directory: an enabled plugin's skills/ folders are materialized here */ skillsDir?: string }) {
     this.market = new PluginMarketService({
       meta: deps.meta,
       dir: () => this.dir,
@@ -110,41 +110,53 @@ export class PluginService {
     this.warnings = [];
     this.declarative = await loadDeclarativeDir(this.dir);
     this.executables = [];
-    let names: string[] = [];
-    try { names = await fs.readdir(this.dir); } catch { /* none yet */ }
-    for (const n of names.sort()) {
-      if (n.startsWith('.')) continue;
-      const dir = path.join(this.dir, n);
-      try {
-        if (!(await fs.stat(dir)).isDirectory()) continue;
-      } catch { continue; }
-      try {
-        const manifest = await readManifest(dir);
-        const e: Executable = { folder: n, dir, manifest };
-        e.code = await codeHash(dir);
-        e.runner = new PluginRunner(dir, manifest, {
-          dataDir: this.dataDirOf(manifest.id),
-          secret: (name) => this.secret(e, name),
-          preflight: () => this.preflight(e),
-          unrestrictedAllowed: () => this.unrestrictedOk(e),
-          ...(this.deps.isolation ? { isolation: this.deps.isolation } : {}),
-        });
-        // the hash is checked before each start; a change while the process runs (a file it would load lazily) stops
-        // it, so the next call starts again through that check
+    // the built-in root first, then the user's: a user's folder with a built-in one's name is not listed twice and
+    // the built-in one wins (the rule openings/service.ts uses). A folder that fails to load does not claim the
+    // name, so the user's copy still shows.
+    const roots: { dir: string; builtin: boolean }[] = [
+      ...(this.deps.builtinDir ? [{ dir: this.deps.builtinDir, builtin: true }] : []),
+      { dir: this.dir, builtin: false },
+    ];
+    const seen = new Set<string>();
+    for (const r of roots) {
+      let names: string[] = [];
+      try { names = await fs.readdir(r.dir); } catch { /* none yet */ }
+      for (const n of names.sort()) {
+        if (n.startsWith('.')) continue;
+        if (seen.has(n)) continue;
+        const dir = path.join(r.dir, n);
         try {
-          // only a real change counts: macOS FSEvents also reports writes from just before the watch started
-          e.watcher = watch(dir, { recursive: true }, () => {
-            void codeHash(dir).then((h) => h, () => undefined).then((h) => {
-              if (h === e.code) return;
-              e.code = h;
-              e.runner?.stop();
-            });
+          if (!(await fs.stat(dir)).isDirectory()) continue;
+        } catch { continue; }
+        try {
+          const manifest = await readManifest(dir);
+          const e: Executable = { folder: n, dir, manifest, ...(r.builtin ? { builtin: true } : {}) };
+          e.code = await codeHash(dir);
+          e.runner = new PluginRunner(dir, manifest, {
+            dataDir: this.dataDirOf(manifest.id),
+            secret: (name) => this.secret(e, name),
+            preflight: () => this.preflight(e),
+            unrestrictedAllowed: () => this.unrestrictedOk(e),
+            ...(this.deps.isolation ? { isolation: this.deps.isolation } : {}),
           });
-          e.watcher.on('error', () => { e.watcher?.close(); });
-        } catch { /* no watching on this file system: the check before each start still holds */ }
-        this.executables.push(e);
-      } catch (e) {
-        this.executables.push({ folder: n, dir, error: (e as Error).message });
+          // the hash is checked before each start; a change while the process runs (a file it would load lazily) stops
+          // it, so the next call starts again through that check
+          try {
+            // only a real change counts: macOS FSEvents also reports writes from just before the watch started
+            e.watcher = watch(dir, { recursive: true }, () => {
+              void codeHash(dir).then((h) => h, () => undefined).then((h) => {
+                if (h === e.code) return;
+                e.code = h;
+                e.runner?.stop();
+              });
+            });
+            e.watcher.on('error', () => { e.watcher?.close(); });
+          } catch { /* no watching on this file system: the check before each start still holds */ }
+          this.executables.push(e);
+          seen.add(n);
+        } catch (e) {
+          this.executables.push({ folder: n, dir, builtin: r.builtin, error: (e as Error).message });
+        }
       }
     }
     const ids = new Set<string>();
@@ -231,7 +243,7 @@ export class PluginService {
     for (const e of this.executables) {
       const m = e.manifest;
       if (!m) {
-        plugins.push({ id: e.folder, kind: 'executable', name: e.folder, file: e.folder, enabled: false, approved: false, hooks: [], permissions: {}, sources: 0, models: 0, error: e.error });
+        plugins.push({ id: e.folder, kind: 'executable', name: e.folder, file: e.folder, enabled: false, approved: false, hooks: [], permissions: {}, sources: 0, models: 0, error: e.error, ...(e.builtin ? { builtin: true } : {}) });
         continue;
       }
       const provided = this.provided.get(m.id) ?? [];
@@ -239,6 +251,7 @@ export class PluginService {
       plugins.push({
         id: m.id, kind: 'executable', name: m.name, version: m.version, description: m.description, file: e.folder,
         enabled: st[m.id]?.enabled === true, approved, hooks: m.hooks, permissions: m.permissions,
+        ...(e.builtin ? { builtin: true } : {}),
         ...(!approved && st[m.id]?.permsHash === manifestHash(m) ? { codeChanged: true } : {}),
         ...(this.unrestrictedOk(e) ? { unrestricted: true } : {}),
         sources: provided.length, models: provided.reduce((n, s) => n + s.models.length, 0),
@@ -246,6 +259,32 @@ export class PluginService {
       });
     }
     return { plugins, dir: this.dir, warnings: this.warnings };
+  }
+
+  /**
+   * Copy the plugin's skills/<name>/ (each one a folder with a SKILL.md) into the user's skills directory, so the
+   * skills page and the sessions see them. A skill that already exists there is never overwritten — the user's own
+   * copy wins. A failure is a warning, never a broken enable.
+   */
+  private async materializeSkills(e: Executable): Promise<void> {
+    const skillsDir = this.deps.skillsDir;
+    if (!skillsDir || !e.manifest) return;
+    const src = path.join(e.dir, 'skills');
+    let names: string[] = [];
+    try { names = await fs.readdir(src); } catch { return; }
+    for (const n of names.sort()) {
+      try {
+        const from = path.join(src, n);
+        if (!(await fs.stat(from)).isDirectory()) continue;
+        if (!(await fs.stat(path.join(from, 'SKILL.md'))).isFile()) continue;
+        const to = path.join(skillsDir, n);
+        if (await fs.stat(to).catch(() => null)) continue; // the user's own skill of that name wins
+        await fs.mkdir(skillsDir, { recursive: true });
+        await fs.cp(from, to, { recursive: true });
+      } catch (err) {
+        this.warnings.push(tr('插件「{name}」的 skill 没装好：{error}', { name: n, error: (err as Error).message }));
+      }
+    }
   }
 
   private find(id: string): { decl?: LoadedDeclarative; exe?: Executable } {
@@ -278,7 +317,10 @@ export class PluginService {
         if (!this.unrestrictedOk(exe) && !allowUnrestricted) throw new Error(tr('这个插件将能读写你能访问的所有文件'));
         unrestrictedHash = hash;
       }
+      const wasEnabled = this.enabled(m.id);
       await this.setState(m.id, { enabled: true, approvedHash: hash, permsHash: manifestHash(m), unrestrictedHash });
+      // the skills only come with the turn-on: a re-approval (the code changed) keeps whatever is installed
+      if (!wasEnabled) await this.materializeSkills(exe);
     }
     await this.refreshProvided();
     this.publish();
@@ -295,9 +337,10 @@ export class PluginService {
     return this.list();
   }
 
-  /** Delete the file / folder (only ever inside the plugins directory). */
+  /** Delete the file / folder (only ever inside the plugins directory). A built-in plugin ships with the app. */
   async remove(id: string): Promise<PluginListResult> {
     const { decl, exe } = this.find(id);
+    if (exe?.builtin) throw new Error(tr('内置插件「{name}」跟着应用走，删不掉', { name: exe.manifest?.name ?? exe.folder }));
     const name = decl?.file ?? exe?.folder;
     if (!name) throw new Error(tr('没有这个插件'));
     const target = path.resolve(this.dir, name);

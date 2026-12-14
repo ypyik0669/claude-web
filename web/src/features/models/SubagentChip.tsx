@@ -56,7 +56,7 @@ export function SubagentChip(p: {
   const follow = p.follow ? tr('跟随中转的设置（{name}）', { name: p.follow }) : undefined;
   const title = tr("子代理用的模型：{label}{v}\n主任务用主模型，子代理（Task / 工作流）用这里选的，可以选个便宜的省额度", { label: p.value ? label : follow ?? tr('跟主模型一样'), v: def === p.value && p.value ? tr('（新对话默认）') : '' });
   return (
-    <span ref={anchor} className={clsx('mm-anchor sub-anchor', !p.value && 'same')}>
+    <span ref={anchor} className={clsx('mm-anchor sub-anchor', !p.value && 'same', !p.value && !follow && 'follows-main')}>
       <button type="button" className={clsx('chip', open && 'active', p.value && 'on')} title={title} disabled={p.disabled} aria-label={tr('子代理：{label}', { label })} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <Icon name="agent" size={13} />
         {/* nothing picked: just 「子代理」 (the row is full already); a pick: its name, 「子代理 · 」 when there is room */}

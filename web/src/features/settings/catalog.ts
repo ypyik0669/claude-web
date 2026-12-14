@@ -19,8 +19,8 @@ export const SETTINGS_GROUPS: { id: SettingsGroupId; l: string }[] = [
 
 /** One setting row (a meta.json key). */
 export type EntryId =
-  | 'ui.defaultMode' | 'autoContinueOnReset' | 'ui.showThinking' | 'ui.viewMode' | 'ui.infoPanel' | 'ui.sidebarFolded' | 'ui.backdropMotion' | 'ui.backdropInChat' | 'ui.welcomeLayout' | 'ui.autoArchivePr' | 'vcs.gitlabHosts' | 'vcs.resolveOnReply' | 'sessions.mcp' | 'ui.nodegraphHint' | 'claude.desktopSkills' | 'worktree.dir' | 'worktree.prefix' | 'ui.promptSuggestions' | 'ui.diffMode' | 'ui.inlineDiffs' | 'ui.workbench' | 'ui.autoSave'
-  | 'ui.notifications' | 'ui.closeToTray' | 'ui.confirmExit' | 'ui.softwareRender' | 'orchestra.maxParallel'
+  | 'ui.defaultMode' | 'autoContinueOnReset' | 'ui.showThinking' | 'ui.viewMode' | 'ui.infoPanel' | 'ui.sidebarFolded' | 'ui.homeActivity' | 'ui.companions' | 'ui.backdropMotion' | 'ui.backdropInChat' | 'ui.welcomeLayout' | 'ui.autoArchivePr' | 'vcs.gitlabHosts' | 'vcs.resolveOnReply' | 'sessions.mcp' | 'ui.nodegraphHint' | 'claude.desktopSkills' | 'worktree.dir' | 'worktree.prefix' | 'ui.promptSuggestions' | 'ui.diffMode' | 'ui.inlineDiffs' | 'ui.workbench' | 'ui.autoSave'
+  | 'ui.notifications' | 'ui.closeToTray' | 'ui.confirmExit' | 'sessions.memorySaver' | 'ui.softwareRender' | 'orchestra.maxParallel'
   | 'ai.thinkingLanguage'
   | 'ui.language' | 'ui.theme' | 'ui.zoom' | 'ui.fontSize' | 'ui.density' | 'ui.cjkFont' | 'ui.reduceMotion' | 'ui.haptics'
   | 'ui.opening.pack' | 'ui.opening.when' | 'ui.opening.length' | 'ui.opening.sound' | 'ui.opening.keep'
@@ -120,11 +120,12 @@ const CONVERSATION: EntryMeta[] = [
   { id: 'ui.inlineDiffs', block: trAs('显示', 'Display'), label: INLINE_DIFFS_LABEL, hint: tr('每一步改了什么直接在对话里展开。关着时（默认）点那一步，或回合末尾的「改动了 N 个文件」查看。'), keywords: tr('diff inline expand edit 展开 改动 大 diff 内联 默认展开') },
   { id: 'ui.infoPanel', block: trAs('显示', 'Display'), label: tr('对话右边的信息栏'), hint: tr('环境、上下文用量、连接器、改动和后台任务一栏摆在对话右边；对话头上的 ⓘ 按钮也能开关。窗口太窄时自动让开。'), keywords: tr('info panel column context connectors changes background 信息栏 上下文 连接器 改动 后台') },
   { id: 'ui.welcomeLayout', block: trAs('显示', 'Display'), label: tr('新对话页的输入框'), hint: tr('框下一行：和官方 App 一样，代码 / 聊天、电脑、文件夹、分支和权限在输入框下面，模型在右边。框里：这些都放在输入框里面。'), keywords: tr('welcome composer layout chips under new conversation 输入框 新对话 首页 布局') },
+  { id: 'sessions.memorySaver', block: tr('对话之间'), label: tr('节省内存'), hint: tr('保留最近一个空闲的 Claude 对话进程。其他普通对话空闲两分钟且回复已保存时释放进程。再次发送时需要重新加载，可能变慢并增加输入费用。'), keywords: tr('RAM memory saver 性能 内存 进程 闲置 释放 缓存') },
   { id: 'sessions.mcp', block: tr('对话之间'), label: tr('对话之间可以互相看和留言'), hint: tr('Claude 能列出这台电脑上的其它对话、读它们在做什么、给它们发消息、建议另开一个对话做的事；归档别的对话之前会先问你。改了之后新开的对话生效。'), keywords: tr('sessions cross session message 跨对话 其它对话 留言 任务 task chip') },
   { id: 'ui.autoArchivePr', block: tr('PR 与 MR'), label: tr('PR 合并或关闭后自动归档对话'), hint: tr('对话分支的 PR 合并或关闭、对话也没在跑时，把对话归档（从侧栏收起，随时能找回）。'), keywords: tr('pr pull request archive merge 归档 合并 自动') },
   { id: 'vcs.gitlabHosts', block: tr('PR 与 MR'), label: tr('自建 GitLab 的地址'), hint: tr('一行一个（比如 git.example.com）。这些地址上的仓库，对话上方显示 MR 和流水线。gitlab.com 不用填。下面可以给每个地址存一个访问令牌；装了 glab 并登录过的不用存。'), keywords: tr('gitlab mr merge request pipeline token glab 自建 令牌 流水线') },
   { id: 'vcs.resolveOnReply', block: tr('PR 与 MR'), label: tr('回复评论后顺手标为已解决'), hint: tr('自动处理评论推送后，在评论下回复「已在某次提交修改」的同时把这条讨论标为已解决。'), keywords: tr('pr review comment resolve thread 评论 解决 回复') },
-  { id: 'orchestra.maxParallel', more: true, label: tr('编排并发上限'), hint: tr('一次编排里同时执行的任务 / 比选数（等你审批的不占名额）。'), keywords: tr('orchestra workflow parallel 编排 并发 多 agent') },
+  { id: 'orchestra.maxParallel', more: true, label: tr('编排并发上限'), hint: tr('自主任务、目标和工作流共用。每个比选候选和裁判各占一个名额，等待确认时释放。'), keywords: tr('orchestra workflow parallel 编排 并发 多 agent') },
 ];
 
 // 通知与窗口: the old 通用 page's other half — reminders, the window, the workbench
@@ -145,6 +146,8 @@ const MODEL_ENTRIES: EntryMeta[] = [
 const APPEARANCE: EntryMeta[] = [
   { id: 'ui.language', block: trAs('显示', 'Display'), label: tr('语言'), hint: tr('界面用中文还是英文。默认跟随这台电脑的语言；改了会重新加载界面。'), keywords: tr('language locale english chinese 语言 中文 英文 English') },
   { id: 'ui.theme', block: trAs('显示', 'Display'), label: tr('主题'), hint: tr('跟随系统会按操作系统的深浅色切换。'), keywords: tr('theme dark light 深色 浅色 暗色 亮色 system 跟随系统') },
+  { id: 'ui.homeActivity', block: trAs('显示', 'Display'), label: tr('首页用量概览'), hint: tr('在新对话页展开本机活动、模型分布和账号额度。收起后仍可以点用量图标查看。'), keywords: tr('usage activity dashboard 首页 用量 统计 热力图 额度') },
+  { id: 'ui.companions', block: trAs('显示', 'Display'), label: tr('输入框小伙伴'), hint: tr('自动模式下，桌面对话保留小队，手机对话只留 Web 娘。点摆件换队，连点 Web 娘两次叠罗汉。开启「减少动画」可停止自动动作。'), keywords: tr('pets mascot pixel companion Claude Web 娘 看板娘 桌宠 像素 小伙伴') },
   { id: 'ui.backdropMotion', block: trAs('显示', 'Display'), label: tr('背景动画'), hint: tr('新对话页的背景会动：字符画主题放它自己的背景，其它主题放飘动的字。关掉就是静止的纯色；系统开了「减少动态效果」时也是静止的。'), keywords: tr('background backdrop animation motion ascii welcome 背景 动画 动态 字符 新对话') },
   { id: 'ui.backdropInChat', block: trAs('显示', 'Display'), label: tr('对话里的淡背景'), hint: tr('用字符画主题时，对话后面也垫一层很淡、很慢的背景；关掉就是纯色。'), keywords: tr('background backdrop ascii theme conversation dim 背景 字符画 主题 对话 淡') },
   // not a meta.json key: the desktop shell keeps it (flags.json) — it has to be known before a window's first paint
@@ -192,14 +195,14 @@ export const SETTINGS_SECTIONS: SectionMeta[] = [
     tabs: [
       { id: 'sources', l: trAs('来源', 'Sources'), bodies: ['providers', 'proxy'], keywords: tr('供应商 provider 中转 api key 来源 网络代理') },
       { id: 'routing', l: tr('路由'), bodies: ['gateway'], keywords: tr('模型网关 gateway 网关 故障转移 路由 分组') },
-      { id: 'models', l: trAs('模型', 'Models'), bodies: ['models'], keywords: tr('模型与智能程度 model effort 智能程度 模型列表') },
+      { id: 'models', l: trAs('模型', 'Models'), bodies: ['models'], keywords: tr('模型与智能程度 model effort 智能程度 思考强度 推理强度 模型列表') },
     ],
   },
   { id: 'web', l: tr('联网与浏览器'), ic: 'web', group: 'code', desc: tr('让 Agent 能搜索、能打开网页：用什么搜索，在哪个浏览器里打开。'), keywords: tr('web 联网 上网 搜索 浏览器 search browser'), bodies: ['web'] },
   {
     id: 'agents', l: tr('Agents 与子代理'), ic: 'agent', group: 'code', desc: tr('其它编程 Agent（Codex、Gemini CLI…）的安装、登录与启动参数，以及 Claude 自己的子代理。'), keywords: tr('agent agents 子代理'),
     tabs: [
-      { id: 'cli', l: TERMS.agents, bodies: ['agents'], keywords: 'CLI Agents codex gemini qwen kimi' },
+      { id: 'cli', l: TERMS.agents, bodies: ['agents'], keywords: 'CLI Agents codex gemini pi Google AI Ultra qwen kimi' },
       { id: 'subagents', l: tr('Claude 子代理'), bodies: ['subagents'], keywords: tr('subagent Claude 子代理') },
     ],
   },
@@ -239,7 +242,8 @@ export const LEGACY_SECTIONS: Record<string, { section: string; tab?: string; mo
 /** Where something that left the settings lives now: a tab of 自定义, or 自动化 › Bot › 设置 (a row of it to show). */
 export type AwayTarget =
   | { to: 'extensions'; tab: ExtensionTab; json?: boolean }
-  | { to: 'bots'; reveal?: string };
+  | { to: 'bots'; reveal?: string }
+  | { to: 'new-room' };
 
 /**
  * The pages that left the settings (spec #ia: 「MCP 与插件、Skills → 自定义，设置里不再重复一份」; Bot 的几项 →
@@ -251,6 +255,7 @@ export const AWAY_SECTIONS: Record<string, { l: string; ic: IconName; keywords: 
   // the connector directory's 「用配置手动添加…」 opened the settings MCP page's JSON form by this id
   'mcp-json': { l: tr('手动添加（JSON）'), ic: 'mcp', keywords: tr('mcp json add-json 手动 添加 stdio 配置'), crumb: tr('自定义 › 连接器'), target: { to: 'extensions', tab: 'connectors', json: true } },
   skills: { l: 'Skills', ic: 'skill', keywords: tr('skill 技能 安装 github 新建 编辑 删除 备份 backup tar 恢复 restore'), crumb: tr('自定义 › Skills'), target: { to: 'extensions', tab: 'skills' } },
+  'new-room': { l: tr('新建群聊'), ic: 'workflow', keywords: tr('群聊 机器人 小组 多人 多智能体 协作 接力 圆桌 Bot team group chat multi-agent'), crumb: tr('Bot › 新建群聊'), target: { to: 'new-room' } },
   bots: { l: tr('值班 Bot'), ic: 'bot', keywords: tr('bot 值班 duty 预算 并发 放开'), crumb: tr('自动化 › Bot › 设置'), target: { to: 'bots' }, hidden: true },
 };
 /** The crumb of the rows that moved to 自动化 › Bot › 设置. */
@@ -329,6 +334,7 @@ export function awayTarget(o: SettingsAsk | null | undefined): AwayTarget | unde
  * entry is in there; old section ids go through LEGACY_SECTIONS; anything unknown opens 对话.
  */
 export function resolveSettingsTarget(o: SettingsAsk | null | undefined): SettingsTarget {
+  if (o?.reveal === 'agent.pi' || o?.reveal === 'agent.agy') return { section: 'agents', tab: 'cli', reveal: o.reveal };
   if (o?.reveal) {
     const hit = allEntries().find(({ entry }) => entry.id === o.reveal);
     if (hit) return { section: hit.section.id, ...(hit.entry.tab ? { tab: hit.entry.tab } : {}), reveal: hit.entry.id, ...(hit.entry.more ? { more: true } : {}) };
@@ -355,7 +361,7 @@ export type SettingsHit =
   | { kind: 'entry'; section: SectionMeta; entry: EntryMeta; crumb: string }
   /** a row that moved out of the settings (值班 Bot): live here too, its crumb opens where it lives */
   | { kind: 'away-entry'; entry: EntryMeta; crumb: string; target: AwayTarget }
-  | { kind: 'page'; section: SectionMeta; tab?: TabMeta; body?: BodyId; more?: boolean; title: string; crumb: string }
+  | { kind: 'page'; section: SectionMeta; tab?: TabMeta; body?: BodyId; reveal?: string; more?: boolean; title: string; crumb: string }
   /** a page that moved out of the settings: a jump to its new place */
   | { kind: 'away'; id: string; title: string; ic: IconName; crumb: string; target: AwayTarget };
 
@@ -371,8 +377,25 @@ function crumbOf(section: SectionMeta, tab?: TabMeta, more?: boolean): string {
 export function searchSettings(query: string): SettingsHit[] {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return [];
-  const match = (...parts: (string | undefined)[]) => { const text = parts.filter(Boolean).join(' ').toLowerCase(); return words.every((w) => text.includes(w)); };
+  const match = (...parts: (string | undefined)[]) => {
+    const text = parts.filter(Boolean).join(' ').toLowerCase();
+    // The client name "Pi" is also the suffix of "API" and the start of "pixel".
+    return words.every((w) => w === 'pi' ? /\bpi\b/.test(text) : text.includes(w));
+  };
   const hits: SettingsHit[] = [];
+  if (words.some((w) => ['agy', 'antigravity', 'gemini', 'google'].includes(w))
+    && match('Gemini Google Antigravity CLI agy', tr('订阅 登录 安装 授权 login subscription install sign in'))) {
+    const section = findSection('agents')!;
+    const tab = activeTab(section, 'cli');
+    hits.push({ kind: 'page', section, tab, reveal: 'agent.agy', title: tr('Antigravity CLI · Gemini'), crumb: crumbOf(section, tab) });
+  }
+  const pi = words.some((w) => ['pi', 'gemini', 'google', 'ultra', 'google-ai-ultra'].includes(w))
+    && match('Pi Gemini Google AI Ultra google-ai-ultra', tr('订阅 登录 安装 授权 方案 管理员 login subscription install sign in'));
+  if (pi) {
+    const section = findSection('agents')!;
+    const tab = activeTab(section, 'cli');
+    hits.push({ kind: 'page', section, tab, reveal: 'agent.pi', title: tr('Pi 终端 · Google AI Ultra'), crumb: crumbOf(section, tab) });
+  }
   for (const section of SETTINGS_SECTIONS) {
     const g = groupLabel(section.group);
     for (const entry of section.entries ?? []) {
@@ -390,6 +413,7 @@ export function searchSettings(query: string): SettingsHit[] {
       ? section.tabs.map((tab) => ({ tab, bodies: tab.bodies, more: tab.more ?? [], hit: match(tab.l, tab.keywords) }))
       : [{ bodies: section.bodies ?? [], more: section.more ?? [], hit: pageHit }];
     for (const c of containers) {
+      if (pi && section.id === 'agents' && c.tab?.id === 'cli' && !words.includes('gemini')) continue;
       if (c.tab && c.hit) hits.push({ kind: 'page', section, tab: c.tab, title: c.tab.l, crumb: crumbOf(section, c.tab) });
       for (const [body, more] of [...c.bodies.map((b) => [b, false] as const), ...c.more.map((b) => [b, true] as const)]) {
         if (!more && c.hit) continue; // already in view on the page / tab that matched

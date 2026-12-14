@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { FirstTokenClock } from '../usage/first-token.js';
 import { SessionRunner, type AccountPrefs } from './session-runner.js';
 import { familyWindows } from '../models/account-window.js';
 import type { AgentKind, OpenSessionParams, PermissionMode, Provider, SessionFeatures, ReportedModel, RunnerState } from '../protocol.js';
@@ -46,6 +47,7 @@ export function idleTtlFor(p: Pick<Provider, 'type' | 'cache1h' | 'cacheShim'> |
  * recently used one is closed anyway (it resumes on the next message, paying one uncached turn).
  */
 export const MAX_IDLE_CLAUDE = 12;
+const MEMORY_SAVER_IDLE_MS = 2 * 60_000;
 
 /** meta.json saves this close together pass the account's picks on once (RunnerPool.accountPrefsSaved) */
 export const ACCOUNT_PREFS_DEBOUNCE_MS = 400;
@@ -272,7 +274,7 @@ export class RunnerPool extends EventEmitter {
     // a bot's main conversation runs only through its gate: IM, another conversation's message, goals, schedules and
     // forks reach the pool without it (bots.thread.open passes it)
     // (the id in any case: on Windows <ID>.jsonl is the same transcript file as <id>.jsonl)
-    if (params.sessionId && !params.gated && [params.sessionId, params.sessionId.trim().toLowerCase()].some((id) => this.providers.meta?.sessionMeta(id).botRole === 'thread')) throw new Error(tr('这是 Bot 的对话，请从 Bot 页打开'));
+    if (params.sessionId && !params.gated && [params.sessionId, params.sessionId.trim().toLowerCase()].some((id) => ['thread', 'room'].includes(this.providers.meta?.sessionMeta(id).botRole ?? ''))) throw new Error(tr('这是 Bot 的对话，请从 Bot 页打开'));
     void proxy.refresh(); // IM / schedules / goals come straight here: a stale look is redone for the next start (net/proxy.ts)
     if (params.sessionId && !params.fork && !params.resumeAt) {
       const existing = this.runners.get(params.sessionId);
@@ -356,14 +358,15 @@ export class RunnerPool extends EventEmitter {
       this.ttl.set(r, idleTtlFor(sp));
     }
     else {
-      // 只聊天 is Claude's alone (`tools: []`): no other agent has a mode without its files and commands
-      if (chatOnly) throw new Error(tr('只聊天的对话不能换成其它 agent：它们没有不带工具的模式'));
+      // These agents have no tool-free mode.
+      if (chatOnly) throw new Error(tr('这个 Agent 不能关闭所有工具，请选择支持只聊天的 Agent。'));
+      if (kind === 'agy' && params.providerId && params.providerId !== 'claude') throw new Error(tr('Antigravity 只用官方客户端的登录，不能接入其他供应商。'));
       const l = this.agents.launch(kind);
       // on a provider the id is fixed before the process starts: the cache shim's route (and ledger rows) carry it.
       // The drivers resume only a session whose transcript already names a native thread, so this is still new.
       if (!params.sessionId && params.providerId && params.providerId !== 'claude') params = { ...params, sessionId: randomUUID() };
       // a model-gateway profile works for every agent: its endpoint goes into the agent's own env variables
-      const gw = this.providers.agentLaunch?.(params.providerId, l.def.protocol === 'codex' ? 'codex' : 'acp', kind, params.sessionId, params.model) ?? { env: {}, args: [] };
+      const gw = kind === 'agy' ? { env: {}, args: [] } : this.providers.agentLaunch?.(params.providerId, l.def.protocol === 'codex' ? 'codex' : 'acp', kind, params.sessionId, params.model) ?? { env: {}, args: [] };
       const env = { ...l.env, ...gw.env };
       // the shim / gateway are on this machine: a system HTTP(S)_PROXY must not get those requests (Codex honours it)
       const local = Object.values(gw.env).find((v) => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/i.test(v));
@@ -374,16 +377,25 @@ export class RunnerPool extends EventEmitter {
       const beforeResume = sid && this.syncMirror ? () => this.syncMirror!(sid) : undefined;
       // on its own login, what Codex lists for the account is kept for the menus (not a provider's: that list is the provider's)
       const agents = this.agents;
-      const onModels = params.providerId ? undefined : (m: ReportedModel[]) => agents.setReported(kind, m);
+      const onModels = params.providerId && params.providerId !== 'claude' ? undefined : (m: ReportedModel[]) => agents.setReported(kind, m);
       // Codex: the project's extra folders and the conversation's own are its writable roots (ACP agents have nothing like it)
       if (l.def.protocol === 'codex') own = this.ownDirsOf(params);
       const codexDirs = l.def.protocol === 'codex' ? this.workDirsFor(params.cwd, own) : [];
-      r = l.def.protocol === 'codex' ? new CodexDriver(kind, launch, params, this.transcripts, { beforeResume, onModels, extraDirs: codexDirs }) : new AcpDriver(kind, launch, params, this.transcripts, resumeHistory);
+      r = l.def.protocol === 'codex' ? new CodexDriver(kind, launch, params, this.transcripts, { beforeResume, onModels, extraDirs: codexDirs }) : new AcpDriver(kind, launch, params, this.transcripts, resumeHistory, onModels);
       // an idle Codex holds its thread: `codex exec resume` in a terminal fails "already has an active writer" until it goes
       if (l.def.protocol === 'codex') { this.ttl.set(r, CODEX_IDLE_TTL_MS); this.codexDirs.set(r, codexDirs.join('\n')); }
       // the composer's model chip reads the profile off the info (`档案 / 模型`); Claude's runner sets it itself
       const name = params.providerId && params.providerId !== 'claude' ? this.providers.meta?.provider(params.providerId)?.name : undefined;
       if (name) Object.assign(r.info, { providerId: params.providerId, providerName: name });
+    }
+    // A one-shot room turn belongs exclusively to the coordinator. Never register it as an open session,
+    // mirror its private prompt or broadcast raw peer traffic (including personal notes) to other windows.
+    // The scheduler closes the driver on result, timeout, cancellation, lease loss and shutdown.
+    if (params.gated && params.botRole === 'room') {
+      r.on('message', (m) => {
+        if (m?.type === 'result') this.emit('roomResult', r.sessionId, m, params.providerId);
+      });
+      return r;
     }
     // what the pool chose is remembered like a choice made in the window (resume / fork keep it)
     const meta = this.providers.meta;
@@ -427,10 +439,11 @@ export class RunnerPool extends EventEmitter {
     if (saidMode && meta && meta.sessionMeta(r.sessionId).permissionMode !== saidMode) {
       void meta.setSessionMeta(r.sessionId, { permissionMode: saidMode }).catch(() => { /* in memory; the next save persists it */ });
     }
-    r.on('message', (m) => this.emit('message', r.sessionId, m));
+    const clock = new FirstTokenClock();
+    r.on('message', (m) => this.emit('message', r.sessionId, clock.observe(m)));
     // the user message a send accepted, from whichever window, IM, schedule or goal sent it (AgentDriver 'sent'). Its
     // own event, not 'message': the canonical mirror records sends itself, the ledger / IM / goals read the agent's stream
-    r.on('sent', (m) => this.emit('sent', r.sessionId, m));
+    r.on('sent', (m) => { clock.sent(m); this.emit('sent', r.sessionId, m); });
     r.on('state', (s, err) => {
       // a replaced runner (reopened after an error) must not report its shutdown as the new one's state
       const holder = this.runners.get(r.sessionId);
@@ -568,7 +581,7 @@ export class RunnerPool extends EventEmitter {
 
   private reap() {
     const now = Date.now();
-    const idleClaude: [string, AgentDriver][] = [];
+    const idleClaude: [string, SessionRunner][] = [];
     for (const [id, r] of this.runners) {
       if (r.state !== 'idle') continue;
       // 后台: a workflow / background agent / command still going in it — reaping would kill it, and its result
@@ -579,7 +592,15 @@ export class RunnerPool extends EventEmitter {
     }
     // cap on idle Claude processes: the least recently used beyond MAX_IDLE_CLAUDE go
     idleClaude.sort((a, b) => a[1].lastActivity - b[1].lastActivity);
-    for (const [id] of idleClaude.slice(0, Math.max(0, idleClaude.length - MAX_IDLE_CLAUDE))) void this.close(id).catch(() => { /* already gone */ });
+    for (const [id] of idleClaude.splice(0, Math.max(0, idleClaude.length - MAX_IDLE_CLAUDE))) void this.close(id).catch(() => { /* already gone */ });
+    // Opt-in. Leave the most recently used ordinary conversation on its normal cache TTL.
+    // All checks through removal from the pool are synchronous, so a new send cannot interleave.
+    if (this.providers.meta?.settings()?.['sessions.memorySaver'] === true) {
+      const chats = idleClaude.filter(([, r]) => r.isInteractiveChat());
+      for (const [id, r] of chats.slice(0, -1)) {
+        if (now - r.lastActivity >= MEMORY_SAVER_IDLE_MS && r.canReleaseEarly()) void this.close(id).catch(() => { /* already gone */ });
+      }
+    }
   }
 
   async closeAll() {

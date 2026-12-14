@@ -11,7 +11,7 @@ describe('rowStatus: one status at the end of a row, by priority', () => {
 
   it('a permission request beats everything: 待确认', () => {
     const r = rowStatus({ ...base, state: 'error', pending: [{ toolName: 'Bash' }], diff: { added: 3, removed: 1 }, tag: 'Codex' });
-    expect(r).toMatchObject({ kind: 'confirm', label: '待确认' });
+    expect(r).toMatchObject({ kind: 'confirm', label: '待确认', title: 'Codex 等你确认一个操作' });
   });
 
   it('only questions pending → 提问; a plan to approve counts as 待确认', () => {

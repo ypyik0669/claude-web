@@ -1,38 +1,54 @@
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { PermissionRequestEvent } from '@shared';
-import type { AssistantItem, Attachment, Block, Item, ResultItem, ThinkingBlock, ToolUseBlock, UserItem } from '@/model/conversation';
-import { walkTools } from '@/model/conversation';
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { parsePeerId, type PermissionRequestEvent } from '@shared';
+import { desktop } from '@/desktop';
+import { isAutoCompaction } from '@/model/conversation';
+import type { AssistantItem, Attachment, Block, Item, ResultItem, TextBlock, ThinkingBlock, ToolUseBlock, UserItem } from '@/model/conversation';
+import './thinking.css';
+import './activity.css';
+import { useRunTime } from '@/ui/useRunTime';
+import { SwarmHint, SwarmRun } from '../swarm/SwarmRun';
+import { story } from '../swarm/trace';
+import { isDelegate } from '../swarm/run';
 import { WorkflowLive } from '@/features/background/WorkflowLive';
 import { useBgSession } from '@/features/background/state';
 import { hasLive } from '@/features/background/model';
 import { credentialHint, ERROR_HINT, ERROR_LABEL, noResponseHint } from '@/model/health';
 import { fmtSize } from '@/model/attachments';
 import type { FileChange } from '@/model/diffstat';
-import { displayPath, fmtDuration, groupSteps, groupTurns, stepStarts, subagentSig, taskPlan, turnDone, turnDuration, turnMemo, turnStamp, turnSummaryParts, type Turn, type TurnMemo } from '@/model/turn';
+import { displayPath, fmtDuration, groupTurns, rowVersion, stepStarts, subagentSig, taskPlan, turnDone, turnDuration, turnMemo, turnStamp, turnSummaryParts, type Turn, type TurnMemo } from '@/model/turn';
 import { TodoBody, planItems, planProgress } from './tools/AgentTool';
 import { useScopedSessionLive, useScopedSessionId, useStore } from '@/store';
-import { usePaneCtx } from '@/store/paneContext';
+import { subscribeBlock, watchConversation } from '@/store/text-frames';
+import { FramesSeenContext, usePaneCtx } from '@/store/paneContext';
 import { activeGroup } from '@/model/layout';
 import { clsx, fmtMs, fmtTok } from '@/util';
 import { fmtCost } from '@/model/cost';
+import { convStats } from '@/model/conv-stats';
+import { contextPercent, speedText } from '@/features/composer/stats';
 import { coldCache, usageParts } from '@/model/tokens';
 import { AssistantActions, UserActions, UserEditor } from './MessageActions';
 import { EDIT_MESSAGE_EVENT, useLongPressHint, useMessageLongPress } from './MessageSheet';
+import { createPortal } from 'react-dom';
 import { FindBar } from './FindBar';
+import { QuestionIndex } from './QuestionIndex';
 import { Markdown } from './Markdown';
 import type { CodeRunContext } from './CodeBlock';
 import { GroupHead, ToolCard, ToolHead, type ToggleBy } from './ToolCard';
 import { ProcessGlyph } from '@/themes/ProcessGlyph';
 import { runStatus } from './run-status';
+import { ThinkingReader } from './ThinkingReader';
 import { thinkingTitle } from './thinking-title';
 import { getToolDef, isStandalone } from './tools/registry';
 import { Icon } from '@/ui/icons';
+import { WAITING_FOR_YOU } from '@/ui/terms';
+import { activityPlan, activityRows, shellRead } from './activity';
+import { useActivePack } from '@/themes/apply';
 import { blockRemoteOpen } from '@/features/remote-guard';
 import { openChangedFile } from '@/features/workbench/right-panel';
 import { VerifyChip } from '@/features/browser/VerifyChip';
 import { splitPending, waitingToolIds } from './permission-dock';
 import { AskCard } from './AskCard';
-import { ArrivalCtx, LiveCtx, StepStartCtx, TurnTouchCtx, WaitingCtx } from './turn-context';
+import { ArrivalCtx, LiveCtx, RunStoryCtx, StepStartCtx, TurnTouchCtx, WaitingCtx } from './turn-context';
 import { externalLive, readsFromOutside } from '@/store/external';
 import { withExplanation } from '@errors';
 import { Fold, onScreen, reducedMotion, useEntrance, useFold } from './Fold';
@@ -50,6 +66,7 @@ export interface ChatExtra { at: number; key: string; node: ReactNode }
 
 const useViewMode = (): ViewMode => useStore((s) => normViewMode(s.settings['ui.viewMode']));
 
+const FindStepsCtx = createContext(false);
 const EDIT_STEPS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 const NO_PENDING: PermissionRequestEvent[] = [];
 /** Change-card rows shown before 「还有 N 个文件」. */
@@ -58,23 +75,15 @@ const CARD_ROWS = 8;
 const STEP_IN_MS = 380 + 60;
 const BUBBLE_IN_MS = 420 + 60;
 
-/** Human summary for a run of consecutive tool calls, Claude-Code-on-web style: "读取 2 个文件 · 运行 1 条命令". */
 function stepLabel(tools: ToolUseBlock[]): string {
-  if (tools.length === 1) {
-    const def = getToolDef(tools[0].name);
-    if (def.category === 'other' || def.category === 'mcp') {
-      const { verb, arg } = def.label(tools[0].input as any);
-      return `${verb || tools[0].name.replace(/^mcp__/, '')} ${arg}`.trim().slice(0, 80);
-    }
-  }
   const c: Record<string, number> = {};
   for (const t of tools) {
-    const k = getToolDef(t.name).category;
+    const k = shellRead(t) ? 'read' : getToolDef(t.name).category;
     c[k] = (c[k] ?? 0) + 1;
   }
   const parts: string[] = [];
-  if (c.read) parts.push(tr('读取 {read} 个文件', { read: c.read }));
-  if (c.edit) parts.push(tr('编辑 {edit} 个文件', { edit: c.edit }));
+  if (c.read) parts.push(tr('读取 {n} 次', { n: c.read }));
+  if (c.edit) parts.push(tr('编辑 {n} 次', { n: c.edit }));
   if (c.cmd) parts.push(tr('运行 {cmd} 条命令', { cmd: c.cmd }));
   if (c.web) parts.push(tr('搜索网页 {web} 次', { web: c.web }));
   if (c.skill) parts.push(tr('调用 {skill} 个 skill', { skill: c.skill }));
@@ -84,14 +93,19 @@ function stepLabel(tools: ToolUseBlock[]): string {
   return parts.join(' · ');
 }
 
-type Seg = { kind: 'text'; b: Block; i: number } | { kind: 'thinking'; b: Block; i: number } | { kind: 'agent'; t: ToolUseBlock } | { kind: 'steps'; tools: ToolUseBlock[] };
+type Seg = { kind: 'swarm'; tools: ToolUseBlock[] } | { kind: 'text'; b: TextBlock; i: number } | { kind: 'thinking'; b: ThinkingBlock; i: number } | { kind: 'agent'; t: ToolUseBlock } | { kind: 'steps'; tools: ToolUseBlock[] };
 
 function segment(blocks: Block[]): Seg[] {
   const out: Seg[] = [];
   blocks.forEach((b, i) => {
     if (!b) return; // not a block (a spread hole): skipped, not the page down
     if (b.type === 'text') { if (b.text.trim() || i === blocks.length - 1) out.push({ kind: 'text', b, i }); }
-    else if (b.type === 'thinking') { if (b.thinking || i === blocks.length - 1) out.push({ kind: 'thinking', b, i }); }
+    else if (b.type === 'thinking') { if (b.redacted || b.thinking || i === blocks.length - 1) out.push({ kind: 'thinking', b, i }); }
+    else if (isDelegate(b.name)) {
+      const previous = out[out.length - 1];
+      if (previous?.kind === 'swarm') previous.tools.push(b);
+      else out.push({ kind: 'swarm', tools: [b] });
+    }
     else if (isStandalone(b.name)) out.push({ kind: 'agent', t: b });
     else {
       const last = out[out.length - 1];
@@ -131,81 +145,138 @@ function StepRow({ t, version, open, moves, onToggle }: { t: ToolUseBlock; versi
   );
 }
 
-/**
- * One run of tool calls: a row per step, 30px each, a dashed line between them (UI refresh §6). The row's first slot
- * says where the step is — a spinner while it runs, its tool's icon once it is done, a yellow shield and 「等你确认」
- * while it waits on you, red when it failed — so the list already tells you where the turn got to. Steps next to
- * each other of the same tool that all worked are one row, 「读取 ×3 · a.ts 等」 (`groupSteps`), that opens to them.
- * Clicking a row opens that step's detail under it; with 「在对话里直接展开改动」 (`ui.inlineDiffs`) the finished
- * edits start open (and so does a merged row of them).
- */
-function Steps({ tools, version }: { tools: ToolUseBlock[]; version: number }) {
+/** The turn owns the answer. This smaller fold belongs to a consecutive run of tools inside it.
+ * Let the active branch follow progress until the user opens a detail or asks for the earlier steps. */
+function Steps({ tools, version, tail }: { tools: ToolUseBlock[]; version: number; tail: boolean }) {
   const waiting = useContext(WaitingCtx);
   const touch = useContext(TurnTouchCtx);
+  const live = useContext(LiveCtx);
+  const finding = useContext(FindStepsCtx);
+  const plan = useContext(PlanCtx);
   const inlineDiffs = useStore((s) => s.settings['ui.inlineDiffs'] === true);
   const verbose = useViewMode() === 'verbose';
-  const running = tools.some((t) => t.status === 'running' || t.status === 'pending' || t.status === 'streaming');
-  const failed = tools.some((t) => t.status === 'error' && !t.stopped);
-  // by step id; a merged row is `g:<its first step's id>`
+  const [expanded, setExpanded] = useState<boolean>();
+  const [history, setHistory] = useState(false);
   const [opened, setOpened] = useState<Record<string, boolean>>({});
   const [all, setAll] = useState(false);
   const moves = useMoves();
-  const plan = useContext(PlanCtx);
-  // the plan's own step does not open in 详细 too: the dock under the turn already shows that list (2026-10-19: twice)
+  const status = activityPlan(tools, waiting);
+  const running = live && status.busy > 0;
+  const hasDiff = inlineDiffs && tools.some(t => EDIT_STEPS.has(t.name) && t.status === 'done');
+  // Keep the row open between two successive commands. It settles when a new segment
+  // (text, thinking or a different agent) follows it. A held-open detail never moves.
+  const follow = live && tail;
+  const show = finding || (expanded ?? (verbose || hasDiff || follow || status.state !== 'done'));
+  const compact = !finding && !verbose && !hasDiff && !history && !all;
   const isOpen = (t: ToolUseBlock) => all || (opened[t.id] ?? ((verbose && !(t.name === 'TodoWrite' && t === plan)) || (inlineDiffs && EDIT_STEPS.has(t.name) && t.status === 'done')));
+  const change = (open: boolean, by: ToggleBy) => {
+    moves.current = by === 'pointer';
+    setExpanded(open);
+    if (open) touch?.();
+  };
   const toggle = (id: string, open: boolean, by: ToggleBy) => {
     moves.current = by === 'pointer';
     setAll(false);
     setOpened((o) => ({ ...o, [id]: !open }));
-    if (!open) touch?.();
+    if (!open) change(true, by);
   };
   const row = (t: ToolUseBlock) => {
     const open = isOpen(t);
     return <StepRow key={t.id} t={t} version={version} open={open} moves={moves.current} onToggle={(by) => toggle(t.id, open, by)} />;
   };
+  if (tools.length === 1) return <div className={clsx('trail activity single', running && 'running')}>{row(tools[0])}</div>;
+
+  const { state, active, failed } = status;
+  const label = state === 'done' ? stepLabel(tools) : show ? tr('工具调用') : tr('{n} 次工具调用', { n: tools.length });
+  const action = all ? tr('全部收起') : tr('全部展开');
+  const badge = state === 'waiting' ? WAITING_FOR_YOU : failed ? tr('失败 {failed} 个', { failed })
+    : state === 'stopped' ? tr('已停止') : running && active ? tr('{n} 项运行中', { n: active })
+      : state === 'done' ? tr('已完成') : tr('等待');
+  const glyph = state === 'waiting' ? 'shield' : failed ? 'alert' : state === 'stopped' ? 'stop' : state === 'done' ? 'check' : 'workflow';
   return (
-    <div className={clsx('trail', running && 'running')}>
-      <div className="tl-rows">
-        {groupSteps(tools, waiting).map((g) => {
-          if (g.steps.length === 1) return row(g.steps[0]);
-          const id = `g:${g.key}`;
-          // a step of it that is open (opened before it joined, or an edit under 「在对话里直接展开改动」) keeps the row open
-          const open = all || (opened[id] ?? g.steps.some(isOpen));
-          return (
-            <div key={id} className={clsx('tl group done', open && 'open')} data-steps={g.steps.length}>
-              <GroupHead steps={g.steps} open={open} onToggle={(by) => toggle(id, open, by)} />
-              <Fold open={open} animate={moves.current}><div className="tl-rows">{g.steps.map(row)}</div></Fold>
-            </div>
-          );
-        })}
+    <div className={clsx('trail activity', running && 'running', show && 'expanded')} data-state={state}>
+      <div className="activity-head">
+        <button type="button" className="activity-toggle" aria-expanded={show}
+          aria-label={state === 'done' ? label : [label, `${status.done}/${tools.length}`, badge].join(' · ')}
+          onClick={e => {
+            change(!show, e.detail === 0 ? 'key' : 'pointer');
+            if (!show && state === 'done') setHistory(true);
+          }}>
+          <span className="activity-mark" aria-hidden><Icon name={glyph} size={15} /></span>
+          <span className="activity-label" title={label}>{label}</span>
+          {show && state !== 'done' && <span className="activity-count">{status.done}/{tools.length}</span>}
+          {(show || state !== 'done') && <span className="activity-state">{badge}</span>}
+          <Icon name="chevronRight" size={13} className="chev" />
+        </button>
+        {show && <button type="button" className="tl-all" aria-label={action} title={action} aria-pressed={all} onClick={e => {
+          change(true, e.detail === 0 ? 'key' : 'pointer');
+          setAll(!all);
+          setOpened({});
+        }}><Icon name="chevronUp" size={16} /><span>{action}</span></button>}
       </div>
-      {tools.length > 1 && (
-        <div className="tl-foot">
-          <span className="lbl">{stepLabel(tools)}</span>
-          {failed && <span className="badge err">{tr('失败')}</span>}
-          <button className="tl-all" onClick={(e) => { moves.current = e.detail > 0; setAll(!all); setOpened({}); if (!all) touch?.(); }}>{all ? tr('全部收起') : tr('全部展开')}</button>
-        </div>
-      )}
+      <Fold open={show} animate={moves.current || (expanded == null && !show && live && !finding)}>
+        {() => <div className="tl-rows">
+          {activityRows(tools, waiting, compact, opened).flatMap((g) => {
+            if ('hidden' in g) return (
+              <div key={g.key} className="tl prior"><button type="button" onClick={e => {
+                // This button disappears on expansion. Keep keyboard focus in the same branch.
+                if (!e.detail) e.currentTarget.closest('.activity')?.querySelector<HTMLButtonElement>('.activity-toggle')?.focus({ preventScroll: true });
+                setHistory(true);
+                change(true, e.detail === 0 ? 'key' : 'pointer');
+              }}><Icon name="more" size={15} />
+                <span>{g.first ? tr('查看前 {n} 步', { n: g.hidden }) : tr('展开 {n} 步', { n: g.hidden })}</span>
+              </button></div>
+            );
+            // Opening a homogeneous block should go straight to its calls. Keep large runs
+            // in mixed history nested. Find must see every individual filename.
+            if (finding || compact || g.steps.length < 4 || g.steps.length === tools.length) return g.steps.map(row);
+            const id = `g:${g.key}`;
+            const open = all || (opened[id] ?? g.steps.some(isOpen));
+            return (
+              <div key={id} className={clsx('tl group done', open && 'open')} data-steps={g.steps.length}>
+                <GroupHead steps={g.steps} open={open} onToggle={(by) => toggle(id, open, by)} />
+                <Fold open={open} animate={moves.current}><div className="tl-rows">{g.steps.map(row)}</div></Fold>
+              </div>
+            );
+          })}
+        </div>}
+      </Fold>
     </div>
   );
 }
 
 /**
  * A thinking block, folded to 「思考了 12 秒 ›」 (spec §5.3) — a row like a step's. 显示思考过程 (`ui.showThinking`:
- * true, or the older 'expanded') opens them; 'hidden' drops the finished ones.
+ * true, or the older 'expanded') opens them; 'hidden' omits even a live block.
  */
+function useBlockText(b: TextBlock | ThinkingBlock, streaming: boolean, expanded = true) {
+  const shown = useContext(FramesSeenContext);
+  const subscribe = useCallback((notify: () => void) => streaming ? subscribeBlock(b, notify) : () => {}, [b, streaming]);
+  const read = () => b.type === 'text' ? b.text : b.thinking;
+  // In a closed block only a new heading needs to wake the row. Bound the snapshot work per
+  // delta. On a change the row reads the complete block (even for a paragraph over 1 KiB).
+  const heading = () => streaming && b.type === 'thinking' && !b.redacted ? thinkingTitle(b.thinking.slice(-1024), true) : '';
+  useSyncExternalStore(subscribe, !shown ? () => '' : expanded ? read : heading, read);
+  return read();
+}
+
+function TextReply({ b, streaming, run }: { b: TextBlock; streaming: boolean; run?: CodeRunContext }) {
+  const text = useBlockText(b, streaming);
+  return <div className={clsx('msg-text', streaming && 'cursor')}><Markdown text={text} streaming={streaming} run={run} /></div>;
+}
+
 function Thinking({ b, streaming, run }: { b: ThinkingBlock; streaming: boolean; run?: CodeRunContext }) {
   const pref = useStore((s) => s.settings['ui.showThinking']);
   const view = useViewMode();
-  const mode = view !== 'normal' || pref === true || pref === 'expanded' ? 'expanded' : pref === 'hidden' ? 'hidden' : 'collapsed';
+  const mode = pref === 'hidden' ? 'hidden' : view !== 'normal' || pref === true || pref === 'expanded' ? 'expanded' : 'collapsed';
   const touch = useContext(TurnTouchCtx);
   const [open, setOpen] = useState<boolean | null>(null);
   const moves = useMoves();
-  const text = b.thinking;
-  const body = useFollowEnd(text, streaming);
-  if (mode === 'hidden' && !streaming) return null;
+  const show = !b.redacted && (open ?? (mode === 'expanded'));
+  const content = useBlockText(b, streaming && mode !== 'hidden' && !b.redacted, show);
+  const text = b.redacted || mode === 'hidden' ? '' : content;
+  if (mode === 'hidden') return null;
   if (!text && !streaming && !b.redacted) return null;
-  const show = open ?? (mode === 'expanded');
   const toggle = (by: ToggleBy) => { moves.current = by === 'pointer'; setOpen(!show); if (!show) touch?.(); };
   // summarized thinking (Claude) names itself: the row says what it is about, the time goes after it
   const title = b.redacted ? '' : thinkingTitle(text, streaming);
@@ -213,50 +284,56 @@ function Thinking({ b, streaming, run }: { b: ThinkingBlock; streaming: boolean;
   const after = title && !streaming && b.ms !== undefined ? fmtDuration(b.ms) : '';
   const size = text ? (text.length > 1000 ? tr('{textCount}K 字', { textCount: (text.length / 1000).toFixed(1) }) : tr('{textCount} 字', { textCount: text.length })) : '';
   return (
-    <div className={clsx('trail thinking', streaming && 'running')}>
+    <div className={clsx('trail thinking', streaming && 'running', show && 'th-open')}>
       <div className={clsx('tl', streaming ? 'active' : 'done', show && 'open')}>
-        <div className="tl-head" onClick={(e) => toggle(e.detail === 0 ? 'key' : 'pointer')} role="button" tabIndex={0} aria-expanded={show} title={size ? tr('思考内容 {size}', { size }) : undefined} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle('key'); } }}>
-          <span className={clsx('sgw', streaming ? 'active' : 'done')} aria-hidden>{streaming ? <ProcessGlyph process="think" /> : <Icon name="memory" size={16} />}</span>
-          <span className={clsx('lbl', streaming && 'shimmer')}>{label}</span>
-          {after && <span className="th-time">{after}</span>}
-          {!b.redacted && <Icon name="chevronRight" size={13} className="chev" />}
-        </div>
-        <Fold open={show && !b.redacted} animate={moves.current}><div className="thinking-body" ref={body.ref} onScroll={body.onScroll}><Markdown text={text} streaming={streaming} run={run} /></div></Fold>
+        {b.redacted ? <span className="th-private"><Icon name="lock" size={13}/>{label}</span> :
+          <button type="button" className="tl-head" onClick={e => toggle(e.detail === 0 ? 'key' : 'pointer')}
+            aria-expanded={show} title={size ? tr('思考内容 {size}', { size }) : undefined}>
+            <span className={clsx('sgw', streaming ? 'active' : 'done')} aria-hidden>
+              {streaming ? <ThinkingMark /> : <Icon name="sparkle" size={15}/>}
+            </span>
+            <span className={clsx('lbl', streaming && 'shimmer')}>{streaming ? tr('思考中') : show && title ? tr('思考过程') : label}</span>
+            {streaming && title && <span className="th-now" key={title}>{title}</span>}
+            {streaming && b.startedAt != null ? <ThinkingClock start={b.startedAt}/> : after && <span className="th-time">{after}</span>}
+            {show && size && <span className="th-size">{size}</span>}
+            <Icon name="chevronRight" size={13} className="chev" />
+          </button>}
+        {!b.redacted && <Fold open={show} animate={moves.current}>
+          <ThinkingReader text={text} streaming={streaming} run={run} />
+        </Fold>}
       </div>
     </div>
   );
 }
 
-/**
- * The thinking box is 360px tall and scrolls inside: what streams in went on below its bottom edge, and the user had to
- * keep scrolling the box to read along (2026-10-19). While it streams it stays at its end — until the user scrolls it
- * up, and again once they scroll back to the end.
- */
-function useFollowEnd(text: string, streaming: boolean) {
-  const ref = useRef<HTMLDivElement>(null);
-  const atEnd = useRef(true);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (el && streaming && atEnd.current) el.scrollTop = el.scrollHeight;
-  }, [text, streaming]);
-  const onScroll = () => {
-    const el = ref.current;
-    if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-  };
-  return { ref, onScroll };
+function ThinkingMark() {
+  return useActivePack() ? <ProcessGlyph process="think" /> : <Icon name="sparkle" size={16} />;
 }
 
-const Assistant = memo(function Assistant({ it, version, run }: { it: AssistantItem; version: number; run?: CodeRunContext }) {
+function ThinkingClock({ start }: { start: number }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const now = useRunTime(ref, true);
+  return <span className="th-time" aria-hidden ref={ref}>{fmtDuration(Math.max(0, now - start))}</span>;
+}
+
+const Assistant = memo(function Assistant({ it, version, run, tail }: { it: AssistantItem; version: number; run?: CodeRunContext; tail?: boolean }) {
   const segs = useMemo(() => segment(it.blocks), [it.blocks, version]);
+  const detailed = useViewMode() === 'verbose';
   return (
     <div className="msg assistant" data-msg={it.id}>
       {segs.map((s, idx) => {
-        if (s.kind === 'text') return <div key={idx} className={clsx('msg-text', it.streaming && idx === segs.length - 1 && 'cursor')}><Markdown text={(s.b as any).text} streaming={it.streaming && idx === segs.length - 1} run={run} /></div>;
-        if (s.kind === 'thinking') return <Thinking key={idx} b={s.b as ThinkingBlock} streaming={it.streaming && idx === segs.length - 1} run={run} />;
+        if (s.kind === 'text') return <TextReply key={idx} b={s.b} streaming={it.streaming && idx === segs.length - 1} run={run} />;
+        if (s.kind === 'thinking') return <Thinking key={idx} b={s.b} streaming={it.streaming && s.b.startedAt != null && idx === segs.length - 1} run={run} />;
+        if (s.kind === 'swarm') {
+          if (detailed || (s.tools.length === 1 && s.tools[0].name !== 'Workflow')) {
+            return s.tools.map(t => <ToolCard key={t.id} t={t} version={version} />);
+          }
+          return <SwarmRun key={s.tools[0].id} tools={s.tools} version={version} />;
+        }
         if (s.kind === 'agent') return <ToolCard key={s.t.id} t={s.t} version={version} />;
         // keyed by its first tool, not its position: a leading empty text/thinking segment drops out once more
         // blocks arrive, which would shift indices and remount the trail (losing which step was expanded)
-        return <Steps key={`steps-${s.tools[0].id}`} tools={s.tools} version={version} />;
+        return <Steps key={`steps-${s.tools[0].id}`} tools={s.tools} version={version} tail={!!tail && idx === segs.length - 1} />;
       })}
       {it.error && <div style={{ color: 'var(--red)', fontSize: 13 }}>{it.error}</div>}
     </div>
@@ -266,13 +343,22 @@ const Assistant = memo(function Assistant({ it, version, run }: { it: AssistantI
 /** Merge runs of assistant items that carry only tool calls (the CLI emits one API message per tool call) so steps collapse into one row. */
 function coalesce(items: Item[]): Item[] {
   const out: Item[] = [];
-  const toolsOnly = (it: AssistantItem) => it.blocks.length > 0 && it.blocks.every((b) => b.type === 'tool_use' || (b.type === 'thinking' && !b.thinking));
+  const toolsOnly = (it: AssistantItem) => it.blocks.length > 0 && it.blocks.every((b) => b.type === 'tool_use' || (b.type === 'thinking' && !b.thinking && !b.redacted));
+  // Copy a run once. Rebuilding its entire prefix for each additional tool makes long turns quadratic.
+  let joined: AssistantItem | undefined;
   for (const it of items) {
+    // Kept in the transcript and the context meter. Manual receipts and failures stay inline.
+    if (isAutoCompaction(it)) continue;
     const prev = out[out.length - 1];
-    if (it.kind === 'assistant' && prev?.kind === 'assistant' && toolsOnly(it) && (toolsOnly(prev) || prev.blocks[prev.blocks.length - 1]?.type === 'tool_use') && !prev.streaming && !prev.error) {
-      out[out.length - 1] = { ...prev, blocks: [...prev.blocks, ...it.blocks], streaming: it.streaming, usage: it.usage ?? prev.usage };
+    if (it.kind === 'assistant' && prev?.kind === 'assistant' && !prev.streaming && !prev.error && !it.error &&
+        toolsOnly(it) && (joined || prev.blocks.at(-1)?.type === 'tool_use' || toolsOnly(prev))) {
+      if (!joined) out[out.length - 1] = joined = { ...prev, blocks: prev.blocks.slice() };
+      for (const block of it.blocks) joined.blocks.push(block);
+      joined.streaming = it.streaming;
+      joined.usage = it.usage ?? joined.usage;
       continue;
     }
+    joined = undefined;
     out.push(it);
   }
   return out;
@@ -329,7 +415,7 @@ function FromHead({ from }: { from: { sessionId: string; title: string } }) {
   );
 }
 
-function UserRow({ it, version }: { it: UserItem; version: number }) {
+const UserRow = memo(function UserRow({ it, version }: { it: UserItem; version: number }) {
   const sessionId = useScopedSessionId();
   const [editing, setEditing] = useState(false);
   // whether it is open only: the whole session redrew every user message of the conversation for each frame of a stream
@@ -362,19 +448,38 @@ function UserRow({ it, version }: { it: UserItem; version: number }) {
       {!it.meta && sessionId && !editing && <UserActions it={it} sessionId={sessionId} onEdit={() => setEditing(true)} />}
     </div>
   );
-}
+});
+
+// Assistant items are mutated in place. Recompute copy, quote and speech
+// text on whole-message revisions, independently of later streamed deltas.
+const ReplyActions = memo(function ReplyActions({ it, sessionId }: { it: AssistantItem; sessionId: string; revision: number }) {
+  return <AssistantActions it={it} sessionId={sessionId} />;
+});
 
 /**
  * A turn's stats line (duration · steps · cost · tokens · cache hit rate): its own row after an unfolded turn, the
  * tooltip of a folded one.
  */
+function performanceParts(r: ResultItem): { text: string; title?: string }[] {
+  if (r.isError) return [];
+  const speed = convStats([r])?.tokPerSec;
+  const context = r.context;
+  return [
+    ...(speed != null ? [{ text: speedText(speed), title: tr('输出速度：输出的 token ÷ 模型生成用的时间') }] : []),
+    ...(r.firstTokenMs != null ? [{ text: tr('首个 Token {t}', { t: fmtMs(r.firstTokenMs) }), title: tr('从接受消息到收到第一段流式输出，含排队时间') }] : []),
+    ...(context && context.maxTokens > 0 ? [{ text: tr('上下文 {pct}%', { pct: contextPercent(context.percentage, context.totalTokens) }), title: `${fmtTok(context.totalTokens)} / ${fmtTok(context.maxTokens)}` }] : []),
+  ];
+}
 function resultStats(r: ResultItem): { text: string; title?: string }[] {
   const cold = coldCache(r.usage, r.idleBeforeMs);
   return [
-    { text: fmtMs(r.durationMs) },
+    r.elapsedMs != null
+      ? { text: fmtMs(r.elapsedMs), title: tr('从接受消息到完成，含启动和排队时间') }
+      : { text: r.firstTokenMs != null ? tr('执行用时 {t}', { t: fmtMs(r.durationMs) }) : fmtMs(r.durationMs) },
     { text: tr('{numTurns} 步', { numTurns: r.numTurns }) },
     // a turn of the record with no ledger row (it ran in a terminal, or before the ledger): no price to show
     ...(r.costAbsent ? [] : [{ text: fmtCost(r.costUsd, r.costUnknown), title: r.costUnknown ? tr('这个模型 / agent 没有可靠的价格（ccb 按 Claude 价表估的数不作数）') : undefined }]),
+    ...performanceParts(r),
     ...usageParts(r.usage, fmtTok),
     ...(cold ? [cold] : []),
   ];
@@ -386,10 +491,11 @@ function resultStats(r: ResultItem): { text: string; title?: string }[] {
  * answer), or none (the folded steps: the answer below the fold has them, and a hidden row under every step in
  * between would leave gaps).
  */
-export function ItemList({ items, version, actions = 'all' }: { items: Item[]; version: number; live?: boolean; actions?: 'all' | 'last' | 'none' }) {
+export function ItemList({ items, version, settled, live, actions = 'all', run }: { items: Item[]; version: number; settled?: number; live?: boolean; actions?: 'all' | 'last' | 'none'; run?: CodeRunContext }) {
   const merged = useMemo(() => coalesce(items), [items, version]);
   // when each call was made (from the items as they are, before runs of them are merged): a finished step's time
-  const starts = useMemo(() => stepStarts(items), [items, version]);
+  const previousStarts = useRef<Map<string, number>>(undefined);
+  const starts = useMemo(() => (previousStarts.current = stepStarts(items, previousStarts.current)), [items, version]);
   const sessionId = useScopedSessionId();
   // which endpoint a "连不上" hint names: the conversation's provider (the running process's, else the recorded one),
   // none = the Claude account
@@ -400,8 +506,6 @@ export function ItemList({ items, version, actions = 'all' }: { items: Item[]; v
     const id = s.sessionMeta[sessionId]?.providerId;
     return id && id !== 'claude' ? s.providers.find((p) => p.id === id)?.name : undefined;
   });
-  const cwd = useStore((s) => (sessionId ? s.open[sessionId]?.info?.cwd : undefined));
-  const run = useMemo(() => (sessionId && cwd ? { sessionId, cwd } : undefined), [sessionId, cwd]);
   let lastReply = '';
   if (actions === 'last') for (const it of merged) if (it.kind === 'assistant' && it.blocks.some((b) => b.type === 'text' && b.text.trim())) lastReply = it.id;
   const withActions = (it: AssistantItem) => actions === 'all' || (actions === 'last' && it.id === lastReply);
@@ -410,12 +514,12 @@ export function ItemList({ items, version, actions = 'all' }: { items: Item[]; v
       {merged.map((it) => {
         switch (it.kind) {
           case 'user':
-            return <UserRow key={it.id} it={it} version={version} />;
+            return <UserRow key={it.id} it={it} version={settled ?? version} />;
           case 'assistant':
             return (
               <div key={it.id} className="assistant-wrap" data-item-id={it.id}>
-                <Assistant it={it} version={version} run={run} />
-                {!it.streaming && withActions(it) && it.blocks.some((b) => b.type === 'text' && b.text.trim()) && sessionId && <AssistantActions it={it} sessionId={sessionId} />}
+                <Assistant it={it} version={rowVersion(it, version, settled)} run={run} tail={!!live && it === merged.at(-1)} />
+                {!it.streaming && withActions(it) && it.blocks.some((b) => b.type === 'text' && b.text.trim()) && sessionId && <ReplyActions it={it} sessionId={sessionId} revision={settled ?? version} />}
               </div>
             );
           case 'result':
@@ -524,18 +628,23 @@ function SumLine({ parts, play }: { parts: { text: string; err?: boolean }[]; pl
  * `hidden` is set the moment the turn is folded (it is what FindBar, the export and ui-smoke read); while the steps
  * are still sliding shut the class `moving` keeps them in the page.
  */
-type TurnProps = { turn: Turn; last: boolean; live: boolean; version: number; sessionId: string; cwd: string };
+type TurnProps = { turn: Turn; settled?: number; last: boolean; live: boolean; version: number; sessionId: string; cwd: string };
 /**
  * Redrawn when its version moves — an earlier turn gets the one streamed deltas leave alone (TurnList) — not for every
  * new Turn object: groupTurns makes them anew each time, over the same items (mutated in place by the reducer).
  * Drawing every earlier turn for each frame of a stream was most of a frame's 15–30 ms (2026-10-19 profile).
  */
 export const sameTurn = (a: TurnProps, b: TurnProps) =>
-  a.turn.id === b.turn.id && a.last === b.last && a.live === b.live && a.version === b.version && a.sessionId === b.sessionId && a.cwd === b.cwd;
+  a.turn.id === b.turn.id && a.last === b.last && a.live === b.live && a.settled === b.settled && a.version === b.version && a.sessionId === b.sessionId && a.cwd === b.cwd;
 
-const TurnView = memo(function TurnView({ turn, last, live, version, sessionId, cwd }: TurnProps) {
+const TurnView = memo(function TurnView({ turn, last, live, version, settled, sessionId, cwd }: TurnProps) {
   const done = turnDone(turn, { last, live });
-  const run = useMemo(() => ({ sessionId, cwd }), [sessionId, cwd]);
+  // Only the main conversation supplies a run target. History has no runner.info yet,
+  // and reusing that ambient value in ItemList leaked the button into nested tools.
+  const run = useMemo(() => {
+    const local = desktop || (typeof location !== 'undefined' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname));
+    return local && cwd && !parsePeerId(sessionId) ? { sessionId, cwd } : undefined;
+  }, [sessionId, cwd]);
   // a finished earlier turn is worked out once per set of items (and per loaded subagent); the last turn and one not
   // done yet (a tool still finishing behind a steer message) are redone on every event
   const memo = useRef<TurnMemo>(undefined);
@@ -543,7 +652,8 @@ const TurnView = memo(function TurnView({ turn, last, live, version, sessionId, 
   const { parts, summary, changes } = memo.current;
   const fold = done && parts.work;
   // 后台: a workflow this turn started may still run after the turn ended — its agents stay in sight when the turn folds
-  const workflows = useMemo(() => (fold ? [...walkTools(parts.process)].filter((x) => x.depth === 0 && x.tool.name === 'Workflow').map((x) => x.tool.id) : []), [fold, parts.process]);
+  const dispatch = useMemo(() => story(parts, turn.user), [parts, turn.user]);
+  const workflows = dispatch?.tools.filter(t => t.name === 'Workflow') ?? [];
   const view = useViewMode();
   const key = `${sessionId}|${turn.id}`;
   const [choice, setChoice] = useState<boolean | undefined>(() => foldMemory.get(key));
@@ -586,7 +696,7 @@ const TurnView = memo(function TurnView({ turn, last, live, version, sessionId, 
   return (
     <div className={clsx('turn', fold && 'folded', fold && open && 'open')} data-turn={turn.id}>
       {/* a 值班 Bot's kickoff / resume is the server's, not something the user said: no bubble (it still starts the turn) */}
-      {turn.user && !turn.user.hidden && <UserRow it={turn.user} version={version} />}
+      {turn.user && !turn.user.hidden && <UserRow it={turn.user} version={settled ?? version} />}
       {fold && summary && (
         <div className={clsx('turn-sum-row', ended && 'just')} data-item-id={parts.process[0]?.id}>
           {/* a click made by the keyboard (detail 0) folds at once */}
@@ -594,12 +704,19 @@ const TurnView = memo(function TurnView({ turn, last, live, version, sessionId, 
             <Icon name="chevronRight" size={13} className="chev" />
             <SumLine parts={turnSummaryParts(summary)} play={ended} />
           </button>
+          {!open && dispatch && (dispatch.tools.length > 1 || workflows.length > 0) &&
+            <SwarmHint tools={dispatch.tools} sessionId={sessionId} reveal={() => {
+              setOpen(true);
+              requestAnimationFrame(() => body.current?.querySelector<HTMLElement>('.sw-fold')?.focus());
+            }}/>}
         </div>
       )}
       <TurnTouchCtx.Provider value={touch}>
         <div className={clsx('turn-body', phase === 'pre' && 'pre', (phase === 'pre' || phase === 'opening' || phase === 'closing') && 'moving')} data-fold-body="" hidden={!open} ref={body}>
           <div className="turn-body-in">
-            <ItemList items={fold ? parts.process : turn.body} version={version} actions={fold ? 'none' : 'last'} />
+            <RunStoryCtx.Provider value={dispatch}>
+              <ItemList items={fold ? parts.process : turn.body} version={version} settled={settled} live={live && last && !turn.result} actions={fold ? 'none' : 'last'} run={run} />
+            </RunStoryCtx.Provider>
           </div>
         </div>
       </TurnTouchCtx.Provider>
@@ -616,8 +733,13 @@ const TurnView = memo(function TurnView({ turn, last, live, version, sessionId, 
           {answerActions && <AssistantActions it={lastFinal} sessionId={sessionId} />}
         </div>
       )}
-      {fold && !open && workflows.map((id) => <WorkflowLive key={id} toolUseId={id} onlyRunning />)}
-      {fold && parts.tail.length > 0 && <ItemList items={parts.tail} version={version} />}
+      {fold && !open && turn.result && !turn.result.isError && !!turn.result.usage && (
+        <div className="cw-turn-metrics">
+          {[...performanceParts(turn.result), ...usageParts(turn.result.usage, fmtTok)].map((x, i) => <span key={i} title={x.title}>{x.text}</span>)}
+        </div>
+      )}
+      {fold && !open && workflows.map(({ id }) => <WorkflowLive key={id} toolUseId={id} onlyRunning />)}
+      {fold && parts.tail.length > 0 && <ItemList items={parts.tail} version={version} run={run} />}
       <TurnRecordings sessionId={sessionId} start={recStart} end={last ? Infinity : recStart + (turnDuration(turn) ?? 0) + 60_000} />
     </div>
   );
@@ -666,7 +788,7 @@ function TurnList({ items, version, settled, live, waiting, sessionId, cwd, ask,
       {/* one flat keyed list (not an array per turn): a turn keeps its element when an older page is prepended */}
       {turns.flatMap((t, i) => {
         const last = i === turns.length - 1;
-        const tv = <TurnView key={`${sessionId}|${t.id}|${view}`} turn={t} last={last} live={live} version={last ? version : earlierVersion(t, items, settled, live, bg)} sessionId={sessionId} cwd={cwd} />;
+        const tv = <TurnView key={`${sessionId}|${t.id}|${view}`} turn={t} last={last} live={live} settled={last ? settled : undefined} version={last ? version : earlierVersion(t, items, settled, live, bg)} sessionId={sessionId} cwd={cwd} />;
         const x = extraAt(i);
         return x ? [...x, tv] : [tv];
       })}
@@ -709,14 +831,28 @@ function PlanDock({ t, going, waiting }: { t: ToolUseBlock; going: boolean; wait
  * plain conversation. Embedded under a made-up pane (`bot:<id>`, not in the layout) Ctrl+F opens no find bar: the
  * layout check below finds no such pane — a page that is mounted but hidden can't steal the key that way.
  */
-export function ChatView({ extras }: { extras?: ChatExtra[] } = {}) {
+export function ChatView({ extras, questionSlot }: { extras?: ChatExtra[]; questionSlot?: HTMLElement | null } = {}) {
   const active = useScopedSessionLive();
+  const shown = useContext(FramesSeenContext);
+  useEffect(() => active && watchConversation(active.conv, shown), [active?.conv, shown]);
   const ref = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  // A user-opened step is a reading position, even if it was opened at the
+  // bottom. Growing the fold must not move its heading out of the viewport.
+  const reading = useRef<HTMLElement | null>(null);
   const version = active?.version ?? 0;
   const settled = version - (active?.streamed ?? 0);
   const [find, setFind] = useState(false);
-  const [atBottom, setAtBottom] = useState(true);
+  const [hasQuery, setHasQuery] = useState(false);
+  const [atBottom, showBottom] = useState(true);
+  const bottom = useRef(true);
+  // A growing stream may resize the container on every frame. Schedule a
+  // React update only if the jump control actually changes visibility.
+  const setAtBottom = useCallback((value: boolean) => {
+    if (value === bottom.current) return;
+    bottom.current = value;
+    showBottom(value);
+  }, []);
   const [older, setOlder] = useState<{ busy: boolean; error?: string }>({ busy: false });
   const sidRef = useRef(active?.sessionId);
   // the tile switched sessions: an older-page request or its error belongs to the previous one
@@ -746,25 +882,54 @@ export function ChatView({ extras }: { extras?: ChatExtra[] } = {}) {
   // the list is the same array as at the last commit (history loading, a reload and another conversation are new
   // arrays) with the same first item (an older page prepended is not an arrival). True for this render only.
   const items = active?.conv.items;
-  const drawn = useRef<{ items: Item[]; first: Item | undefined; version: number } | null>(null);
+  const drawn = useRef<{ items: Item[]; first: Item | undefined; length: number; version: number } | null>(null);
   const arrival = useRef(false);
   arrival.current = live && !!items && !!drawn.current && drawn.current.items === items && (drawn.current.first === undefined || drawn.current.first === items[0]) && drawn.current.version !== version;
-  useEffect(() => {
-    drawn.current = items ? { items, first: items[0], version } : null;
+  useLayoutEffect(() => {
+    const last = drawn.current;
+    // The fold protects the current turn. A new user message re-enables
+    // following only if the reader has not scrolled up or loaded history.
+    if (reading.current && stick.current && arrival.current && last && items) {
+      for (let i = last.length; i < items.length; i++) {
+        const item = items[i];
+        if (item.kind === 'user' && !item.meta) { reading.current = null; break; }
+      }
+    }
+    drawn.current = items ? { items, first: items[0], length: items.length, version } : null;
     arrival.current = false;
   });
 
-  // at the bottom: stay there — once a frame, just before it is drawn (reading scrollHeight after every commit forced
-  // a layout of the whole conversation each time, several times a frame while a task ran: 2026-11-17 profile)
-  const scrollAsked = useRef(false);
+  // Read scrollHeight only after a layout actually changed. A collapsed
+  // thinking block can accept thousands of tokens without growing by a
+  // single pixel. The observer also catches late images, font loads and
+  // resizes. A reader scrolling up, prepending history or using the jump
+  // menu is never pulled back down.
   useEffect(() => {
-    if (!stick.current || scrollAsked.current) return;
-    scrollAsked.current = true;
-    requestAnimationFrame(() => {
-      scrollAsked.current = false;
-      const el = ref.current;
-      if (el && stick.current) el.scrollTop = el.scrollHeight;
+    const box = ref.current;
+    const content = box?.querySelector('.chat-inner');
+    if (!box || !content || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (!stick.current || !box.clientHeight) return;
+      const head = reading.current;
+      if (head?.isConnected && head.getAttribute('aria-expanded') === 'true') {
+        setAtBottom(box.scrollHeight - box.scrollTop - box.clientHeight < 80);
+        return;
+      }
+      reading.current = null;
+      box.scrollTop = box.scrollHeight;
+      setAtBottom(true);
     });
+    observer.observe(content);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [active?.sessionId]);
+  useEffect(() => {
+    if (typeof ResizeObserver !== 'undefined' || !stick.current) return;
+    const frame = requestAnimationFrame(() => {
+      const box = ref.current;
+      if (box && stick.current && reading.current?.getAttribute('aria-expanded') !== 'true') box.scrollTop = box.scrollHeight;
+    });
+    return () => cancelAnimationFrame(frame);
   }, [version]);
 
   useEffect(() => {
@@ -792,13 +957,15 @@ export function ChatView({ extras }: { extras?: ChatExtra[] } = {}) {
   if (!active) return null;
   const onScroll = () => {
     const el = ref.current!;
-    const b = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    stick.current = b;
-    if (b !== atBottom) setAtBottom(b);
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stick.current = gap < 80;
+    if (gap < 2) reading.current = null;
+    setAtBottom(stick.current);
   };
   const sid = active.sessionId;
   /** prepend the next older page and keep the message the user was looking at in place */
   const loadOlder = async () => {
+    if (older.busy || active.loading) return;
     const el = ref.current;
     const h0 = el?.scrollHeight ?? 0, t0 = el?.scrollTop ?? 0;
     stick.current = false;
@@ -814,11 +981,36 @@ export function ChatView({ extras }: { extras?: ChatExtra[] } = {}) {
     }
   };
 
+  const jumpToQuestion = (id: string) => {
+    // Keep the scroll and focus local to this tile even if the same conversation is open in two panes.
+    stick.current = false;
+    setFind(false);
+    requestAnimationFrame(() => {
+      const scroll = ref.current;
+      const row = scroll?.querySelector<HTMLElement>(`.msg.user[data-item-id="${CSS.escape(id)}"]`);
+      if (!row || !scroll || sidRef.current !== sid || !scroll.clientHeight) return;
+      scroll.scrollTop += row.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 16;
+      row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+    });
+  };
+
   return (
-    <div className="chat" ref={ref} onScroll={onScroll} data-state={active.state}>
-      <FindBar open={find} onClose={() => setFind(false)} root={() => ref.current} />
+    <div className="chat" ref={ref} onScroll={onScroll} data-state={active.state}
+      onClickCapture={e => {
+        if (!(e.target instanceof Element)) return;
+        const head = e.target.closest<HTMLElement>('button.tl-head, button.turn-sum, button.activity-toggle, .activity .tool-head[role=button]');
+        if (e.target.closest('.tl.prior, .tl-all')) reading.current = e.target.closest('.activity')?.querySelector('.activity-toggle') ?? null;
+        if (head?.getAttribute('aria-expanded') === 'false') reading.current = head;
+      }}>
+      {questionSlot && createPortal(
+        <QuestionIndex items={active.conv.items} settled={settled} hasOlder={!!active.historyCursor && !active.loading}
+          older={older} loadOlder={loadOlder} jump={jumpToQuestion} />,
+        questionSlot,
+      )}
+      <FindBar open={find} onClose={() => setFind(false)} root={() => ref.current} onHasQuery={setHasQuery} />
       <SelectionMenu root={ref} sessionId={active.sessionId} />
-      {!atBottom && <button className="jump-bottom" title={tr('回到底部')} onClick={() => { const el = ref.current!; el.scrollTop = el.scrollHeight; stick.current = true; }} aria-label={tr('回到底部')}><Icon name="chevronDown" size={16} /></button>}
+      {!atBottom && <button className="jump-bottom" title={tr('回到底部')} onClick={() => { const el = ref.current!; reading.current = null; el.scrollTop = el.scrollHeight; stick.current = true; setAtBottom(true); }} aria-label={tr('回到底部')}><Icon name="chevronDown" size={16} /></button>}
       <div className="chat-inner" data-session-id={active.sessionId}>
         {active.loading && <div className="sysline"><ProcessGlyph process="read" /> {tr('加载历史…')}</div>}
         {active.loadError && !active.loading && (
@@ -840,11 +1032,22 @@ export function ChatView({ extras }: { extras?: ChatExtra[] } = {}) {
         <WaitingCtx.Provider value={waiting}>
           <LiveCtx.Provider value={live}>
             <ArrivalCtx.Provider value={arrival}>
-              <TurnList items={active.conv.items} version={version} settled={settled} live={live} waiting={active.state === 'waiting' || pending.length > 0} sessionId={sid} cwd={active.cwd || listCwd || ''} ask={ask} scope={askScope} extras={extras} hasOlder={!!active.historyCursor} />
+              <FindStepsCtx.Provider value={find && hasQuery}>
+                <TurnList items={active.conv.items} version={version} settled={settled} live={live} waiting={active.state === 'waiting' || pending.length > 0} sessionId={sid} cwd={active.cwd || listCwd || ''} ask={ask} scope={askScope} extras={extras} hasOlder={!!active.historyCursor} />
+              </FindStepsCtx.Provider>
             </ArrivalCtx.Provider>
           </LiveCtx.Provider>
         </WaitingCtx.Provider>
-        {active.error && <div className="sysline" role="alert" style={{ color: 'var(--red)', whiteSpace: 'pre-line', userSelect: 'text' }}>{withExplanation(active.error)}</div>}
+        {active.error && (
+          <div className="sysline" role="alert" style={{ color: 'var(--red)', whiteSpace: 'pre-line', userSelect: 'text' }}>
+            {withExplanation(active.error)}
+            {active.info?.agent === 'agy' && !parsePeerId(sid) && (
+              <div className="sys-hint">
+                <button type="button" className="btn sm" data-act="agy-setup" onClick={() => useStore.getState().openSettings({ section: 'agents', reveal: 'agent.agy' })}>{tr('登录与设置')}</button>
+              </div>
+            )}
+          </div>
+        )}
         {active.state === 'running' && !active.conv.streaming.size && (
           <div className="working">
             <ProcessGlyph process={runStatus(active.conv, active.state, () => null).process} size="stage" /> {tr('处理中')}

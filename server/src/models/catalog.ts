@@ -1,4 +1,4 @@
-import type { AgentKind, EffortLevel, ModelInfo, ProviderType, RuntimeKind } from '../protocol.js';
+import type { AgentKind, EffortLevel, ModelInfo, Provider, ProviderType, RuntimeKind } from '../protocol.js';
 import { tr } from '../i18n/index.js';
 
 /**
@@ -79,6 +79,7 @@ export const CATALOG: Partial<Record<AgentKind, AgentCatalog>> = {
   },
   codex: {
     models: [
+      { id: 'gpt-6.3-astra', label: '6.3 Astra', effort: [...FIVE, 'ultra', 'persistent'] },
       { id: 'gpt-5.6-sol', label: '5.6 Sol', hint: tr('旗舰，推荐默认') },
       { id: 'gpt-5.6-terra', label: '5.6 Terra' },
       { id: 'gpt-5.6-luna', label: '5.6 Luna', hint: tr('快') },
@@ -100,20 +101,20 @@ export const CATALOG: Partial<Record<AgentKind, AgentCatalog>> = {
     ],
     effort: [],
     supportsEffort: false,
-    note: tr('Gemini CLI 不能调智能程度：思考深度由它自己的 thinkingLevel 控制，随包 SDK 只有 LOW / HIGH。'),
+    note: tr('Gemini CLI 通过 thinkingLevel 控制推理深度，随包 SDK 仅提供 LOW 和 HIGH 两档。'),
   },
   qwen: {
     models: [{ id: 'qwen3-coder-plus', label: 'Qwen3 Coder Plus' }],
     effort: FIVE,
     supportsEffort: true,
-    note: tr('官方文档只列出了 qwen3-coder-plus；智能程度会按各家接口的支持情况截断。'),
+    note: tr('官方文档只列出了 qwen3-coder-plus。可选档位依接口而定。'),
   },
   kimi: {
     models: [],
     effort: [],
     supportsEffort: false,
     unverified: true,
-    note: tr('Kimi CLI 的模型表与智能程度开关未能核实，请以 `kimi --help` / 官方文档为准。'),
+    note: tr('尚未核实 Kimi CLI 的模型列表和可选档位，请以 `kimi --help` 或官方文档为准。'),
   },
 };
 
@@ -247,11 +248,15 @@ export function supportsUltracode(agent: AgentKind): boolean {
  */
 export function providerTypesFor(agent: AgentKind): ProviderType[] {
   if (agent === 'claude') return ['anthropic', 'openai', 'gemini', 'grok', 'gateway', 'claude-account'];
+  if (agent === 'agy') return []; // The official runtime owns authentication and billing.
   if (agent === 'gemini') return ['gemini', 'gateway'];
   return ['openai', 'gateway']; // codex, qwen, kimi, opencode, custom ACP agents: OpenAI-compatible endpoints
 }
 
-const AGENT_LABEL: Partial<Record<string, string>> = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', qwen: 'Qwen Code', kimi: 'Kimi CLI', opencode: 'OpenCode' };
+/** A chat-only conversation must remain tool-free after a handoff. */
+export const supportsChatOnly = (agent: AgentKind): boolean => agent === 'claude';
+
+export const AGENT_LABEL: Partial<Record<string, string>> = { dsh: 'DeepSeek Harness', claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', qwen: 'Qwen Code', kimi: 'Kimi CLI', opencode: 'OpenCode' };
 
 /**
  * ccb 2.8.4 decides thinking by the model's name: adaptive for the opus-4-6 / opus-4-7 / sonnet-4-6 it knows, a fixed
@@ -299,8 +304,8 @@ export function profileFitError(agent: AgentKind, type: ProviderType, runtime?: 
 
 // ---- thinking strength on every model (claude-web-engine; same rules as the engine's effortPlan.ts) ----
 
-/** The Claude-side levels: `ultra` is Codex's own and never goes to the engine. */
-export type ClaudeEffort = Exclude<EffortLevel, 'ultra'>;
+/** Neither Codex orchestration choice is an effort value accepted by the Claude engine. */
+export type ClaudeEffort = Exclude<EffortLevel, 'ultra' | 'persistent'>;
 const CLAUDE_ORDER: ClaudeEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** Closest available level; a tie goes to the higher one (DeepSeek low/high/max: medium → high, xhigh → max). */
@@ -327,7 +332,7 @@ export function claudeVersion(model: string): number | undefined {
 /** A Claude model's levels: the catalog's (Opus / Sonnet 4.6 and Sonnet 4.5 have no xhigh); an id it lacks, by version. */
 function claudeLevels(model: string, v: number): ClaudeEffort[] {
   const known = CATALOG.claude?.models.find((x) => x.id === baseName(model))?.effort;
-  if (known) return known.filter((l): l is ClaudeEffort => l !== 'ultra');
+  if (known) return known.filter((l): l is ClaudeEffort => l !== 'ultra' && l !== 'persistent');
   return v >= 4.6 && v < 4.7 ? CLAUDE_ORDER.filter((l) => l !== 'xhigh') : CLAUDE_ORDER;
 }
 
@@ -343,12 +348,26 @@ export const OPENAI_REASONING = /^(o[134]|gpt-(?:[5-9]|[1-9]\d))/;
  */
 const KIMI_REASONING = /kimi-k(?:2[.-]?(?:[5-9]|thinking)|[3-9])/;
 
+export function isAstra63(model: string) {
+  return /^gpt-6\.3-astra(?:-\d{4}-\d{2}-\d{2})?$/i.test(baseName(model));
+}
+
+/** The beta API is opt-in by transport. A proxy accepting a request can still silently drop the clock.
+ * On compatible relays use our local continuation hooks rather than guessing the upstream supports it.
+ * Codex has its own native support via turn/start. Never put these choices into CLAUDE_WEB_MODEL_CAPS. */
+export function gptPersistence(p: Pick<Provider, 'type' | 'baseUrl' | 'cacheShim' | 'responsesApi' | 'noResponsesApi'> | undefined, model?: string | null): 'hosted' | 'local' | undefined {
+  if (p?.type !== 'openai' || !model || !/^gpt-(?:[5-9]|[1-9]\d)/i.test(baseName(model)) || !isChatModel(model)) return;
+  if (isAstra63(model) && /^https:\/\/api\.openai\.com(?:\/v1)?\/?$/i.test(p.baseUrl) && p.cacheShim !== false && p.responsesApi !== false && !p.noResponsesApi) return 'hosted';
+  return 'local';
+}
+
 /** What the table knows about a model by name (nothing = undefined). */
 function tableCaps(model: string): { levels: ClaudeEffort[]; default?: ClaudeEffort } | undefined {
   const m = model.toLowerCase();
   const v = claudeVersion(model);
   if (v !== undefined) return { levels: claudeLevels(model, v) };
   if (m.includes('deepseek')) return { levels: ['low', 'high', 'max'], default: 'high' };
+  if (isAstra63(model)) return { levels: CLAUDE_ORDER };
   if (OPENAI_REASONING.test(baseName(model))) return { levels: ['low', 'medium', 'high'] };
   if (m.includes('qwq') || m.includes('reasoner')) return { levels: ['low', 'medium', 'high'] };
   if (KIMI_REASONING.test(baseName(model))) return { levels: ['low', 'medium', 'high'] };

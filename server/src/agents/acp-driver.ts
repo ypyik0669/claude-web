@@ -2,7 +2,8 @@ import { EventEmitter } from 'node:events';
 import { modelsFor } from '../models/catalog.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import type { AgentKind, AttachmentRef, OpenSessionParams, PermissionMode, PermissionRequestEvent, PermissionResponse, RunnerState, SessionInfoSnapshot } from '../protocol.js';
+import type { AgentKind, AttachmentRef, EffortLevel, ReportedModel, OpenSessionParams, PermissionMode, PermissionRequestEvent, PermissionResponse, RunnerState, SessionInfoSnapshot } from '../protocol.js';
+import { agyEnvironment, agyOptions } from './agy-options.js';
 import { JsonRpcProcess } from './jsonrpc.js';
 import { acpMcpServers } from '../memory/launcher.js';
 import { acpWebToolsGiven, isServerGatedAcpCall, webAcpMcpServers, type WebToolsGiven } from '../web/launcher.js';
@@ -36,19 +37,28 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
   private closed = false;
   private caps: any = {};
   private model?: string;
+  private options?: ReturnType<typeof agyOptions>;
+  private initialModel?: string;
+  setEffort?: (effort: EffortLevel) => Promise<void>;
   private permissionMode: PermissionMode;
   private autoApprove = false;
   /** What this conversation was given: our web server, and the ego tools with it — only once the agent took the list. */
   private webTools: WebToolsGiven = { web: false, ego: false };
 
-  constructor(private kind: AgentKind, private launch: { command: string; args: string[]; env: Record<string, string>; model?: string; name: string; login?: string }, params: OpenSessionParams, private transcripts: AgentTranscripts, private resumeHistory: unknown[] | null) {
+  constructor(private kind: AgentKind, private launch: { command: string; args: string[]; env: Record<string, string>; model?: string; name: string; login?: string }, params: OpenSessionParams, private transcripts: AgentTranscripts, private resumeHistory: unknown[] | null, private onModels?: (models: ReportedModel[]) => Promise<void>) {
     super();
     this.cwd = params.cwd;
     this.sessionId = params.sessionId ?? randomUUID();
     this.id = this.sessionId;
     this.model = params.model || launch.model;
     this.permissionMode = params.permissionMode ?? 'default';
-    this.autoApprove = this.permissionMode === 'bypassPermissions' || this.permissionMode === 'acceptEdits' || this.permissionMode === 'auto' || this.permissionMode === 'dontAsk';
+    if (kind === 'agy') {
+      // Its own runtime decides what to ask. Even in Auto, an explicit question must reach the user.
+      if (this.permissionMode === 'bypassPermissions' || this.permissionMode === 'dontAsk') this.permissionMode = 'default';
+      this.setEffort = (effort) => this.applyEffort(effort);
+    } else {
+      this.autoApprove = this.permissionMode === 'bypassPermissions' || this.permissionMode === 'acceptEdits' || this.permissionMode === 'auto' || this.permissionMode === 'dontAsk';
+    }
     this.synth = new MessageSynth(this.sessionId, this.model ?? '');
     this.info = { sessionId: this.sessionId, state: 'starting', cwd: this.cwd, model: this.model, permissionMode: this.permissionMode, agent: kind, agentName: launch.name, runtime: 'ccb', slashCommands: [], models: modelsFor(kind) };
     void this.start(params);
@@ -73,28 +83,36 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
 
   private async start(params: OpenSessionParams) {
     try {
-      const rpc = new JsonRpcProcess(this.launch.command, this.launch.args, { cwd: this.cwd, env: this.launch.env });
+      await this.transcripts.ensure({ agent: this.kind, cwd: this.cwd, title: '', createdAt: Date.now(), sessionId: this.sessionId, model: this.model });
+      if (this.closed) return;
+      const google = this.kind === 'agy';
+      const env = google ? agyEnvironment(this.launch.env) : this.launch.env;
+      const rpc = new JsonRpcProcess(this.launch.command, this.launch.args, { cwd: this.cwd, env });
       this.rpc = rpc;
-      rpc.on('exit', (code, err) => { if (!this.closed) { this.setState('error', tr("{name} 退出（{code}）{v}\n{stderrTail}", { name: this.launch.name, code, v: err ? ` ${err}` : '', stderrTail: rpc.stderrTail.slice(-800) })); } });
+      rpc.on('exit', (code, err) => { if (!this.closed && this.state !== 'error') { this.setState('error', tr("{name} 退出（{code}）{v}\n{stderrTail}", { name: this.launch.name, code, v: err ? ` ${err}` : '', stderrTail: google ? '' : rpc.stderrTail.slice(-800) })); } });
       rpc.on('notification', (method, p) => this.onNotification(method, p));
       rpc.onRequest('session/request_permission', (p) => this.onPermission(p));
-      rpc.onRequest('fs/read_text_file', async (p) => ({ content: await fs.readFile(p.path, 'utf8') }));
-      rpc.onRequest('fs/write_text_file', async (p) => { await fs.writeFile(p.path, p.content, 'utf8'); return null; });
-      const init = await rpc.request('initialize', { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false }, clientInfo: { name: 'claude-web', version: '0.1.0' } }, 60_000);
+      if (!google) {
+        rpc.onRequest('fs/read_text_file', async (p) => ({ content: await fs.readFile(p.path, 'utf8') }));
+        rpc.onRequest('fs/write_text_file', async (p) => { await fs.writeFile(p.path, p.content, 'utf8'); return null; });
+      }
+      const clientCapabilities = google ? {} : { fs: { readTextFile: true, writeTextFile: true }, terminal: false };
+      const init = await rpc.request('initialize', { protocolVersion: 1, clientCapabilities, clientInfo: { name: 'claude-web', version: '0.1.0' } }, 60_000);
+      if (this.closed) return;
+      if (google && (init?.protocolVersion !== 1 || !/antigravity/i.test(init.agentInfo?.name))) throw new Error(tr('请检查 agy 命令是否指向官方 Antigravity CLI。'));
       this.caps = init?.agentCapabilities ?? {};
-      if (!(await this.transcripts.exists(this.sessionId))) await this.transcripts.create({ agent: this.kind, cwd: this.cwd, title: '', createdAt: Date.now(), sessionId: this.sessionId, model: this.model });
       const head = await this.transcripts.head(this.sessionId);
       let loaded = false;
+      let session: any;
       // the shared memory store and 联网 (web search + the built-in browser), handed to the agent inline — we never
       // touch its own settings file
-      const mcpServers = [...acpMcpServers({ cwd: this.cwd, sessionId: this.sessionId, agent: this.kind }), ...webAcpMcpServers({ sessionId: this.sessionId })];
+      const mcpServers = google ? [] : [...acpMcpServers({ cwd: this.cwd, sessionId: this.sessionId, agent: this.kind }), ...webAcpMcpServers({ sessionId: this.sessionId })];
       // Resume an existing session: the standard `session/load`, or the `session/resume` extension some agents
       // advertise instead of it (DeepSeek Harness: `sessionCapabilities.resume`, no `loadSession` at all).
       const canResume = !!this.caps?.sessionCapabilities?.resume;
       if (params.sessionId && head?.nativeSessionId && (canResume || this.caps.loadSession)) {
         const attempt = async (servers: any[]) => {
-          if (canResume) await rpc.request('session/resume', { sessionId: head.nativeSessionId, cwd: this.cwd, mcpServers: servers }, 120_000);
-          else await rpc.request('session/load', { sessionId: head.nativeSessionId, cwd: this.cwd, mcpServers: servers }, 120_000);
+          session = await rpc.request(canResume ? 'session/resume' : 'session/load', { sessionId: head.nativeSessionId, cwd: this.cwd, mcpServers: servers }, 120_000);
         };
         try {
           try {
@@ -109,7 +127,10 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
           }
           this.acpSessionId = head.nativeSessionId;
           loaded = true;
-        } catch { /* fall back to a fresh session */ }
+        } catch (e) {
+          if (google) throw e; // keep the original id on a login failure or a missing conversation
+          // Other ACP drivers can still fall back to a fresh session.
+        }
       }
       if (!loaded) {
         // an agent that chokes on our server must still get a session, so retry bare once
@@ -127,6 +148,7 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
         };
         let r: any;
         try { r = await newSession(); } catch (e: any) {
+          if (google) throw e;
           // ACP: -32000 auth_required → try the agent's auth methods that need no interaction, else tell the user how to log in
           const methods: any[] = init?.authMethods ?? [];
           const silent = methods.find((m) => /api[-_ ]?key|env|vertex/i.test(`${m.id} ${m.name}`)) ?? null;
@@ -135,20 +157,106 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
           }
           if (!r) throw new Error(`${e.message}${this.launch.login ? tr("\n需要先登录：在终端里运行 `{login}`（设置 → Agents 与子代理 → 其它 Agent 有「登录」按钮）", { login: this.launch.login }) : ''}`);
         }
+        session = r;
         this.acpSessionId = r.sessionId;
         await this.transcripts.patchHead(this.sessionId, { nativeSessionId: r.sessionId });
         if (params.sessionId && this.resumeHistory?.length) this.push(this.synth.systemNote(tr('{name} 不支持恢复上下文，已新开一个对话；上面的历史仅供查看。', { name: this.launch.name }), 'warning'));
       }
-      if (this.model && this.caps?.sessionCapabilities?.setModel !== false) {
+      if (this.closed) return;
+      if (google) {
+        if (!this.acpSessionId) throw new Error(tr('Antigravity 没有返回对话标识。'));
+        const requested = params.model || this.launch.model;
+        const mode = this.permissionMode;
+        this.updateOptions(session);
+        this.initialModel = this.options?.current;
+        if (requested && requested !== 'default' && requested !== this.options?.current) await this.applyModel(requested);
+        await this.applyMode(mode);
+        if (params.effort) await this.applyEffort(params.effort);
+        if (this.model) await this.transcripts.patchHead(this.sessionId, { model: this.model });
+      } else if (this.model && this.caps?.sessionCapabilities?.setModel !== false) {
         try { await rpc.request('session/set_model', { sessionId: this.acpSessionId, modelId: this.model }, 30_000); } catch { /* not supported */ }
       }
+      if (this.closed) return;
       this.push(this.synth.init({ cwd: this.cwd, permissionMode: this.permissionMode, version: this.launch.name, agent: this.kind }));
       this.setState('idle');
       this.emit('info', this.info);
       this.flush();
     } catch (e: any) {
+      if (this.closed) return;
+      if (this.kind === 'agy') {
+        const message = e.code === -32000 ? tr('请先到设置 → Agents 与子代理 → Antigravity CLI 用 Google 登录，再重试。')
+          : e.code === -32002 ? tr('Antigravity CLI 找不到原对话。已保留本机记录，请检查登录的账号。')
+          : tr('{name} 启动失败：{message}{v}', { name: this.launch.name, message: e.message, v: '' });
+        this.setState('error', message);
+        this.rpc?.kill();
+        return;
+      }
       this.setState('error', tr('{name} 启动失败：{message}{v}', { name: this.launch.name, message: e.message, v: this.rpc?.stderrTail ? `\n${this.rpc.stderrTail.slice(-800)}` : '' }));
     }
+  }
+
+  private rememberModel(model: string) {
+    this.model = this.info.model = model;
+    this.synth.setModel(model);
+  }
+
+  private updateOptions(reply: Parameters<typeof agyOptions>[0]) {
+    const previous = this.options;
+    const options = this.options = agyOptions(reply);
+    const active = options.current;
+    if (active) this.rememberModel(active);
+    const levels = [...options.effort.values.keys()];
+    this.info.effort = options.effort.current ?? null;
+    this.info.models = options.models.map((m) => ({
+      ...m, description: m.description ?? '', supportsEffort: m.value === active && levels.length > 0,
+      supportedEffortLevels: m.value === active ? levels : [],
+    }));
+    if (options.permissions.current) this.info.permissionMode = this.permissionMode = options.permissions.current;
+    const modes = [...options.permissions.values.keys()];
+    this.info.permissionModes = modes.length ? modes : ['default'];
+    // The client repeats its whole menu when only the mode or thinking level changed.
+    if (options.models.length && JSON.stringify(previous?.models) !== JSON.stringify(options.models)) {
+      void this.onModels?.(options.models).catch(() => {});
+    }
+  }
+
+  private async applyConfig(configId: string, value: string) {
+    const result = await this.rpc!.request('session/set_config_option', { sessionId: this.acpSessionId, configId, value }, 30_000);
+    if (Array.isArray(result?.configOptions)) this.updateOptions(result);
+  }
+
+  private async applyModel(id: string) {
+    const model = !id || id === 'default' ? this.initialModel : id;
+    const options = this.options;
+    if (!model || !options || !options.models.some((m) => m.value === model)) throw new Error(tr('当前账号没有这个模型，请从 Antigravity 列表中重新选择。'));
+    if (options.current === model) return;
+    if (options.modelConfig) await this.applyConfig('model', model);
+    else await this.rpc!.request('session/set_model', { sessionId: this.acpSessionId, modelId: model }, 30_000);
+    if (options !== this.options && this.options?.current !== model) throw new Error(tr('Antigravity 没有切换到所选模型，请重试。'));
+    options.current = model;
+    this.rememberModel(model);
+  }
+
+  private async applyMode(mode: PermissionMode) {
+    const options = this.options;
+    if (options && (options.permissions.current ?? 'default') === mode) return;
+    const value = options?.permissions.values.get(mode);
+    if (!options || !value) throw new Error(tr('当前 Antigravity 环境不支持这种权限，请选择「每步询问」。'));
+    if (options.modeConfig) await this.applyConfig('mode', value);
+    else await this.rpc!.request('session/set_mode', { sessionId: this.acpSessionId, modeId: value }, 30_000);
+    if (options !== this.options && this.options?.permissions.current !== mode) throw new Error(tr('Antigravity 未确认权限变更。'));
+    options.permissions.current = this.permissionMode = this.info.permissionMode = mode;
+  }
+
+  private async applyEffort(level: EffortLevel) {
+    const options = this.options;
+    const value = options?.effort.values.get(level);
+    if (!options || !value) throw new Error(tr('当前模型不支持这个 Effort 档位，请重新选择。'));
+    if (options.effort.current === level) return;
+    await this.applyConfig('thought_level', value);
+    if (options !== this.options && this.options?.effort.current !== level) throw new Error(tr('Antigravity 未确认 Effort 变更。'));
+    options.effort.current = this.info.effort = level;
+    this.emit('info', this.info);
   }
 
   private onNotification(method: string, p: any) {
@@ -184,7 +292,17 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
         this.info.slashCommands = (u.availableCommands ?? []).map((c: any) => ({ name: c.name, description: c.description ?? '', argumentHint: c.input?.hint ?? '' }));
         this.emit('info', this.info);
         break;
+      case 'config_option_update':
+        if (this.kind === 'agy' && this.acpSessionId) { this.updateOptions(u); this.emit('info', this.info); }
+        break;
       case 'current_mode_update':
+        if (this.kind === 'agy' && this.options) {
+          const hit = [...this.options.permissions.values].find(([, id]) => id === u.currentModeId);
+          if (hit) {
+            this.options.permissions.current = this.permissionMode = this.info.permissionMode = hit[0];
+            this.emit('info', this.info);
+          }
+        }
         break;
       default:
         break;
@@ -235,7 +353,7 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
     // Full access answers the same way. Not matched → the agent's normal card below.
     if (allow && (this.autoApprove || isServerGatedAcpCall(tc, this.webTools))) return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     const requestId = randomUUID();
-    const event: PermissionRequestEvent = { requestId, sessionId: this.sessionId, toolName: name, input, toolUseId: tc.toolCallId };
+    const event: PermissionRequestEvent = { requestId, sessionId: this.sessionId, toolName: name, input, toolUseId: tc.toolCallId, acp: { allowOnce: !!options.find((o) => o.kind === 'allow_once')?.optionId } };
     return new Promise((resolve) => {
       this.pending.set(requestId, { event, resolve, options });
       this.setState('waiting');
@@ -247,8 +365,9 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
     const p = this.pending.get(requestId);
     if (!p) return false;
     this.pending.delete(requestId);
-    const pick = (kinds: string[]) => p.options.find((o) => kinds.includes(o.kind))?.optionId ?? p.options[0]?.optionId;
-    const optionId = r.behavior === 'allow' ? pick(['allow_once', 'allow_always']) : pick(['reject_once', 'reject_always']);
+    // Never turn denial into consent, or inherit a permanent grant from how the agent ordered its choices.
+    const action = r.behavior === 'allow' ? 'allow' : 'reject';
+    const optionId = p.options.find((o) => o.kind === `${action}_once`)?.optionId;
     p.resolve(optionId ? { outcome: { outcome: 'selected', optionId } } : { outcome: { outcome: 'cancelled' } });
     this.emit('permissionResolved', requestId);
     if (this.pending.size === 0) this.setState('running');
@@ -275,7 +394,7 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
     const prompt: any[] = [{ type: 'text', text: next.text }];
     for (const im of next.images ?? []) prompt.push({ type: 'image', mimeType: im.mediaType, data: im.data });
     this.rpc.request('session/prompt', { sessionId: this.acpSessionId, prompt }, 0).then((r) => {
-      this.pushAll(this.synth.endTurn({ ok: r?.stopReason !== 'refusal', stopReason: r?.stopReason, error: r?.stopReason === 'refusal' ? 'refused' : undefined }));
+      this.pushAll(this.synth.endTurn({ ok: r?.stopReason === 'end_turn' || r?.stopReason === 'stop_sequence', stopReason: r?.stopReason }));
     }, (e) => {
       this.pushAll(this.synth.endTurn({ ok: false, error: e.message }));
     }).finally(() => {
@@ -290,12 +409,23 @@ export class AcpDriver extends EventEmitter implements AgentDriver {
     if (this.rpc && this.acpSessionId && this.turnActive) this.rpc.notify('session/cancel', { sessionId: this.acpSessionId });
   }
   async setPermissionMode(mode: PermissionMode) {
+    if (this.kind === 'agy') {
+      await this.applyMode(mode);
+      this.emit('info', this.info);
+      return;
+    }
     this.permissionMode = mode;
     this.autoApprove = mode === 'bypassPermissions' || mode === 'acceptEdits' || mode === 'auto' || mode === 'dontAsk';
     this.info.permissionMode = mode;
     this.emit('info', this.info);
   }
   async setModel(model: string) {
+    if (this.kind === 'agy') {
+      await this.applyModel(model);
+      await this.transcripts.patchHead(this.sessionId, { model: this.model });
+      this.emit('info', this.info);
+      return;
+    }
     this.model = model;
     this.synth.setModel(model);
     this.info.model = model;

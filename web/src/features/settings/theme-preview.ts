@@ -14,8 +14,8 @@ export interface ThemeSwatch { bg: string; side: string; fg: string; accent: str
  * read the live CSS variables). theme-preview.test.ts checks every value against the theme blocks of tokens.css.
  */
 export const THEME_PREVIEW: Record<Theme, ThemeSwatch> = {
-  dark: { bg: '#1b1a18', side: '#12110f', fg: '#eeedea', accent: '#f5914f' },
-  light: { bg: '#fefdfc', side: '#f7f6f2', fg: '#1c1917', accent: '#eb7f3b' },
+  dark: { bg: '#19161c', side: '#131116', fg: '#f7f0ef', accent: '#ff836c' },
+  light: { bg: '#fffdfb', side: '#f8f4f2', fg: '#291e26', accent: '#eb674f' },
   paper: { bg: '#f7f3ea', side: '#f1ece1', fg: '#2b2620', accent: '#b5563a' },
   dracula: { bg: '#282a36', side: '#21222c', fg: '#f8f8f2', accent: '#bd93f9' },
   nord: { bg: '#2e3440', side: '#272c36', fg: '#eceff4', accent: '#88c0d0' },

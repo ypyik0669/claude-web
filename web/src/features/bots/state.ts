@@ -1,13 +1,15 @@
 // 值班 Bot (spec 2026-10-30-duty-bots-design): the bots, their inbox, runs and load as the server keeps them, and the
 // Bot page over the main area. A small store of its own, like the 后台 page's; nothing goes into store/index.ts.
 import { create } from 'zustand';
-import type { AuditRow, Bot, BotLoad, BotRun, BotStatus, BotTemplate, BotTimelineEntry, InboxAnswer, InboxItem, ServerEvent } from '@shared';
+import type { AuditRow, Bot, BotRoom, BotRoomDraft, BotRoomSend, BotRoomSummary, BotLoad, BotRun, BotStatus, BotTemplate, BotTimelineEntry, InboxAnswer, InboxItem, ServerEvent } from '@shared';
 import { hideSheet, useStore } from '@/store';
 import { ws } from '@/ws/client';
 import { closeOtherPages, registerPage } from '@/features/sections/pages';
 import { markPageOpened } from '@/features/automation/state';
 import { tr } from '@/i18n';
-import { soleBot } from './roster-model';
+import { soleBot, threadOnScreen } from './roster-model';
+import { withQuote } from '@/features/composer/quote';
+import { emptyMessage } from './room-view';
 
 export type BotProfileSection = 'profile' | 'computer' | 'routines' | 'policy' | 'memory' | 'usage';
 
@@ -20,7 +22,17 @@ export interface BotsState {
   selected?: string;
   /** the middle column: the selected bot's conversation, the New Bot page, or 设置 (the settings of all bots: the rows
    *  that were 设置 › 通用 › 值班 Bot until the redesign 2026-11 stage 2) */
-  view: 'thread' | 'new' | 'settings';
+  view: 'thread' | 'new' | 'settings' | 'room' | 'new-room' | 'edit-room';
+  rooms: BotRoomSummary[];
+  roomId?: string;
+  room?: BotRoom;
+  roomAnchor?: { id: string; messageId: string };
+  roomDrafts: Record<string, BotRoomSend>;
+  // Per-window reading position. Missing = graph closed, empty object = following the latest round.
+  roomGraphs: Record<string, { round?: string }>;
+  roomQuote?: { sessionId: string; text: string };
+  /** Only a handoff initiated here has a way back. No private content is stored on the link. */
+  roomLinks: Record<string, { id: string; messageId: string }>;
   /** a row of 设置 to scroll to and highlight (an old `openSettings({ reveal: 'bots.…' })`, a settings search hit) */
   settingsReveal?: string;
   /** the profile column (right) is showing; hidden, never unmounted */
@@ -45,7 +57,7 @@ const RUNS_KEEP = 200;
 const EMPTY_LOAD: BotLoad = { running: 0, queued: 0, todayUsd: 0, weekEstimateUsd: 0, concurrency: 0 };
 
 export const useBots = create<BotsState>(() => ({
-  open: false, seen: false, bots: [], view: 'thread', profileOpen: false, profileSection: 'profile', phoneScreen: 'roster', timeline: {},
+  open: false, seen: false, bots: [], rooms: [], roomDrafts: {}, roomGraphs: {}, roomLinks: {}, view: 'thread', profileOpen: false, profileSection: 'profile', phoneScreen: 'roster', timeline: {},
   inbox: [], pending: 0, runs: {}, load: EMPTY_LOAD, templates: [],
 }));
 
@@ -104,7 +116,7 @@ export function openBots(id?: string): boolean {
   // a phone opens on the roster (its first screen) unless it is opened on a bot — or there is only one bot besides
   // the manager: then straight into its conversation (no roster of one)
   const mobile = useStore.getState().mobile;
-  const to = id ?? (mobile ? soleBot(useBots.getState().bots) : undefined);
+  const to = id ?? (mobile && !useBots.getState().rooms.length ? soleBot(useBots.getState().bots) : undefined);
   useBots.setState((s) => ({ open: true, seen: true, selected: to ?? s.selected, ...(to ? { view: 'thread' as const, phoneScreen: 'thread' as const } : mobile ? { phoneScreen: 'roster' as const } : {}) }));
   if (mobile) { useStore.setState({ sidebarOpen: false }); hideSheet(); }
   return true;
@@ -218,34 +230,56 @@ export async function markSeen(id: string): Promise<void> {
   try { await ws.request({ kind: 'bots.thread.seen', id }); } catch { /* the next bots.changed says it again */ }
 }
 
+// Resolve competing clicks in intent order. A background restore must never cancel a real click.
+let threadIntent = 0;
+
 /**
  * Show a bot's main conversation: the server opens (or makes) it, this window opens it as a conversation that is not
  * put in the layout (the thread column shows it), then it is marked seen and its timeline loaded.
  * The conversation id, or null when it failed (toasted).
  */
-export async function openThread(id: string): Promise<string | null> {
+export async function openThread(id: string, intent: 'open' | 'draft' | 'restore' = 'open'): Promise<string | null> {
+  // Restoring the initially selected contact is not a click. A late response must never
+  // replace a group, its editor, or a different contact, nor pay for a greeting in the background.
+  const draftOnly = intent !== 'open';
+  const restore = intent === 'restore';
+  const seq = restore ? threadIntent : ++threadIntent;
+  const start = useBots.getState();
+  let shown = restore;
+  const left = () => {
+    const s = useBots.getState();
+    if (seq !== threadIntent || start.open !== s.open) return true;
+    if (!shown) return start.view !== s.view || start.selected !== s.selected || start.roomId !== s.roomId || start.phoneScreen !== s.phoneScreen;
+    return start.open || restore ? !threadOnScreen(s, id, useStore.getState().mobile) : s.selected !== id || s.view !== 'thread';
+  };
   let sessionId: string;
   try {
-    const r = await ws.request<{ sessionId: string }>({ kind: 'bots.thread.open', id });
+    const r = await ws.request<{ sessionId: string }>({ kind: 'bots.thread.open', id, ...(draftOnly ? { draftOnly } : {}) });
     if (!r?.sessionId) throw new Error(tr('没有拿到对话'));
     sessionId = r.sessionId;
-  } catch (e) { useStore.getState().toast(tr('打开失败：{message}', { message: msg(e) })); return null; }
+  } catch (e) { if (!left()) useStore.getState().toast(tr('打开失败：{message}', { message: msg(e) })); return null; }
   const bot = useBots.getState().bots.find((b) => b.id === id);
   // a phase-1 bot got its conversation just now: known here before the server's bots.changed says so
   if (bot && bot.threadId !== sessionId) patchBot(id, { threadId: sessionId });
-  useBots.setState({ selected: id, view: 'thread', phoneScreen: 'thread' });
+  if (left()) return null;
+  if (!restore) {
+    shown = true;
+    useBots.setState({ selected: id, view: 'thread', phoneScreen: 'thread' });
+  }
   // the bot's own conversation (the server's meta says so too, but this window read it before the bot was made): only
   // here are the server's hidden blocks hidden
   useStore.setState((s) => (s.sessionMeta[sessionId]?.botRole === 'thread' ? {} : { sessionMeta: { ...s.sessionMeta, [sessionId]: { ...s.sessionMeta[sessionId], botId: id, botRole: 'thread' } } }));
   try { await useStore.getState().openSession({ sessionId, cwd: bot?.cwd ?? '' }, 'none'); }
-  catch (e) { useStore.getState().toast(tr('打开失败：{message}', { message: msg(e) })); return null; }
+  catch (e) { if (!left()) useStore.getState().toast(tr('打开失败：{message}', { message: msg(e) })); return null; }
+  if (left()) return null;
   await markSeen(id);
+  if (left()) return null;
   await loadTimeline(id);
-  return sessionId;
+  return left() ? null : sessionId;
 }
 
 /** A new bot: the server makes it and its conversation (the bot speaks first), then that conversation opens. Null when it failed (toasted). */
-export async function startBot(p: { name: string; avatar?: string; templateId?: string; cwd: string }): Promise<BotStatus | null> {
+export async function startBot(p: { name: string; avatar?: string; templateId?: string; cwd: string; persona?: string }): Promise<BotStatus | null> {
   let made: BotStatus | null;
   try { made = await ws.request<BotStatus>({ kind: 'bots.start', ...p }); } catch (e) { useStore.getState().toast(tr('创建失败：{message}', { message: msg(e) })); return null; }
   if (!made?.id) return null;
@@ -287,6 +321,7 @@ export function installBots(): void {
   ws.on((e: ServerEvent) => {
     switch (e.kind) {
       case 'hello': refresh(); return;
+      case 'bots.room': receiveRoom(e); return;
       case 'bots.changed': useBots.setState({ bots: e.bots }); return;
       case 'bots.run': upsertRun(e.run); return;
       case 'bots.inbox': upsertInbox(e.item); return;
@@ -307,4 +342,142 @@ export function installBots(): void {
     state: () => useBots.getState(),
     open: openBots,
   };
+}
+
+// Only fetch full messages for the room in view. A revision gap (reload or reconnect) gets a full refresh.
+function receiveRoom(e: Extract<ServerEvent, { kind: 'bots.room' }>) {
+  const { id, room: next, added } = e;
+  const s = useBots.getState();
+  const rest = s.rooms.filter((r) => r.id !== id);
+  if (!next) {
+    const { [id]: _, ...roomDrafts } = s.roomDrafts;
+    const { [id]: _graph, ...roomGraphs } = s.roomGraphs;
+    const roomLinks = Object.fromEntries(Object.entries(s.roomLinks).filter(([, link]) => link.id !== id));
+    useBots.setState({ rooms: rest, roomDrafts, roomGraphs, roomLinks, ...(s.roomId === id ? {
+      roomId: undefined, roomAnchor: undefined, room: undefined, ...(['room', 'edit-room'].includes(s.view) ? { view: 'new-room' as const, phoneScreen: 'roster' as const } : {}),
+    } : {}) });
+    return;
+  }
+  if ((s.rooms.find((r) => r.id === id)?.revision ?? 0) > next.revision) return;
+  const cur = s.room;
+  const rooms = [next, ...rest].sort((a, b) => b.updatedAt - a.updatedAt);
+  if (!cur || cur.id !== id || s.roomId !== id) { useBots.setState({ rooms }); return; }
+  if (cur.revision + 1 < next.revision) { useBots.setState({ rooms }); void readRoom(id); return; }
+  const messages = cur.revision === next.revision ? cur.messages : [...cur.messages, ...added ?? []].slice(-400);
+  useBots.setState({ rooms, room: { ...next, messages } });
+}
+
+function putRoom(r: BotRoom) {
+  const { messages, ...head } = r;
+  const s = useBots.getState();
+  const newest = s.rooms.find((row) => row.id === r.id);
+  if (newest && newest.revision > r.revision) {
+    if (s.roomId === r.id && (!s.room || s.room.revision < newest.revision)) void readRoom(r.id);
+    return;
+  }
+  const summary = newest?.revision === r.revision ? newest : head;
+  useBots.setState({ rooms: [summary, ...s.rooms.filter((m) => m.id !== r.id)].sort((a, b) => b.updatedAt - a.updatedAt),
+    ...(s.roomId === r.id ? { room: { ...summary, messages } } : {}) });
+}
+
+let refreshSeq = 0;
+export async function refreshRooms() {
+  const seq = ++refreshSeq;
+  try {
+    const list = await ws.request<BotRoomSummary[]>({ kind: 'bots.rooms.list' });
+    if (!Array.isArray(list) || seq !== refreshSeq) return;
+    const s = useBots.getState();
+    useBots.setState({ rooms: list });
+    if (s.roomId && !list.some((r) => r.id === s.roomId)) receiveRoom({ kind: 'bots.room', id: s.roomId, room: null });
+    else if (s.roomId && s.view === 'room') await readRoom(s.roomId);
+  } catch { /* a server without rooms still has private threads */ }
+}
+
+export function showRoomEditor(edit = false) {
+  useBots.setState({ view: edit ? 'edit-room' : 'new-room', profileOpen: false, phoneScreen: 'thread' });
+}
+export function cancelRoomEditor() {
+  const s = useBots.getState();
+  if (s.room) useBots.setState({ view: 'room' });
+  else useBots.setState({ view: 'thread', phoneScreen: 'roster' });
+}
+
+async function readRoom(id: string) {
+  try {
+    const r = await ws.request<BotRoom>({ kind: 'bots.rooms.get', id });
+    if (r && useBots.getState().roomId === id) putRoom(r);
+  } catch (e) {
+    if (useBots.getState().roomId === id) {
+      useStore.getState().toast(tr('打开失败：{message}', { message: msg(e) }));
+      useBots.setState({ roomId: undefined, room: undefined, view: 'thread', phoneScreen: 'roster' });
+    }
+  }
+}
+export function setRoomGraph(id: string, open: boolean, round?: string) {
+  useBots.setState((s) => {
+    const roomGraphs = { ...s.roomGraphs };
+    if (open) roomGraphs[id] = { round };
+    else delete roomGraphs[id];
+    return { roomGraphs };
+  });
+}
+
+export async function openRoom(id: string, messageId?: string) {
+  useBots.setState((s) => ({
+    view: 'room', roomId: id, room: s.room?.id === id ? s.room : undefined, profileOpen: false, phoneScreen: 'thread',
+    roomAnchor: messageId ? { id, messageId } : undefined,
+  }));
+  await readRoom(id);
+}
+
+export async function saveRoom(draft: BotRoomDraft, id?: string, expectedRevision?: number, forgetNotes?: string[]) {
+  const r = await ws.request<BotRoom>({ kind: 'bots.rooms.save', id, draft, expectedRevision, forgetNotes });
+  useBots.setState({ view: 'room', roomId: r.id, profileOpen: false, phoneScreen: 'thread' });
+  putRoom(r);
+}
+export async function sendToRoom(id: string, message: BotRoomSend) {
+  const r = await ws.request<BotRoom>({ kind: 'bots.rooms.send', id, message });
+  putRoom(r);
+  useBots.setState((s) => {
+    if (s.roomDrafts[id] !== message) return {};
+    return { roomDrafts: { ...s.roomDrafts, [id]: { mode: message.mode, text: '', to: [] } } };
+  });
+}
+export async function stopRoom(id: string) {
+  try { await ws.request({ kind: 'bots.rooms.stop', id }); }
+  catch (e) { useStore.getState().toast(tr('停止失败：{message}', { message: msg(e) })); }
+}
+export async function removeRoom(id: string) {
+  try {
+    await ws.request({ kind: 'bots.rooms.delete', id });
+    receiveRoom({ kind: 'bots.room', id, room: null });
+  } catch (e) { useStore.getState().toast(tr('删除失败：{message}', { message: msg(e) })); }
+}
+
+export async function quoteForBot(id: string, roomId: string, messageId: string, text: string) {
+  const sessionId = await openThread(id, 'draft');
+  if (!sessionId) return;
+  useBots.setState((s) => ({
+    roomQuote: { sessionId, text },
+    roomLinks: { ...s.roomLinks, [sessionId]: { id: roomId, messageId } },
+  }));
+}
+
+/** Local, editable draft only. Preserve any existing recipients, quote and unsent text, even if edited in the meantime. */
+export async function draftForRoom(sessionId: string, roomId: string, selected: string) {
+  const s = useBots.getState();
+  const link = s.roomLinks[sessionId];
+  const room = s.rooms.find((r) => r.id === roomId);
+  const bot = s.bots.find((b) => b.threadId === sessionId);
+  if (!room || link?.id !== roomId || !bot || !room.members.includes(bot.id)) {
+    useStore.getState().toast(tr('群聊或成员已变更，请重新选择'));
+    return;
+  }
+  const before = s.roomDrafts[roomId] ?? emptyMessage;
+  const text = withQuote(before.text, tr('来自 {name} 的回复', { name: bot.name }) + '\n' + selected.trim());
+  if (text.length > 12000) { useStore.getState().toast(tr('加上原有草稿后超过了 12000 字，请缩短引用')); return; }
+  const { [sessionId]: _, ...roomLinks } = s.roomLinks;
+  const draft = { ...before, text, replyTo: before.replyTo || link.messageId };
+  useBots.setState({ roomDrafts: { ...s.roomDrafts, [roomId]: draft }, roomLinks });
+  await openRoom(roomId);
 }

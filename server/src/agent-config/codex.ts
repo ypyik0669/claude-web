@@ -12,7 +12,7 @@ import { tr } from '../i18n/index.js';
 // model_reasoning_effort accepts any string, these are the documented levels
 const FIELDS: Omit<AgentSettingField, 'value'>[] = [
   { key: 'model', label: tr('默认模型'), type: 'string', hint: tr('config.toml 的 model') },
-  { key: 'model_reasoning_effort', label: tr('推理强度'), type: 'enum', options: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
+  { key: 'model_reasoning_effort', label: tr('Effort'), type: 'enum', options: ['minimal', 'low', 'medium', 'high', 'xhigh'] },
   { key: 'approval_policy', label: tr('审批策略'), type: 'enum', options: ['untrusted', 'on-failure', 'on-request', 'never'] },
   { key: 'sandbox_mode', label: tr('沙箱'), type: 'enum', options: ['read-only', 'workspace-write', 'danger-full-access'] },
 ];

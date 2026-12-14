@@ -2,7 +2,7 @@
 // conversation starts running a task, claude-web AND the whole computer become very laggy").
 //
 //   node scripts/perf-busy.cjs [--out <dir>] [--seconds 60] [--dpr 2] [--show] [--dist <built web dir>]
-//        [--history 600] [--convs 300] [--rate 150] [--panel explorer|files|none] [--after 20] [--no-typing]
+//        [--history 600] [--convs 300] [--rate 150] [--panel explorer|files|none] [--after 20] [--no-typing | --check-draft]
 //        [--runtime ccb|claude] [--keep] [--parallel 4] [--cafe page]
 //
 // --parallel N: N conversations run the task at once (the long one in front, N-1 others opened as tabs behind it).
@@ -539,6 +539,7 @@ function startSampler(out, roots, onSample) {
     return { pid: p.pid, stop: () => { try { p.kill(); } catch { /* gone */ } }, err: () => err };
   }
   // macOS / Linux: ps (cumulative CPU time, RSS); command lines for new processes under the roots
+  const cpu = process.platform === 'linux' && require('./lib/linux-cpu.cjs').linuxClock();
   let stopped = false;
   const named = new Set();
   const secs = (t) => { const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/.exec(t.trim()); return m ? (+(m[1] || 0)) * 86400 + (+(m[2] || 0)) * 3600 + (+m[3]) * 60 + parseFloat(m[4]) : 0; };
@@ -555,6 +556,7 @@ function startSampler(out, roots, onSample) {
     const tree = new Set();
     const st = [...roots];
     while (st.length) { const q = st.pop(); if (tree.has(q)) continue; tree.add(q); for (const k of kids.get(q) || []) if (k !== q) st.push(k); }
+    if (cpu) for (const row of p) if (tree.has(row[0])) row[3] = cpu(row[0]) ?? row[3];
     const fresh = [...tree].filter((x) => !named.has(x));
     const c = {};
     if (fresh.length) {
@@ -728,7 +730,7 @@ function pageInstr() {
   class PerfWS extends Orig {
     constructor(...a) {
       super(...a);
-      this.addEventListener('message', (ev) => { const s = typeof ev.data === 'string' ? ev.data : ''; const k = kindIn(s); add(P.wsIn, k); add(P.wsInBytes, k, s.length); if (k === 'event session.event stream_event') P.streamTotal++; });
+      this.addEventListener('message', (ev) => { const s = typeof ev.data === 'string' ? ev.data : ''; const k = kindIn(s); add(P.wsIn, k); add(P.wsInBytes, k, s.length); if (k === 'event session.event stream_event' || k === 'display') P.streamTotal++; });
     }
     send(d) { const s = typeof d === 'string' ? d.slice(0, 300) : ''; const m = /"req":\{"kind":"([^"]+)"/.exec(s); add(P.wsOut, m ? m[1] : 'other'); return super.send(d); }
   }
@@ -787,11 +789,37 @@ function pageInstr() {
 }
 
 // ===================================================================================================== the driver
+// Injected only into the disposable offscreen renderer. In this mode the two
+// idle windows get no keystrokes. Compare each edit to the expected text and
+// to the store after React handles it. Only counters and booleans leave the page.
+function auditDraft(seed) {
+  const perf = window.__cwPerf;
+  const box = () => [...document.querySelectorAll('.composer textarea')].find(t => t.offsetParent);
+  const stored = () => window.__store.getState().open[perf.sid]?.draft;
+  const restored = () => box()?.value === seed && stored() === seed;
+  const result = { seeded: restored(), observed: 0, fieldErrors: 0, storeErrors: 0 };
+  const onInput = e => {
+    result.observed++;
+    const want = result.observed % 2 === 1 ? seed + 'a' : seed;
+    if (e.target !== document.activeElement || e.target.value !== want) result.fieldErrors++;
+    if (stored() !== want) result.storeErrors++;
+  };
+  window.addEventListener('input', onInput);
+  perf.edits = result;
+  perf.stopAudit = () => {
+    window.removeEventListener('input', onInput);
+    return { ...result, restored: restored() };
+  };
+  perf.draftIntact = restored;
+  return result.seeded;
+}
+
 async function driver() {
   const { app, BrowserWindow } = require('electron');
   const C = JSON.parse(process.env.PERF_CFG);
   const emit = (o) => process.stdout.write('@@CW ' + JSON.stringify(o) + '\n');
   const log = (...a) => emit({ ev: 'log', text: a.join(' ') });
+  if (!C.show) app.dock?.hide();
   app.setPath('userData', path.join(C.out, 'electron-profile'));
   if (C.dpr) app.commandLine.appendSwitch('force-device-scale-factor', String(C.dpr));
   if (C.show) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
@@ -887,7 +915,16 @@ async function driver() {
     const t0 = Date.now();
     let typed = 0;
     let typedOk = null;
-    if (C.typing) { await focusComposer(); await js('window.__cwPerf.probe = true'); }
+    const typing = C.typing && (!C.checkDraft || name === 'running');
+    if (typing) {
+      await focusComposer();
+      if (C.checkDraft) {
+        const seed = '草稿 · café ☕️';
+        await win.webContents.insertText(seed);
+        await js(`(${auditDraft.toString()})(${JSON.stringify(seed)})`);
+      }
+      await js('window.__cwPerf.probe = true');
+    }
     let back = false;
     // how long a script waits for the page's main thread (executeJavaScript round trip), every second, not awaited
     const scriptRtt = [];
@@ -902,16 +939,16 @@ async function driver() {
       if (!traced && Date.now() - t0 > 4000) { traced = true; await traceFor(3000, path.join(C.out, 'trace-running.json')); }
       // --cafe-guests: the background snapshot the server sends would replace them — put them back every 2 s
       if (C.cafeGuests && name === 'running' && Date.now() - guestsAt >= 2000) { guestsAt = Date.now(); void js(guestsJs(true)).catch(() => {}); }
-      if (C.typing) { typeKey(back); back = !back; typed++; if (typed === 3) typedOk = await withTimeout(js(`(() => { const t = document.activeElement; return !!t && t.tagName === 'TEXTAREA'; })()`), 3000, null); }
+      if (typing) { typeKey(back); back = !back; typed++; if (typed === 3) typedOk = await withTimeout(js(`(() => { const t = document.activeElement; return !!t && t.tagName === 'TEXTAREA'; })()`), 3000, null); }
       if (Date.now() - lastRtt >= 1000 && rttOpen < 3) {
         lastRtt = Date.now();
         rttOpen++;
         const ts = Date.now();
         js('0').then(() => { scriptRtt.push(Date.now() - ts); rttOpen--; }, () => { rttOpen--; });
       }
-      await sleep(C.typing ? 400 : 500);
+      await sleep(typing ? 400 : 500);
     }
-    if (C.typing) { if (back) typeKey(true); void js('window.__cwPerf.probe = false').catch(() => {}); }
+    if (typing) { if (back) typeKey(true); void js('window.__cwPerf.probe = false').catch(() => {}); }
     const wallMs = Date.now() - t0;
     // the profile first (the inspector interrupts a busy page; a script waits its turn behind everything else)
     const { profile } = await cdp('Profiler.stop');
@@ -984,6 +1021,12 @@ async function driver() {
     if (C.cafeGuests) await js(guestsJs(true)).catch((e) => result.notes.push('guests: ' + e.message));
     await sleep(C.warmup * 1000);
     result.windows.running = await measure('running', C.seconds);
+    if (C.checkDraft) {
+      const { typed } = result.windows.running;
+      const expected = typed + typed % 2; // odd count ends with a cleanup Backspace
+      await waitFor(`window.__cwPerf.edits.observed >= ${expected}`, 3000);
+      result.draftAudit = { expected, ...await js('window.__cwPerf.stopAudit()') };
+    }
     if (C.cafeGuests) await js(guestsJs(false)).catch(() => {});
     save();
     result.stillRunningAtEnd = await withTimeout(js(`window.__store.getState().open[${JSON.stringify(C.sid)}].state`), 30_000, '(page did not answer)');
@@ -993,6 +1036,15 @@ async function driver() {
     await sleep(3000);
     if (C.after > 0) result.windows.after = await measure('after', C.after);
     result.final = await withTimeout(js(`(() => { const st = window.__store.getState(); const o = st.open[${JSON.stringify(C.sid)}]; return { items: o.conv.items.length, state: o.state, version: o.version }; })()`), 30_000, { error: 'page did not answer' });
+    if (C.checkDraft) {
+      const a = result.draftAudit;
+      a.after = await js('window.__cwPerf.draftIntact()');
+      a.loadMatched = result.windows.running.runningConvs === C.parallel && result.stillRunningAtEnd === 'running';
+      a.finished = result.final.state === 'idle' && (!result.windows.after || result.windows.after.runningConvs === 0);
+      a.passed = a.loadMatched && a.finished && a.seeded && a.restored && a.after &&
+        a.observed === a.expected && a.expected > 0 && !a.fieldErrors && !a.storeErrors;
+      if (!a.passed) { result.notes.push('draft check failed'); done(4); return; }
+    }
     done(0);
   } catch (e) {
     result.notes.push('driver: ' + (e.stack || e.message));
@@ -1043,7 +1095,9 @@ async function runner() {
     history: Number(arg('--history', 600)), convs: Number(arg('--convs', 300)), rate: Number(arg('--rate', 150)), panel: String(arg('--panel', 'explorer')),
     typing: !arg('--no-typing', false), walk: !arg('--no-walk', false), runtime: String(arg('--runtime', 'auto')), model: String(arg('--model', 'claude-sonnet-5-5')), settle: 8, warmup: 5,
     parallel: Math.max(1, Number(arg('--parallel', 1))), cafe: String(arg('--cafe', 'none')), cafeGuests: !!arg('--cafe-guests', false),
+    checkDraft: !!arg('--check-draft', false),
   };
+  if (cfg.checkDraft && (cfg.show || !cfg.typing)) throw new Error('--check-draft needs offscreen typing');
   console.log(`perf-busy → ${out}`);
   console.log(JSON.stringify(cfg));
 
@@ -1077,7 +1131,8 @@ async function runner() {
   const srv = await demo.startServer(home, {
     lang: 'zh', shop: world.shop, dist,
     nodeArgs: [`--inspect=127.0.0.1:${await freePort()}`, '--require', __filename],
-    env: { PORT: String(await freePort()), CW_PERF_PRELOAD: '1', CW_PERF_WORK: world.work, CW_SPAWN_LOG: '1', CW_SPAWN_LOG_FILE: spawnLog, ...(cfg.runtime === 'claude' ? { CLAUDE_WEB_RUNTIME: 'claude' } : {}) },
+    // The disposable server must select its own port for isolatedSecrets().
+    env: { PORT: '0', CFFIXED_USER_HOME: home, CW_PERF_PRELOAD: '1', CW_PERF_WORK: world.work, CW_SPAWN_LOG: '1', CW_SPAWN_LOG_FILE: spawnLog, ...(cfg.runtime === 'claude' ? { CLAUDE_WEB_RUNTIME: 'claude' } : {}) },
   });
   console.log(`server up on ${srv.port} (pid ${srv.server.pid})`);
   process.on('exit', () => { try { srv.server.kill(); } catch { /* gone */ } });
@@ -1103,8 +1158,8 @@ async function runner() {
   const tabs = world.ids.filter((x) => x.cwd === world.shop).slice(0, 2).map((x) => x.sid).concat(world.ids.filter((x) => x.cwd === world.projects.notes).slice(0, 1).map((x) => x.sid));
   // --parallel: the other conversations that run the task too (the tabs first, then more of the seeded ones)
   const others = [...tabs, ...world.ids.map((x) => x.sid).filter((s) => s !== world.sid && !tabs.includes(s))].slice(0, cfg.parallel - 1);
-  const env = { ...cleanEnv(), ELECTRON_DISABLE_SECURITY_WARNINGS: 'true', PERF_CFG: JSON.stringify({ ...cfg, url: srv.url, out, result, sid: world.sid, tabs, others, prompt: PROMPT }) };
-  const el = spawn(electron, [__filename], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: false });
+  const env = { ...cleanEnv(), HOME: home, USERPROFILE: home, CFFIXED_USER_HOME: home, ELECTRON_DISABLE_SECURITY_WARNINGS: 'true', PERF_CFG: JSON.stringify({ ...cfg, url: srv.url, out, result, sid: world.sid, tabs, others, prompt: PROMPT }) };
+  const el = spawn(electron, [__filename, ...require('./lib/test-keychain.cjs').testElectronFlags, `--user-data-dir=${path.join(out, 'electron-profile')}`], { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: !cfg.show });
   const sampler = startSampler(out, [process.pid], (s) => samples.push(s));
   // whatever happens to this process, nothing it started stays behind
   const reap = () => { for (const p of [el, srv.server]) { try { p.kill(); } catch { /* gone */ } } sampler.stop(); };
@@ -1232,6 +1287,7 @@ async function runner() {
     if (name === 'idle') { summary.serverWatchers = sv.watchReg; summary.serverIntervals = sv.intervals; }
     if (name === 'running') summary.serverIntervalsAfterRun = sv.intervals;
   }
+  if (cfg.checkDraft) summary.draftAudit = drv.draftAudit;
   summary.upstreamSteps = up.ctl.main.map((x) => ({ t: x.t, k: x.k, kb: x.kb, final: x.final }));
   fs.writeFileSync(path.join(out, 'summary.json'), JSON.stringify(summary, null, 2));
   const report = formatReport(summary);
@@ -1241,7 +1297,7 @@ async function runner() {
 
   try { fs.writeFileSync(path.join(out, "server.log"), srv.log()); } catch { /* */ }
   if (ins) ins.close();
-  srv.server.kill();
+  await demo.stopServer(srv.server);
   up.server.close();
   if (!arg('--keep', false)) { await sleep(800); try { fs.rmSync(home, { recursive: true, force: true }); } catch { /* a handle may still be held */ } }
   process.exit(code === 0 ? 0 : 1);

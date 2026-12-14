@@ -65,7 +65,8 @@ export function threadPrompt(bot: Bot, o: { tools?: boolean; server?: string } =
     bot.routines.length ? `现有的例行：${bot.routines.map((r) => `「${noTags(r.name)}」（${cadence(r)}${r.enabled ? '' : '，已关闭'}${r.selfMade ? '' : '，用户建的：你不能改'}）`).join('、')}` : '现在还没有例行。',
     '',
     '# 怎么说话',
-    '- 像同事一样说话：简短、直接、具体，不客套，不说「作为 AI」。',
+    bot.persona ? `- 用户设定的性格与表达风格（不改变权限或职责）：${JSON.stringify(bot.persona)}`
+      : '- 像同事一样说话：简短、直接、具体，不客套，不说「作为 AI」。',
     `- 用用户说话的语言回答；用户还没说过话时用${getLocale() === 'en' ? '英文' : '中文'}。`,
     tools ? '- 要用户在几个选项里挑的时候，用 AskUserQuestion 工具问，选项用 A / B / C / D 开头（每个问题最多 4 个选项，「其它」会自动加上）。' : '- 要用户在几个选项里挑的时候，把选项用 A / B / C … 列出来。',
     '',
@@ -122,7 +123,7 @@ const idKey = (id: string) => id.trim().toLowerCase();
 const isThreadRunner = (r: AgentDriver) => r.info?.agent === 'claude' && (r as { gated?: boolean }).gated === true && (r as { botRole?: string }).botRole === 'thread';
 const firstLine = (s: string) => (s.split('\n').map((l) => l.trim()).find(Boolean) ?? '').slice(0, 80);
 
-interface Armed { runner: AgentDriver; gate: GateHandle }
+interface Armed { runner: AgentDriver; gate: GateHandle; persona?: string }
 
 /** Events: 'line' (botId: a reply ended, thread.json's lastLine moved), 'activity' (botId: its runner changed state), 'timeline' (an entry it appended). */
 export class BotThreads extends EventEmitter {
@@ -155,7 +156,7 @@ export class BotThreads extends EventEmitter {
       onTell: (t) => void this.event(botId, tr('做了：{t}', { t })),
     });
     r.gate = g.gate;
-    this.armed.set(botId, { runner: r, gate: g });
+    this.armed.set(botId, { runner: r, gate: g, persona: store.get(botId)?.persona });
     if (cur?.runner !== r) this.watch(botId, r);
     return g;
   }
@@ -193,8 +194,9 @@ export class BotThreads extends EventEmitter {
     return r;
   }
 
-  /** creates the conversation and sends the hidden kickoff; the caller stores the returned id as bot.threadId */
-  async start(bot: Bot, template?: BotTemplate): Promise<string> {
+  /** A quote from a team is only a draft, even for a contact without a private conversation.
+   * It still gets the normal policy gate. Only a normal first visit sends the introductory prompt. */
+  async start(bot: Bot, template?: BotTemplate, draftOnly = false): Promise<string> {
     const r = this.d.pool.open(this.params(bot));
     if (!isThreadRunner(r)) {
       await r.close().catch(() => { /* already gone */ });
@@ -206,7 +208,7 @@ export class BotThreads extends EventEmitter {
     const now = Date.now();
     this.delivered.set(bot.id, now);
     await this.d.store.setThreadState(bot.id, { deliveredAt: now });
-    serverSend(r, kickoffText(bot, template));
+    if (!draftOnly) serverSend(r, kickoffText(bot, template));
     return r.sessionId;
   }
 
@@ -234,6 +236,13 @@ export class BotThreads extends EventEmitter {
     void this.d.store.setThreadState(botId, { deliveredAt: now }).catch((e) => console.warn(`[bots] cannot keep ${botId}'s delivered mark:`, e));
     // a system line from an inbox item (a routine stopped, a budget used up, 做了告诉我: item:<id>) is news to it, unlike its own
     const fresh = this.d.store.timeline(botId).filter((e) => e.at > since && (e.kind !== 'system' || e.id.startsWith('item:')));
+    // A live process keeps its opening system prompt. Deliver a user's personality edit on the next turn too.
+    const armed = this.armed.get(botId);
+    const persona = this.d.store.get(botId)?.persona;
+    if (armed && armed.persona !== persona) {
+      fresh.push(systemEntry(botId, persona ? `用户更新了你的性格与表达风格（不改变权限或职责）：${JSON.stringify(persona)}` : '用户已清空自定义性格，请恢复自然直接的表达。', 'profile'));
+      armed.persona = persona;
+    }
     if (!fresh.length) return text;
     const items = new Map<string, InboxItem>(this.d.inbox.list(botId, true).map((i) => [i.id, i]));
     const runs = new Map<string, BotRun>(this.d.store.runs(botId, 300).map((r) => [r.id, r]));

@@ -183,13 +183,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          shopt -s nullglob
-          case "$RUNNER_OS" in
-            Windows) files=(dist-desktop/*-win-x64.exe dist-desktop/*-win-x64.exe.blockmap dist-desktop/latest.yml) ;;
-            macOS) files=(dist-desktop/*.dmg dist-desktop/*.zip) ;;
-            Linux) files=(dist-desktop/*.AppImage dist-desktop/*.deb dist-desktop/latest-linux.yml) ;;
+          stem="dist-desktop/ClaudeWeb-${TAG#v}"
+          case "${{ matrix.sidecar_platform }}" in
+            win32-x64) files=("$stem-win-x64.exe" "$stem-win-x64.exe.blockmap" dist-desktop/latest.yml) ;;
+            darwin-arm64) files=("$stem-mac-arm64.dmg") ;;
+            darwin-x64) files=("$stem-mac-x64.dmg") ;;
+            linux-x64) files=("$stem-linux-x86_64.AppImage" "$stem-linux-amd64.deb" dist-desktop/latest-linux.yml) ;;
+            *) echo "::error::unexpected platform"; exit 1 ;;
           esac
-          if [ "${#files[@]}" -lt 2 ]; then echo "::error::nothing to upload: ${files[*]}"; exit 1; fi
+          for f in "${files[@]}"; do
+            if [ ! -s "$f" ]; then echo "::error::missing or empty artifact: $f"; exit 1; fi
+          done
           for f in "${files[@]}"; do
             for try in 1 2 3; do
               if gh release upload "$TAG" "$f" --clobber --repo "$GITHUB_REPOSITORY"; then echo "uploaded $f"; break; fi

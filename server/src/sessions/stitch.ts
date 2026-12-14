@@ -23,6 +23,7 @@
 // SDK's reading — the last compaction on, as the model has it (SessionService.transcript).
 import fs from 'node:fs/promises';
 import { getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
+import { DelegateStats } from './delegate-stats.js';
 
 type Entry = any;
 type Msg = any;
@@ -152,20 +153,36 @@ function compactMetadata(cm: any): Record<string, unknown> {
 }
 
 /** Whether the file has a compaction line at all — read 1 MiB at a time: one without is read by the SDK as before. */
-async function hasCompaction(file: string): Promise<boolean> {
+async function hasCompaction(file: string, stats: DelegateStats): Promise<boolean> {
   const fh = await fs.open(file, 'r');
   try {
-    const chunk = Buffer.alloc(1 << 20);
+    const size = 1 << 20;
+    const chunk = Buffer.allocUnsafe(size * 2);
     let carry = 0;
+    let truncated = false;
     let pos = 0;
     for (;;) {
-      const { bytesRead } = await fh.read(chunk, carry, chunk.length - carry, pos);
-      if (bytesRead <= 0) return false;
+      const { bytesRead } = await fh.read(chunk, carry, size, pos);
+      if (bytesRead <= 0) {
+        if (!truncated && carry) stats.scan(chunk.subarray(0, carry));
+        return false;
+      }
       pos += bytesRead;
       const len = carry + bytesRead;
-      if (chunk.subarray(0, len).includes(MARK)) return true;
-      // the marker may be cut by the next read: its start goes along
-      carry = Math.min(MARK.length - 1, len);
+      const data = chunk.subarray(0, len);
+      if (data.includes(MARK)) return true;
+      // Reuse this pass to retain only delegate counters for the window. Bound the carry
+      // even when a request copy or an image takes many MiB on a single line.
+      const end = data.lastIndexOf(0x0a) + 1;
+      if (end) {
+        stats.scan(data.subarray(truncated ? data.indexOf(0x0a) + 1 : 0, end));
+        truncated = false;
+      }
+      carry = len - end;
+      if (carry > size) {
+        truncated = true;
+        carry = MARK.length - 1;
+      }
       chunk.copy(chunk, 0, len - carry, len);
     }
   } finally {
@@ -173,22 +190,26 @@ async function hasCompaction(file: string): Promise<boolean> {
   }
 }
 
-async function build(file: string, sessionId: string): Promise<Msg[] | null> {
-  if (!(await hasCompaction(file))) return null;
-  const msgs = await stitch(await parseTranscript(await fs.readFile(file)), (lines) => sdkRead(sessionId, lines));
+interface HistoryParts { msgs:Msg[] | null; stats:DelegateStats }
+async function build(file: string, sessionId: string): Promise<HistoryParts> {
+  const stats = new DelegateStats(sessionId);
+  if (!(await hasCompaction(file, stats))) return { msgs:null, stats };
+  const entries = await parseTranscript(await fs.readFile(file));
+  for (const entry of entries) if (entry?.toolUseResult) stats.add(entry);
+  const msgs = await stitch(entries, (lines) => sdkRead(sessionId, lines));
   // nothing read this way (an SDK that no longer reads a store): the usual way
-  return msgs.length ? msgs : null;
+  return { msgs:msgs.length ? msgs : null, stats };
 }
 
 /** 「加载更早的记录」 asks for the next page of the same conversation, and each page is cut from the whole of it. */
 const KEEP_MS = 60_000;
-let last: { key: string; msgs: Promise<Msg[] | null>; timer?: ReturnType<typeof setTimeout> } | undefined;
+let last: { key: string; msgs: Promise<HistoryParts>; timer?: ReturnType<typeof setTimeout> } | undefined;
 
 /**
  * The whole of a compacted conversation's transcript `file` for the view, or null when it has no compaction (read it
  * the usual way then). The last one asked for is kept a minute while its file stays the same size and age.
  */
-export async function compactedHistory(file: string, sessionId: string): Promise<Msg[] | null> {
+export async function compactedHistory(file: string, sessionId: string, plain?: () => Promise<Msg[]>): Promise<Msg[] | null> {
   const st = await fs.stat(file);
   const key = `${file}\n${sessionId}\n${st.size}\n${st.mtimeMs}`;
   if (last?.key !== key) {
@@ -200,8 +221,9 @@ export async function compactedHistory(file: string, sessionId: string): Promise
   mine.timer = setTimeout(() => { if (last === mine) last = undefined; }, KEEP_MS);
   mine.timer.unref?.();
   try {
-    const msgs = await mine.msgs;
-    return msgs && msgs.slice();
+    const { msgs, stats } = await mine.msgs;
+    if (msgs) return stats.apply(msgs.slice());
+    return plain ? stats.apply(await plain()) : null;
   } catch (e) {
     if (last === mine) {
       clearTimeout(mine.timer);

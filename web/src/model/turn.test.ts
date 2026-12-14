@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { applyMessage, applyTranscript, createConversation, setConversationClock, type AssistantItem, type Item, type ResultItem, type ToolUseBlock, type UserItem } from './conversation';
 import { fileChanges, sessionDiffStat } from './diffstat';
-import { displayPath, fmtDuration, groupSteps, groupTurns, splitTurnBody, stepStarts, taskPlan, turnDone, turnMemo, turnPlan, turnStamp, turnSummary, turnSummaryParts, turnSummaryText, type TurnMemo } from './turn';
+import { displayPath, fmtDuration, groupSteps, groupTurns, splitTurnBody, rowVersion, stepStarts, taskPlan, turnDone, turnMemo, turnPlan, turnStamp, turnSummary, turnSummaryParts, turnSummaryText, type TurnMemo } from './turn';
 
 const FIXTURE = path.join(__dirname, '__fixtures__', 'tools.jsonl');
 const loadFixture = (): any[] => fs.readFileSync(FIXTURE, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -426,6 +426,29 @@ describe('groupSteps (UI refresh §6: 「读取 ×3 · a.ts 等」)', () => {
     const [t] = groupTurns([user('go'), asst(...steps)]);
     expect(groupSteps(steps).map((g) => g.steps.length)).toEqual([3, 2]);
     expect(turnSummary(t)).toMatchObject({ reads: 2, commands: 2, tools: 5 });
+  });
+});
+
+describe('streaming only updates rows that can still change',()=>{
+  it('stabilizes completed rows until the next whole message and redraws when the stream stops',()=>{
+    const row=asst(tool('Read',{}));
+    expect(rowVersion(row,40,8)).toBe(rowVersion(row,41,8));
+    expect(rowVersion(row,40,8)).not.toBe(rowVersion(row,41,9));
+    expect(rowVersion({...row,streaming:true},40,8)).not.toBe(rowVersion(row,41,8));
+    expect(rowVersion(row,41)).toBe(41);
+  });
+  it('keeps partial tool input, elapsed time, and subagent streams live',()=>{
+    for (const status of ['streaming','pending','running'] as const) {
+      expect(rowVersion(asst(tool('Bash',{},undefined,{status})),50,4)).toBe(50);
+    }
+    expect(rowVersion(asst(tool('Agent',{},undefined,{children:[asst()]})),51,4)).toBe(51);
+  });
+  it('does not wake every time label when a later text block changes',()=>{
+    const row={...asst(tool('Read',{})),ts:new Date().toISOString()};
+    const a=stepStarts([row]);
+    expect(stepStarts([row,asst({type:'text',text:'next'})],a)).toBe(a);
+    expect(stepStarts([{...row,ts:'2000-01-01T00:00:00Z'}],a)).not.toBe(a);
+    expect(stepStarts([],a)).not.toBe(a);
   });
 });
 

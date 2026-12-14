@@ -314,6 +314,14 @@ describe('other agents as sources in the same flat list (the old agent picker, s
     const m = withAgents({ settings: { 'ui.disabledModels': ['codex:gpt-5.6-luna'] } });
     expect(m.sections.find((s) => s.id === 'agent:codex')!.items.some((i) => i.model === 'gpt-5.6-luna')).toBe(false);
   });
+  it('finds Antigravity by Gemini or agy on a first run without claiming any model is available', () => {
+    const m = menu({ otherAgents: [{ kind: 'agy', name: 'Antigravity CLI', installed: true }] });
+    for (const q of ['Gemini', 'Antigravity', 'agy', 'Google Gemini']) {
+      const s = filterMenu(m, q).sections.find((s) => s.id === 'agent:agy');
+      expect(s?.items).toHaveLength(1);
+      expect(s?.items[0]).toMatchObject({ isDefault: true, agent: 'agy', model: '' });
+    }
+  });
   it('search finds an agent by name', () => {
     expect(filterMenu(withAgents(), 'codex sol').sections.map((s) => s.id)).toEqual(['agent:codex']);
   });

@@ -6,6 +6,19 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { FilesService, TRASH_JXA, appleScriptEscape, isUncPath, uncAllowed, workspaceRoots } from './service.js';
 
+describe('creating a file from a folder', () => {
+  it('only one simultaneous creator wins and keeps its contents', async () => {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'cw-new-file-'));
+    try {
+      const target = path.join(tmp, 'sketch.md');
+      const svc = new FilesService();
+      const result = await Promise.allSettled(['one', 'two'].map(text => svc.create(target, text)));
+      expect(result.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+      expect(await fs.readFile(target, 'utf8')).toBe(result[0].status === 'fulfilled' ? 'one' : 'two');
+    } finally { await fs.rm(tmp, { recursive: true, force: true }); }
+  });
+});
+
 // stage B task 1: a network path makes Windows connect to that machine over SMB and hand it the user's NTLM
 // credentials — a path from the page (a link the model wrote, a file tab) must never reach `fs`
 describe('network paths', () => {

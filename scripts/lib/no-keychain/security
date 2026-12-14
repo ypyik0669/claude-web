@@ -1,0 +1,4 @@
+#!/bin/sh
+# macOS test fixtures only. SDK helpers can run 'security' even to report a version.
+# Simulate an unavailable keychain. Never forward, log or persist arguments or input.
+exit 1

@@ -94,6 +94,73 @@ beforeEach(() => {
 
 const msg = { model: 'claude-sonnet-4-5', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] };
 
+describe('Responses-only providers in a group', () => {
+  it('streams the final snapshot even on a lingering socket and reports incomplete tools as failures', async () => {
+    const p = meta.provider('o')!;
+    Object.assign(p, { responsesOnly: true, responsesStream: true });
+    let expired = false;
+    let output: any[] = [{ type: 'message', content: [{ type: 'output_text', text: 'visible' }] }];
+    try {
+      O.handler.fn = (_q, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: ' + JSON.stringify({ type: 'response.completed', response: { status: 'completed', output } }) + '\n\n');
+        const timer = setTimeout(() => { expired = true; res.end(); }, 2000);
+        res.once('close', () => clearTimeout(timer));
+      };
+      const ok = await call('/mixed/v1/messages', { ...msg, stream: true });
+      expect(ok.text).toContain('visible');
+      expect(ledger.at(-1)?.ok).toBe(true);
+      output = [{ type: 'function_call', id: 'f', call_id: 'call_1', name: 'Write', arguments: '{' }];
+      const failed = await call('/mixed/v1/chat/completions', { ...msg, stream: true });
+      expect(failed.text).toContain('"error"');
+      expect(failed.text).not.toContain('Write');
+      expect(ledger.at(-1)?.ok).toBe(false);
+      expect(expired).toBe(false);
+      gw.reset('mixed');
+      const blocked = await call('/mixed/v1/responses', { model: 'alias', input: 'test' });
+      expect(blocked.status).toBeGreaterThanOrEqual(500);
+      expect(blocked.text).not.toContain('Write');
+    } finally {
+      delete p.responsesOnly;
+      delete p.responsesStream;
+    }
+  });
+  it('translates non-streaming Messages, Chat and Responses over SSE, and rejects unfinished frames', async () => {
+    const p = meta.provider('o')!;
+    Object.assign(p, { responsesOnly: true, responsesStream: true });
+    try {
+      O.handler.fn = (_q, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const item = { id: 'm', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] };
+        for (const e of [
+          { type: 'response.output_item.done', output_index: 0, item },
+          { type: 'response.completed', response: { id: 'r', status: 'completed', usage: { input_tokens: 21, output_tokens: 4 } } },
+        ]) res.write('data: ' + JSON.stringify(e) + '\n\n');
+        // The relay deliberately leaves the socket up after the terminal frame.
+      };
+      const a = await call('/mixed/v1/messages', msg);
+      expect(JSON.parse(a.text).content[0].text).toBe('done');
+      const c = await call('/mixed/v1/chat/completions', { ...msg, stream: false });
+      expect(JSON.parse(c.text).choices[0].message.content).toBe('done');
+      const r = await call('/mixed/v1/responses', { model: 'alias', input: 'hi', store: false });
+      expect(r.headers.get('content-type')).toMatch(/application\/json/);
+      expect(JSON.parse(r.text).output[0].content[0].text).toBe('done');
+      expect(O.hits).toHaveLength(3);
+      for (const h of O.hits) {
+        expect(h.url).toBe('/v1/responses');
+        expect(h.headers.accept).toBe('text/event-stream');
+        expect(JSON.parse(h.body)).toMatchObject({ model: 'gpt-4.1', stream: true });
+      }
+      O.handler.fn = (_, res) => res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: [DONE]\n\n');
+      const failed = await call('/mixed/v1/responses', { model: 'alias', input: 'again' });
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+    } finally {
+      delete p.responsesOnly;
+      delete p.responsesStream;
+    }
+  });
+});
+
 describe('auth and reachability', () => {
   it('rejects missing / wrong keys, unknown groups, and the LAN listener', async () => {
     expect((await call('/main/v1/messages', msg, { 'x-api-key': 'nope' })).status).toBe(401);

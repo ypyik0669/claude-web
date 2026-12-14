@@ -7,6 +7,7 @@ import { newId, safeJson, effortOf, type IrEffort, type IrEvent, type IrMessage,
 import { dataUrlImage, usageIn, wantsCompletionTokens } from './openai-chat.js';
 import { sse } from './sse.js';
 import { CACHE_KEY_MAX } from './cache.js';
+import { incompleteResponse, ResponseCalls, responseTool } from './response-tools.js';
 import { tr } from '../i18n/index.js';
 
 function inputParts(c: unknown): IrPart[] {
@@ -152,6 +153,8 @@ const summaryText = (it: any): string => (Array.isArray(it?.summary) ? it.summar
 /** A whole Responses object → IR (non-stream answer). The (last) reasoning item becomes the thinking + signature. */
 export function parseResponse(j: any): IrResponse {
   const parts: IrPart[] = [];
+  const seen = new Set<string>();
+  if (j?.error || (j?.status && !['completed', 'incomplete'].includes(j.status))) throw new Error(incompleteResponse());
   let thinking: string | undefined;
   let signature: string | undefined;
   for (const it of j?.output ?? []) {
@@ -160,51 +163,77 @@ export function parseResponse(j: any): IrResponse {
       if (t) thinking = thinking ? `${thinking}\n\n${t}` : t;
       if (typeof it.encrypted_content === 'string' && it.encrypted_content) signature = it.encrypted_content;
     } else if (it?.type === 'message') { const t = messageText(it); if (t) parts.push({ type: 'text', text: t }); }
-    else if (it?.type === 'function_call') parts.push({ type: 'tool_call', id: String(it.call_id ?? it.id), name: it.name, args: safeJson(it.arguments) });
+    else if (it?.type === 'function_call') {
+      if (j.status === 'incomplete') throw new Error(incompleteResponse());
+      parts.push(responseTool(it, seen));
+    }
   }
   return { id: j?.id ?? newId('resp_'), model: j?.model ?? '', parts, ...(thinking ? { thinking } : {}), ...(signature ? { signature } : {}), stop: stopOf(j?.status, j?.incomplete_details?.reason, parts.some((p) => p.type === 'tool_call')), usage: { input: 0, output: 0, ...usageIn(j?.usage) } };
 }
 
 /**
- * Responses SSE (`response.*`) → IR. Items stream one after another; text / arguments come as deltas, and an
- * item whose deltas never came (some relays only send `.done`) is taken whole from its `done` event.
+ * Responses SSE → IR. Show text immediately, tolerate a final snapshot in
+ * lieu of deltas, and release parallel tool calls atomically at completion.
  */
 export class ResponsesStreamParser implements StreamParser {
   private started = false;
   private done = false;
-  private sawTool = false;
-  private items = new Map<string, { args: boolean; text: boolean }>();
+  private calls = new ResponseCalls();
+  private text = new Map<string, number>();
+  private signatures = new Set<string>();
   /** reasoning items whose summary already streamed (their `done` must not repeat it) */
   private summarized = new Set<string>();
   private lastSummary = '';
 
+  get terminalReceived() { return this.done; }
+
   feed(e: { event?: string; data: string }): IrEvent[] {
     if (this.done) return [];
+    try { return this.read(e); }
+    catch {
+      this.done = true;
+      return [{ t: 'error', message: incompleteResponse() }];
+    }
+  }
+
+  private read(e: { event?: string; data: string }): IrEvent[] {
     if (e.data.trim() === '[DONE]') return this.end();
-    let j: any;
-    try { j = JSON.parse(e.data); } catch { return []; }
+    if (!e.data.trim()) return [];
+    const j = JSON.parse(e.data);
     const out: IrEvent[] = [];
     const start = (resp?: any) => { if (!this.started) { this.started = true; out.push({ t: 'start', id: resp?.id ?? newId('resp_'), model: resp?.model ?? '' }); } };
+    // Relays can omit item_id or output_index. Remember both when provided,
+    // and supplement partial text without retaining another copy of the body.
+    const text = (value: string, id: unknown, index: unknown, snapshot: boolean) => {
+      if (!value) return;
+      const keys = [];
+      if (id != null) keys.push('id:' + id);
+      if (index != null) keys.push('index:' + index);
+      if (!keys.length) keys.push('index:0');
+      const n = Math.max(...keys.map(k => this.text.get(k) ?? 0));
+      const extra = snapshot ? value.slice(n) : value;
+      for (const key of keys) this.text.set(key, n + extra.length);
+      if (extra) { start(); out.push({ t: 'text', text: extra }); }
+    };
+    const whole = (it: any, index: unknown) => {
+      if (it?.type === 'message') text(messageText(it), it.id, index, true);
+      else if (it?.type === 'reasoning') {
+        const key = it.id ?? 'index:' + index;
+        const summary = summaryText(it);
+        if (!this.summarized.has(key) && summary) {
+          start(); this.summarized.add(key); out.push({ t: 'thinking', text: summary });
+        }
+        if (!this.signatures.has(key) && typeof it.encrypted_content === 'string' && it.encrypted_content) {
+          start(); this.signatures.add(key); out.push({ t: 'signature', sig: it.encrypted_content });
+        }
+      }
+    };
     const type = j?.type ?? e.event;
+    this.calls.observe(type, j);
     switch (type) {
       case 'response.created': case 'response.in_progress': start(j.response); break;
-      case 'response.output_item.added': {
-        const it = j.item ?? {};
-        if (it.type === 'function_call') {
-          start();
-          this.sawTool = true;
-          this.items.set(it.id, { args: !!it.arguments, text: false });
-          out.push({ t: 'tool', id: String(it.call_id ?? it.id), name: it.name ?? '' });
-          if (it.arguments) out.push({ t: 'args', json: it.arguments });
-        } else if (it.type === 'message') this.items.set(it.id, { args: false, text: false });
-        break;
-      }
       case 'response.output_text.delta': case 'response.refusal.delta': {
-        if (!j.delta) break;
-        start();
-        out.push({ t: 'text', text: j.delta });
-        const s = this.items.get(j.item_id);
-        if (s) s.text = true; else this.items.set(j.item_id, { args: false, text: true });
+        text(j.delta, j.item_id, j.output_index, false);
         break;
       }
       case 'response.reasoning_summary_text.delta': {
@@ -214,50 +243,28 @@ export class ResponsesStreamParser implements StreamParser {
         const key = `${j.item_id}:${j.summary_index ?? 0}`;
         if (this.lastSummary && this.lastSummary !== key && this.lastSummary.startsWith(`${j.item_id}:`)) out.push({ t: 'thinking', text: '\n\n' });
         this.lastSummary = key;
-        this.summarized.add(j.item_id);
+        this.summarized.add(j.item_id ?? 'index:' + j.output_index);
         out.push({ t: 'thinking', text: j.delta });
         break;
       }
-      case 'response.function_call_arguments.delta': {
-        if (!j.delta) break;
-        out.push({ t: 'args', json: j.delta });
-        const s = this.items.get(j.item_id);
-        if (s) s.args = true;
-        break;
-      }
-      case 'response.function_call_arguments.done': {
-        const s = this.items.get(j.item_id);
-        if (s && !s.args && j.arguments) { out.push({ t: 'args', json: j.arguments }); s.args = true; }
-        break;
-      }
-      case 'response.output_item.done': {
-        const it = j.item ?? {};
-        const s = this.items.get(it.id);
-        if (it.type === 'function_call') {
-          if (!s) { start(); this.sawTool = true; out.push({ t: 'tool', id: String(it.call_id ?? it.id), name: it.name ?? '' }); }
-          if ((!s || !s.args) && it.arguments) out.push({ t: 'args', json: it.arguments });
-          this.items.set(it.id, { args: true, text: false });
-        } else if (it.type === 'message' && !s?.text) {
-          const t = messageText(it);
-          if (t) { start(); out.push({ t: 'text', text: t }); }
-        } else if (it.type === 'reasoning') {
-          const summary = summaryText(it);
-          if (!this.summarized.has(it.id) && summary) { start(); out.push({ t: 'thinking', text: summary }); }
-          if (typeof it.encrypted_content === 'string' && it.encrypted_content) { start(); out.push({ t: 'signature', sig: it.encrypted_content }); }
-        }
-        break;
-      }
+      case 'response.output_item.done': whole(j.item, j.output_index); break;
       case 'response.completed': case 'response.incomplete': {
-        start(j.response);
-        const r = j.response ?? {};
+        const r = j.response;
+        const status = type === 'response.incomplete' ? 'incomplete' : 'completed';
+        if (!r || r.error || (r.status && r.status !== status)) throw new Error(incompleteResponse());
+        const calls = this.calls.finish(r);
+        if (status === 'incomplete' && calls.length) throw new Error(incompleteResponse());
+        start(r);
+        r.output?.forEach(whole);
+        for (const c of calls) out.push({ t: 'tool', id: c.id, name: c.name }, { t: 'args', json: c.json });
         if (r.usage) out.push({ t: 'usage', usage: usageIn(r.usage) });
         this.done = true;
-        out.push({ t: 'end', stop: stopOf(type === 'response.incomplete' ? 'incomplete' : r.status, r.incomplete_details?.reason, this.sawTool) });
+        out.push({ t: 'end', stop: stopOf(status, r.incomplete_details?.reason, calls.length > 0) });
         break;
       }
-      case 'response.failed':
+      case 'response.cancelled': case 'response.failed':
         this.done = true;
-        out.push({ t: 'error', message: j.response?.error?.message ?? 'upstream response failed' });
+        out.push({ t: 'error', message: j.response?.error?.message ?? incompleteResponse() });
         break;
       case 'error':
         this.done = true;

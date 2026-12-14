@@ -8,6 +8,7 @@ import { CHECK_EVERY_MS, FIRST_CHECK_MS, firstLine, isRequired, linuxPackage, ma
 import { MacSelfUpdate } from './mac-update';
 import { execFileSync } from 'node:child_process';
 import { captureGuest, drawGuest, hostedGuest } from './browser-capture';
+import { guestCanSleep, watchGuestEdits } from './guest-sleep';
 import { guestDebug, pageNavigated } from './guest-debug';
 import { BROWSER_PARTITIONS, LOCAL_PARTITION, Downloads, browserPartition, cleanVp, clearBrowsingData, emulate, emulatedUa, endStuckPage, forgetGuest, guestKeyOf, importCookies, safeName } from './guest-tools';
 import { geminiForget, geminiLogin, geminiRefresh } from './gemini-login';
@@ -391,6 +392,7 @@ function createWindow(url: string | null, winId = 'main', bounds?: Bounds, hidde
   win.webContents.on('did-attach-webview', (_e, guest) => {
     if (guest.session !== session.defaultSession) guardSession(guest.session, fileGuard);
     downloads.watch(guest.session);
+    watchGuestEdits(guest);
     const guestId = guest.id;
     guest.once('destroyed', () => { fileGuard.forget(guestId); forgetGuest(guestId); });
     // a new page (main frame, not an in-page hash / history change): the old one's console and requests go
@@ -404,8 +406,8 @@ function createWindow(url: string | null, winId = 'main', bounds?: Bounds, hidde
       win.webContents.send('desktop:guestKey', { id: guestId, key });
     });
     // a page's new window is a new tab of this window's built-in browser (features/browser/BrowserPanel.tsx)
-    guest.setWindowOpenHandler(({ url: target }) => {
-      if (/^https?:/.test(target) && !win.isDestroyed()) win.webContents.send('desktop:browserPopup', { url: target });
+    guest.setWindowOpenHandler(({ url: target, disposition }) => {
+      if (/^https?:/.test(target) && !win.isDestroyed()) win.webContents.send('desktop:browserPopup', { id: guestId, url: target, background: disposition === 'background-tab' });
       return { action: 'deny' };
     });
     // Google's sign-in pages get Electron's own user agent, everything else the cleaned one (sign-in-ua.ts). Going
@@ -1021,6 +1023,7 @@ ipcMain.handle('desktop:zoom:set', (e, v: unknown) => {
   return ask === null ? zoomInfo(from) : setZoom(ask, from);
 });
 // a picture of a page of the built-in browser, for an Agent's browser_screenshot (browser-capture.ts)
+ipcMain.handle('desktop:browser:canSleep', (e, id: unknown) => ours(e) && guestCanSleep(hostedGuest(e.sender, id)));
 ipcMain.handle('desktop:browser:capture', (e, id: unknown) => captureGuest(e.sender, id));
 // the app is about to open a page on this machine in its built-in browser (a page Claude wrote: auto-open.ts); only
 // our own windows can say so (a guest page has no preload)

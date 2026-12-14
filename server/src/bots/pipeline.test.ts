@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { BotStore } from './store.js'; import { AuditLog } from './audit.js'; import { Inbox } from './inbox.js';
-import { runRoutine, buildPrompt, policyLine, ledgerCost, type PipelineDeps } from './pipeline.js';
+import { runRoutine, buildPrompt, policyLine, ledgerCost, speechUsage, waitStarted, type PipelineDeps } from './pipeline.js';
 import type { Bot, Routine } from '../protocol.js';
 
 /** a runner that answers the first send with a result, after running `calls` through its gate */
@@ -32,6 +32,31 @@ describe('runRoutine', () => {
   const deps = (runner: any, extra: Partial<PipelineDeps> = {}): PipelineDeps => ({ store, audit, inbox, open: (p) => { opened.push(p); return runner; }, memories: () => ['只看 claude-web 仓库'], costOf: async () => ({ usd: 0.0123 }), defaultProvider: () => 'relay-1', ...extra });
   beforeEach(async () => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-pipe-')); store = new BotStore(root); inbox = new Inbox(store); audit = new AuditLog(store); opened = []; });
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('wakes on the state event, and an abort releases all listeners', async () => {
+    const r = fakeRunner();
+    r.state='starting';
+    for (const abort of [false,true]) {
+      const controller=new AbortController();
+      const started=waitStarted(r,controller.signal);
+      expect(r.listenerCount('state')).toBe(1);
+      if(abort) controller.abort();
+      else { r.emit('state','starting'); expect(r.listenerCount('state')).toBe(1); r.emit('state','idle'); }
+      await started;
+      expect(r.listenerCount('state')).toBe(0);
+    }
+  });
+
+  it.each([['end_turn',true], ['cancelled',false], ['max_tokens',false], ['refusal',false]])('handles an immediate driver reply with reason %s', async (reason,ok) => {
+    const r = fakeRunner();
+    r.send = () => r.emit('message',{type:'result',is_error:false,stop_reason:reason,result:'Hello'});
+    const b=bot([routine()]);
+    await store.save(b);
+    const {run}=await runRoutine(deps(r),b,b.routines[0],'manual');
+    expect(!!run.ok).toBe(ok);
+    expect(r.listenerCount('message')).toBe(0);
+    expect(r.listenerCount('state')).toBe(0);
+  });
 
   it('a plain run: new conversation, prompt built, result recorded with cost, a finding delivered', async () => {
     const b = bot([routine()]); await store.save(b);
@@ -261,6 +286,12 @@ describe('runRoutine', () => {
 
 describe('ledgerCost', () => {
   const row = (p: Record<string, unknown>) => ({ ts: 0, sessionId: 's', model: 'm', durationMs: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, ok: true, ...p }) as any;
+  it('counts cached tokens once and never reports a partial total as complete', () => {
+    const paid = row({ costUsd: .21, input: 32, output: 5, cacheRead: 9, cacheWrite: 1 });
+    expect(speechUsage([paid,paid])).toMatchObject({ usd:.42,tokens:94,unpriced:false });
+    expect(speechUsage([paid,row({ costUnknown:true })])).toMatchObject({ usd:.21,tokens:undefined,unpriced:true });
+    expect(speechUsage([]).tokens).toBeUndefined();
+  });
   it('known prices are summed as they are', () => {
     expect(ledgerCost([row({ costUsd: 0.25 }), row({ costUsd: 0.5 })])).toEqual({ usd: 0.75, estimated: false });
     expect(ledgerCost([])).toEqual({ usd: 0, estimated: false });

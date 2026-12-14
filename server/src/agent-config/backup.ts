@@ -218,7 +218,10 @@ export class BackupStore {
         } catch { /* torn line */ }
       }
     }
-    return out.sort((a, b) => b.at - a.at);
+    // The index is appended oldest first, including when prune rewrites
+    // it. Two fast writes can share a millisecond. Break that tie by append
+    // order so restore and retention both see the most recent bytes first.
+    return out.reverse().sort((a, b) => b.at - a.at);
   }
 
   /** Put a backup back in place. The current file is backed up first, and the restored bytes must parse. */

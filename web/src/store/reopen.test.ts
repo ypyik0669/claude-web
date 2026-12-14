@@ -71,6 +71,19 @@ describe('what a conversation that is not running will continue with (final revi
     expect(resumeView({ conv, resume: { permissionMode: 'plan' } }, {}, 'default', 'bypassPermissions').permissionMode).toBe('plan');
     expect(resumeView({ conv, info: info({ permissionMode: 'acceptEdits' }) }, {}, 'default', 'bypassPermissions').permissionMode).toBe('acceptEdits');
   });
+  it('keeps a chosen Persistent mode on reopen but never carries it onto a new model, provider or Swarm', () => {
+    const base = { conv: { items: [] }, info: info({ providerId: 'p1', model: 'gpt-6.3-astra', effort: 'persistent' }) };
+    expect(resumeParams(base).effort).toBe('persistent');
+    expect(resumeParams({ ...base, resume: { permissionMode: 'plan' } }).effort).toBe('persistent');
+    for (const resume of [{ model: 'other' }, { providerId: 'p2' }, { ultracode: true }]) {
+      const o = { ...base, resume };
+      expect(resumeParams(o).effort).toBeUndefined();
+      expect(resumeView(o, undefined).effort).toBeUndefined();
+    }
+    const picked = { ...base, info: info({ ultracode: true }), resume: { effort: 'persistent' as const } };
+    expect(resumeView(picked, undefined)).toMatchObject({ effort: 'persistent', ultracode: false });
+    expect(resumeParams(picked).ultracode).toBeUndefined();
+  });
   it('nothing picked and no live info: the resume params are exactly reopenSettings(undefined) — the server / CLI choose', () => {
     const conv = { items: items('claude-sonnet-5') };
     expect(resumeParams({ conv })).toEqual({});
