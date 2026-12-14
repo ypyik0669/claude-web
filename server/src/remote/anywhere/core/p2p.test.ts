@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { startBroker } from '../__mocks__/mqtt-broker.mjs';
 import { loadRtc } from '../rtc.js';
+import { HELLO_AGAIN_MS, HELLO_TIMEOUT_MS } from './dial.js';
 import {
   ACCEPT_FAILURE,
   ACCEPT_MAX_HALF_OPEN,
@@ -1144,7 +1145,12 @@ describe('lost signaling (every step is said again until it is answered)', () =>
   it('soak: with 30 % of all signaling lost, every dial still ends in a link', async () => {
     const dials = Number(process.env.CW_SOAK_DIALS) || 30;
     const loss = Number(process.env.CW_SOAK_LOSS) || 0.3;
-    const e = await env({ dropCandidates: false });
+    // A dial can start several distinct hellos if its acks get lost. A fast
+    // 30-dial soak can exhaust the room's entire one-minute allowance before
+    // the last dial starts. Isolate packet loss from rate limiting here.
+    // The test above still verifies the default rejects the 31st hello.
+    const maxHellosPerMin = dials * Math.ceil(HELLO_TIMEOUT_MS / HELLO_AGAIN_MS);
+    const e = await env({ dropCandidates: false, maxHellosPerMin });
     lossy(e.phone, e.room, 'phone', () => Math.random() < loss);
     lossy(e.pc, e.room, 'pc', () => Math.random() < loss);
     const kinds: Record<string, number> = {};
