@@ -206,9 +206,19 @@ async function renderer() {
   await until("document.querySelector('.team-input textarea')?.value.includes('Keep this draft.')");
   await click(editor);
   await click('.team-notes summary');
-  await until("document.querySelectorAll('.team-note').length === 2 && !document.querySelector('.team-notes-body').textContent.includes('Clover')");
-  await click('.team-notes [role=switch]');
-  await until("!!document.querySelector('.team-notes [aria-checked=false]') && !document.querySelector('[data-act=forget-note]')");
+  // The API-only toggle uses the same layout as notes. Exercise the two
+  // switches independently, including what cancelling the editor discards.
+  const notes = 'details.team-notes[open]';
+  const direct = '.team-editor .team-notes-body.team-notes [role=switch]';
+  await until(`document.querySelectorAll('${notes} .team-note').length === 2 && !document.querySelector('${notes} .team-notes-body').textContent.includes('Clover')`);
+  const checked = selector => js(`document.querySelector('${selector}').getAttribute('aria-checked')`);
+  const beforeDirect = await checked(direct);
+  assert.equal(await checked(notes + ' [role=switch]'), 'true');
+  await click(direct);
+  await until(`document.querySelector('${direct}').getAttribute('aria-checked') !== '${beforeDirect}' && document.querySelectorAll('${notes} [data-act=forget-note]').length === 2`);
+  await click(notes + ' [role=switch]');
+  await until(`!!document.querySelector('${notes} [role=switch][aria-checked=false]') && !document.querySelector('[data-act=forget-note]')`);
+  assert.notEqual(await checked(direct), beforeDirect);
   await click('[data-act=back-room-editor]');
   await until("document.querySelector('.team-input textarea')?.value.includes('Keep this draft.')");
   // A direct answer has no closing speech. The independent check and a recheck draft
@@ -311,6 +321,7 @@ async function main() {
       const updated = await c.req({ kind: 'bots.rooms.get', id: room.id });
       assert.deepEqual(updated.noteOwners, [members[0], members[2]]);
       assert.equal(updated.notesEnabled, true, 'Back committed the draft switch');
+      assert.equal(!!updated.apiOnly, !!third.apiOnly, 'Back committed the API-only toggle');
       assert.equal(updated.messages.length, third.messages.length);
       console.log('UI OK: member notes, member preview, cancel, apply, @mention, earlier rounds, mobile layout, draft retention, jump, private handoff');
     }

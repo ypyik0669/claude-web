@@ -88,18 +88,28 @@ export class ScheduleService extends EventEmitter {
         await this.meta.touchSchedule(s.id, { nextRunAt: Date.now() + 60_000, lastError: tr('对话正忙，1 分钟后重试') });
         return; // busy — try again in a minute
       }
-      runner.send(s.prompt);
-      await this.meta.touchSchedule(s.id, { lastRunAt: started, nextRunAt: next, sessionId: runner.sessionId, lastError: undefined, runs: (s.runs ?? 0) + 1 });
-      runner.once('info', (i) => void this.meta.touchSchedule(s.id, { sessionId: i.sessionId }));
-      // wait for the turn to finish (bounded) to log outcome + a short summary
-      const outcome = await new Promise<{ ok: boolean; summary?: string; error?: string }>((resolve) => {
-        const timeout = setTimeout(() => { off(); resolve({ ok: true, summary: tr('（仍在运行）') }); }, 30 * 60_000);
-        const onMsg = (m: any) => {
-          if (m?.type === 'result') { clearTimeout(timeout); off(); resolve({ ok: !m.is_error, summary: typeof m.result === 'string' ? m.result.slice(0, 300) : undefined, error: m.is_error ? m.subtype : undefined }); }
-        };
-        const off = () => runner.off('message', onMsg);
+      // A local model can finish even before touchSchedule flushes. Subscribe
+      // before dispatch and clean up on every exit, including a failed send.
+      type Outcome = Pick<ScheduleRun, 'ok' | 'summary' | 'error'>;
+      let finish!: (value: Outcome) => void;
+      const completed = new Promise<Outcome>((resolve) => { finish = resolve; });
+      const onMsg = (m: any) => {
+        if (m?.type === 'result') finish({ ok: !m.is_error, summary: typeof m.result === 'string' ? m.result.slice(0, 300) : undefined, error: m.is_error ? m.subtype : undefined });
+      };
+      const onInfo = (i: { sessionId: string }) => void this.meta.touchSchedule(s.id, { sessionId: i.sessionId }).catch(() => {});
+      const timeout = setTimeout(() => finish({ ok: true, summary: tr('（仍在运行）') }), 30 * 60_000);
+      let outcome: Outcome;
+      try {
         runner.on('message', onMsg);
-      });
+        runner.once('info', onInfo);
+        runner.send(s.prompt);
+        await this.meta.touchSchedule(s.id, { lastRunAt: started, nextRunAt: next, sessionId: runner.sessionId, lastError: undefined, runs: (s.runs ?? 0) + 1 });
+        outcome = await completed;
+      } finally {
+        clearTimeout(timeout);
+        runner.off('message', onMsg);
+        runner.off('info', onInfo);
+      }
       const run: ScheduleRun = { id: runId, scheduleId: s.id, at: started, sessionId: runner.sessionId, ok: outcome.ok, durationMs: Date.now() - started, summary: outcome.summary, error: outcome.error, ...(catchUp ? { catchUp } : {}) };
       await this.meta.addScheduleRun(run);
       if (!outcome.ok) await this.meta.touchSchedule(s.id, { lastError: outcome.error });

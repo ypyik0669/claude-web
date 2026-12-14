@@ -289,8 +289,15 @@ it('expands a fork, joins just once, isolates siblings, and independently review
     if (payload.assignment) {
       active++;
       peak = Math.max(peak, active);
-      await delay(20);
-      active--;
+      try {
+        // A second worker may still be persisting its start record after 20 ms
+        // on Windows. Keep the first branch in flight until its sibling enters.
+        if (payload.assignment !== 'both') {
+          await vi.waitFor(() => expect(peak).toBe(2), { interval: 10, timeout: 2500 });
+        }
+      } finally {
+        active--;
+      }
       if (payload.assignment === 'both') expect(payload.findings.sort()).toEqual(['LEFT', 'RIGHT']);
       else expect(payload.findings).toBeUndefined();
       return { finding: payload.assignment.toUpperCase() };

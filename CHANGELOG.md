@@ -18,6 +18,7 @@ Every version's changes are recorded here; installers are on the [Releases](http
 - Long runs group thinking and tool activity into expandable steps. Automatic context compaction appears briefly and remains available in the context panel. Loading history no longer replays the alert or duplicates the divider.
 - Stream updates from multiple conversations share display batches. Inactive browser tabs can release resources, and memory saving can reclaim idle conversation processes.
 - Improved screenshot and recording controls, tool call handling across relays, and opening a Mac source build from the Dock.
+- Scheduled tasks now record fast replies even while the first status update is being saved. Closing an agent waits for its process to release the working directory on Windows.
 
 ## [0.5.19] — 2026-12-04
 

@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { ScheduleService } from './service.js';
 
@@ -8,6 +9,37 @@ function fakeMeta(schedules: any[]) {
     addScheduleRun: vi.fn(async () => {}),
   };
 }
+
+describe('schedule results that arrive before the initial save finishes', () => {
+  const fixture = () => {
+    const schedule = { id: 's', name: 'test', enabled: false, everyMinutes: 10, cwd: '.', prompt: 'fast' };
+    const meta = fakeMeta([schedule]);
+    const runner = Object.assign(new EventEmitter(), { state: 'idle', sessionId: 'fast', send: vi.fn() });
+    const svc = new ScheduleService(meta as any, { open: () => runner } as any);
+    clearInterval((svc as any).timer);
+    return { schedule, meta, runner, svc };
+  };
+
+  it.each(['send', 'save'])('captures a result during %s and detaches both listeners', async (when) => {
+    const { schedule, meta, runner, svc } = fixture();
+    const finish = () => runner.emit('message', { type: 'result', result: 'already done' });
+    if (when === 'send') runner.send.mockImplementation(finish);
+    else meta.touchSchedule.mockImplementationOnce(async () => { await Promise.resolve(); finish(); });
+    await svc.run(schedule, true);
+    expect(meta.addScheduleRun).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ok: true, summary: 'already done' }));
+    expect(runner.listenerCount('message')).toBe(0);
+    expect(runner.listenerCount('info')).toBe(0);
+  }, 1500);
+
+  it('detaches listeners and records one failure if dispatch throws', async () => {
+    const { schedule, meta, runner, svc } = fixture();
+    runner.send.mockImplementation(() => { throw Error('not ready'); });
+    await expect(svc.run(schedule, true)).rejects.toThrow('not ready');
+    expect(meta.addScheduleRun).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ok: false, error: 'not ready' }));
+    expect(runner.listenerCount('message')).toBe(0);
+    expect(runner.listenerCount('info')).toBe(0);
+  });
+});
 
 describe('ScheduleService with a cron that never matches', () => {
   it('does not throw at startup and never sends the prompt', async () => {
