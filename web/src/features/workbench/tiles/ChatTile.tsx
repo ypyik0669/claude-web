@@ -200,7 +200,10 @@ export function ChatTile({ tile, paneId, visible }: { tile: ChatTileModel; paneI
   const pageOver = usePageOpen();
   const framesSeen = visible && !pageOver;
   // a character theme's backdrop, faint and slow behind the conversation (设置 → 对话里的淡背景)
-  const chatBackdrop = useStore((s) => s.settings['ui.backdropInChat'] !== false) && !!useActivePack()?.backdrop;
+  const chatBackdropOn = useStore((s) => s.settings['ui.backdropInChat'] !== false);
+  // hooks must run unconditionally: the setting can arrive after the first render
+  const activePack = useActivePack();
+  const chatBackdrop = chatBackdropOn && !!activePack?.backdrop;
   // restored from a persisted layout: lazily pull the transcript
   useEffect(() => {
     if (sid && !has && visible) void loadHistory(sid, { focus: false });
