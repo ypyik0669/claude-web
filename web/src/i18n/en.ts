@@ -6251,6 +6251,7 @@ export const EN_WEB: Record<string, string> = {
   "，新对话默认用它": ", new conversations use it by default",
   "，然后": ", then",
   "，这次换过候选": ", switched candidates this time",
+  "临床指南、WHO 计算器与医疗目录": "Clinical guides, WHO calculators & directory",
   "；": "; ",
   "；选其它 Agent 的模型 = 交给它继续": "; picking another agent's model = hand off to it",
 };

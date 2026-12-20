@@ -28,6 +28,7 @@ export const MCP_CATALOG: CatalogItem[] = [
   { id: 'stripe', name: 'Stripe', desc: tr('支付 API'), cat: tr('服务'), json: { type: 'http', url: 'https://mcp.stripe.com' }, oauth: true },
   { id: 'cloudflare', name: 'Cloudflare', desc: 'Workers / KV / R2', cat: tr('服务'), json: { type: 'sse', url: 'https://bindings.mcp.cloudflare.com/sse' }, oauth: true },
   { id: 'vercel', name: 'Vercel', desc: tr('部署 / 项目'), cat: tr('服务'), json: { type: 'http', url: 'https://mcp.vercel.com' }, oauth: true },
+  { id: 'health-vietnam', name: 'Health Vietnam', desc: tr('临床指南、WHO 计算器与医疗目录'), cat: tr('服务'), json: { type: 'http', url: 'https://healthvietnam.com/mcp' } },
   { id: 'aws-docs', name: 'AWS Docs', desc: tr('AWS 文档检索'), cat: tr('服务'), json: { type: 'stdio', command: 'uvx', args: ['awslabs.aws-documentation-mcp-server@latest'] } },
   { id: 'docker', name: 'Docker', desc: tr('容器 / 镜像'), cat: tr('本地'), json: { type: 'stdio', command: 'uvx', args: ['docker-mcp'] } },
   { id: 'time', name: 'Time', desc: tr('时区换算'), cat: tr('本地'), json: { type: 'stdio', command: 'uvx', args: ['mcp-server-time'] } },
