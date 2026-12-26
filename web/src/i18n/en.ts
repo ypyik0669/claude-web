@@ -2737,6 +2737,7 @@ export const EN_WEB: Record<string, string> = {
   "客户端指纹": "Client fingerprint",
   "客满 · 还有 {overflow} 位在排队": "Full house · {overflow} waiting in line",
   "容器 / 镜像": "Containers / images",
+  "CI 运行 / 容器构建": "CI runs / container builds",
   "密度": "Density",
   "密码": "Password",
   "密码 / Token": "Password / token",
